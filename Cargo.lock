@@ -1437,6 +1437,7 @@ dependencies = [
  "async-trait",
  "crossterm",
  "instability",
+ "jack-core",
  "jack-herdr",
  "libc",
  "ratatui",

@@ -240,6 +240,23 @@ pub trait SageTransport {
         self.commit_staged()
     }
 
+    /// **#871**: take this turn's staged records — pure memory, no network.
+    ///
+    /// A transport with no staging buffer takes nothing.
+    fn take_staged(&self) -> Vec<RememberRequest> {
+        Vec::new()
+    }
+
+    /// **#871**: spool records already taken, returning what reached the outbox and what did not.
+    fn spool_taken_staged(&self, pending: &[RememberRequest]) -> (usize, Vec<RememberRequest>) {
+        (0, pending.to_vec())
+    }
+
+    /// **#871**: submit what the outbox could not carry.
+    fn submit_unspooled(&self, _unspooled: &[RememberRequest]) -> crate::wire::DrainTally {
+        crate::wire::DrainTally::default()
+    }
+
     /// §13.8 drop: discard everything staged this turn, returning how many records were dropped.
     fn drop_staged(&self) -> usize {
         0
@@ -347,6 +364,21 @@ impl<T: SageTransport> SageClient<T> {
     /// [`SageError`] when a record the outbox could not take also failed to submit.
     pub fn queue_staged(&self) -> Result<StagedCommit, SageError> {
         self.transport.queue_staged()
+    }
+
+    /// **#871**: take the staged records (pure memory).
+    pub fn take_staged(&self) -> Vec<RememberRequest> {
+        self.transport.take_staged()
+    }
+
+    /// **#871**: spool records already taken (disk first, on the turn thread).
+    pub fn spool_taken_staged(&self, pending: &[RememberRequest]) -> (usize, Vec<RememberRequest>) {
+        self.transport.spool_taken_staged(pending)
+    }
+
+    /// **#871**: submit what the outbox could not carry (network, detached).
+    pub fn submit_unspooled(&self, unspooled: &[RememberRequest]) -> crate::wire::DrainTally {
+        self.transport.submit_unspooled(unspooled)
     }
 
     /// §13.8 drop of every staged fact (an unverified turn commits nothing).

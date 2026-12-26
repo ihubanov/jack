@@ -220,7 +220,7 @@ impl SpoolIntent {
 /// [`SpoolIntent::Unconfirmed`], not as this one: see [`SpoolIntent::from_record`].
 #[must_use]
 pub fn spool(dir: &Path, tool: &str, body: &[u8]) -> Option<PathBuf> {
-    spool_record(dir, tool, None, body, SpoolIntent::Held)
+    spool_record(dir, tool, None, body, SpoolIntent::Held, Extras::default())
 }
 
 /// Spool a write whose submit may already have committed on the node (#556 slow-node queue).
@@ -228,7 +228,14 @@ pub fn spool(dir: &Path, tool: &str, body: &[u8]) -> Option<PathBuf> {
 /// The drain reads such a record back **by content** before resubmitting it (#561 finding 1).
 #[must_use]
 pub fn spool_unconfirmed(dir: &Path, tool: &str, body: &[u8]) -> Option<PathBuf> {
-    spool_record(dir, tool, None, body, SpoolIntent::Unconfirmed)
+    spool_record(
+        dir,
+        tool,
+        None,
+        body,
+        SpoolIntent::Unconfirmed,
+        Extras::default(),
+    )
 }
 
 /// [`spool`] for a record that belongs to one specific signer (#561).
@@ -237,13 +244,35 @@ pub fn spool_unconfirmed(dir: &Path, tool: &str, body: &[u8]) -> Option<PathBuf>
 /// id is left for that session's drain instead of being submitted under the wrong signer.
 #[must_use]
 pub fn spool_as(dir: &Path, tool: &str, agent: &str, body: &[u8]) -> Option<PathBuf> {
-    spool_record(dir, tool, Some(agent), body, SpoolIntent::Held)
+    spool_with(dir, tool, Some(agent), body, false, Extras::default())
 }
 
 /// [`spool_unconfirmed`] for a record that belongs to one specific signer (#561).
 #[must_use]
 pub fn spool_unconfirmed_as(dir: &Path, tool: &str, agent: &str, body: &[u8]) -> Option<PathBuf> {
-    spool_record(dir, tool, Some(agent), body, SpoolIntent::Unconfirmed)
+    spool_with(dir, tool, Some(agent), body, true, Extras::default())
+}
+
+/// The spool entry point that also carries [`Extras`] (#871).
+///
+/// `unconfirmed` selects the [`SpoolIntent`] exactly as [`spool_unconfirmed_as`] does. #871 spools a
+/// turn's staged records this way: the evidence SOURCE travels with the record and its id is fetched
+/// at submit time, so the id's 1 h TTL is not spent waiting in the queue.
+#[must_use]
+pub fn spool_with(
+    dir: &Path,
+    tool: &str,
+    agent: Option<&str>,
+    body: &[u8],
+    unconfirmed: bool,
+    extras: Extras<'_>,
+) -> Option<PathBuf> {
+    let intent = if unconfirmed {
+        SpoolIntent::Unconfirmed
+    } else {
+        SpoolIntent::Held
+    };
+    spool_record(dir, tool, agent, body, intent, extras)
 }
 
 /// A per-process sequence for temp-record names, so two temp files in one directory never collide.
@@ -271,13 +300,18 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Create `path` for writing as a private (`0o600`) file (#561).
+///
+/// `O_NOFOLLOW`: the sidecars (`<record>.attempts`, `<record>.replacing`, `<record>.reason.txt`)
+/// are truncated and refilled in place, so a symlink planted at one of those names would be
+/// followed to wherever it points and the real sidecar left stale. Refusing the whole open is the
+/// right failure: the record keeps draining, it just loses that one counter.
 fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     options.open(path)
 }
@@ -387,6 +421,21 @@ fn publish_record_with(
     }))
 }
 
+/// The optional fields a spool record may carry beyond the submit body (#871).
+///
+/// `evidence` is the record's evidence SOURCE text, not an id: the id is fetched right before the
+/// submit, so its 1 h TTL is spent by an attempt that is really being made rather than by the wait
+/// in the queue. `supersedes` is the old memory id a REPLACES write named — recorded so the
+/// operator can see it; a replay still submits as an insert, because the supersession protocol
+/// needs the live record and the outbox cannot carry a four-call transaction.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Extras<'a> {
+    /// Evidence source text to upload at submit time.
+    pub evidence: Option<&'a str>,
+    /// The old memory id this write replaces, for the file's own record.
+    pub supersedes: Option<&'a str>,
+}
+
 /// The one writer, so [`spool`] and [`spool_unconfirmed`] can never disagree about the format.
 ///
 /// #561 HIGH: the record is published with [`publish_record`] — temp file, `sync_all`, link into
@@ -398,6 +447,7 @@ fn spool_record(
     agent: Option<&str>,
     body: &[u8],
     intent: SpoolIntent,
+    extras: Extras<'_>,
 ) -> Option<PathBuf> {
     if ensure_private_dir(dir).is_err() {
         return None;
@@ -408,6 +458,15 @@ fn spool_record(
     let mut record = json!({ "tool": tool, "body": parsed, "intent": intent.marker() });
     if let Some(agent) = agent.map(str::trim).filter(|a| !a.is_empty()) {
         record["agent"] = json!(agent);
+    }
+    // #871: the evidence SOURCE, so the id is fetched right before the submit instead of minutes
+    // earlier. The body carries no `evidence_id` for a record spooled this way.
+    if let Some(evidence) = extras.evidence.filter(|e| !e.trim().is_empty()) {
+        record["evidence"] = json!(evidence);
+    }
+    // #871: a replacement's old id. Recorded for the operator even though a replay is an insert.
+    if let Some(old_id) = extras.supersedes.filter(|id| !id.trim().is_empty()) {
+        record["supersedes"] = json!(old_id);
     }
     let text = serde_json::to_vec(&record).ok()?;
 
@@ -476,7 +535,43 @@ pub struct Spooled {
     /// its own signer's id and leaves a foreign record for the session that owns it. `None` for a
     /// record written by an older build, which is drained as before.
     pub agent: Option<String>,
+    /// #871: the record's evidence SOURCE text, uploaded at submit time so its id's TTL is spent by
+    /// a real attempt rather than by the wait in the queue. `None` for a record spooled before this
+    /// existed (those carry an `evidence_id` in the body instead).
+    pub evidence: Option<String>,
+    /// #871: the old memory id this write replaces, kept for the operator's eye. A replay still
+    /// submits as an insert.
+    pub supersedes: Option<String>,
 }
+
+/// The optional string field `key`, trimmed and non-empty.
+fn extra_field(record: &Value, key: &str) -> Option<String> {
+    record
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+/// A memory id, when `key` holds one.
+///
+/// The extras are read back off disk and the spool directory is writable by anything running as the
+/// operator, so a hand-edited `supersedes` is untrusted input that ends up inside the
+/// `GET /v1/memory/{id}` and `challenge` paths. An id is a single hex-ish path segment: a `/` would
+/// silently retarget the request at another route, and `?`/`#` would truncate the one intended.
+fn extra_id_field(record: &Value, key: &str) -> Option<String> {
+    extra_field(record, key).filter(|id| {
+        id.len() <= MAX_MEMORY_ID_BYTES
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    })
+}
+
+/// Generous bound for a memory id; real ones are short, and this only has to stop a spool file from
+/// carrying a megabyte into a URL path.
+const MAX_MEMORY_ID_BYTES: usize = 128;
 
 /// Read one spool file back, or `None` when it is unreadable or unparsable. The one place the
 /// spool format is decoded, so [`pending`] and [`unparsable`] can never disagree about a file.
@@ -485,18 +580,14 @@ fn parse_spooled(path: &Path) -> Option<Spooled> {
     let record: Value = serde_json::from_slice(&text).ok()?;
     let tool = record.get("tool")?.as_str()?.to_string();
     let body = serde_json::to_vec(record.get("body")?).ok()?;
-    let agent = record
-        .get("agent")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|agent| !agent.is_empty())
-        .map(str::to_string);
     Some(Spooled {
         path: path.to_path_buf(),
         tool,
         body,
         intent: SpoolIntent::from_record(&record),
-        agent,
+        agent: extra_field(&record, "agent"),
+        evidence: extra_field(&record, "evidence"),
+        supersedes: extra_id_field(&record, "supersedes"),
     })
 }
 
@@ -589,7 +680,10 @@ impl DrainLock {
     /// The parent is created first, so a first-ever drain does not fail on a missing directory.
     #[must_use]
     pub fn try_acquire(dir: &Path) -> Option<Self> {
-        if std::fs::create_dir_all(dir).is_err() {
+        // `ensure_private_dir`, not a bare `create_dir_all`: the drain runs at startup and so is
+        // usually what creates the queue first, and a 0755 directory publishes every record's
+        // filename. An existing directory keeps whatever mode it already has, by design.
+        if ensure_private_dir(dir).is_err() {
             // A directory we cannot create holds no queue to protect; the drain will find
             // `pending` empty and return on its own.
             return None;
@@ -694,9 +788,11 @@ fn delivered_with(
     removed
 }
 
-/// Drop any per-record sidecar state (the attempt counter) once the record has left the queue.
+/// Drop any per-record sidecar state (the attempt counter, a replacement's committed new id) once
+/// the record has left the queue.
 fn delivered_extras(path: &Path) {
     let _ = std::fs::remove_file(attempts_path(path));
+    let _ = std::fs::remove_file(replacing_path(path));
 }
 
 /// The sidecar that counts how many drains have already failed to CLASSIFY one record (#561).
@@ -709,6 +805,33 @@ fn attempts_path(record: &Path) -> PathBuf {
     let mut name = record.file_name().unwrap_or_default().to_os_string();
     name.push(".attempts");
     record.with_file_name(name)
+}
+
+/// The id of the record a QUEUED REPLACEMENT already committed (#928 item 1).
+///
+/// A submit body carries no replacement field (#456), so the four-call supersession protocol
+/// cannot ride on it. Its one variable — the id of the record being replaced — travels on the
+/// spool record, and the id of the NEW record is written here the moment the submit answers. A
+/// crash between the submit and the challenge then resumes at the poll instead of inserting the
+/// fact a second time.
+fn replacing_path(record: &Path) -> PathBuf {
+    let mut name = record.file_name().unwrap_or_default().to_os_string();
+    name.push(".replacing");
+    record.with_file_name(name)
+}
+
+/// The new record a replacement drain already committed, or `None` when it has not committed yet.
+#[must_use]
+pub fn replacing_id(record: &Path) -> Option<String> {
+    std::fs::read_to_string(replacing_path(record))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|id| !id.is_empty())
+}
+
+/// Record that the replacement's NEW record is `new_id`, so a crash from here resumes at the poll.
+pub fn note_replacing(record: &Path, new_id: &str) {
+    let _ = write_private(&replacing_path(record), format!("{new_id}\n").as_bytes());
 }
 
 /// How many drains have already failed to classify one record (#561).
@@ -1363,5 +1486,106 @@ mod tests {
             |_dir: &Path| failed_syncs.set(failed_syncs.get() + 1),
         ));
         assert_eq!(failed_syncs.get(), 0, "a failed removal must not sync");
+    }
+
+    /// #928 security 1: a symlink planted at a sidecar name is NOT followed.
+    ///
+    /// The sidecars are truncated and refilled in place, so without `O_NOFOLLOW` an attacker who
+    /// can write the queue directory points `<record>.attempts` at any file the operator can
+    /// write and the next failed drain truncates it. With it the open is refused, so the target
+    /// keeps its bytes and the record merely loses that one counter.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_planted_at_a_sidecar_is_not_followed() {
+        let dir = scratch("sidecar-symlink");
+        let record = spool(&dir, "sage_remember", br#"{"content":"kept"}"#).unwrap();
+
+        // A file outside the queue, holding something worth not losing.
+        let outside = dir.with_extension(format!("outside-{}", std::process::id()));
+        std::fs::write(&outside, b"secret bytes that must survive").unwrap();
+        std::os::unix::fs::symlink(&outside, attempts_path(&record)).unwrap();
+        assert!(attempts_path(&record).is_symlink());
+
+        note_attempt(&record);
+
+        assert_eq!(
+            std::fs::read(&outside).unwrap(),
+            b"secret bytes that must survive",
+            "the symlink's target must not be truncated and refilled"
+        );
+        assert_eq!(
+            attempts(&record),
+            0,
+            "the read-back follows the link and finds no counter there"
+        );
+
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    /// #928 security 1: a first-ever drain creates the queue `0o700`.
+    ///
+    /// The drain runs at startup, so it is usually what creates the directory. A bare
+    /// `create_dir_all` left it `0o755`, publishing every record's filename to the machine; the
+    /// records are `0o600` but a 0755 directory is still a listable one.
+    #[cfg(unix)]
+    #[test]
+    fn the_drain_creates_the_queue_directory_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("drain-mode").join("jack-sage");
+        assert!(!dir.exists());
+
+        // The lock is process-wide, so another test may be holding it; retry rather than race.
+        let mut guard = None;
+        for _ in 0..40 {
+            if let Some(lock) = DrainLock::try_acquire(&dir) {
+                guard = Some(lock);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _guard = guard.expect("the drain lock is free");
+        assert!(dir.is_dir(), "the drain creates the queue");
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "a queue the drain created must not be listable by other users"
+        );
+    }
+
+    /// #928 security 3: a `supersedes` is a single path segment, so a hand-edited one cannot
+    /// retarget the `GET /v1/memory/{id}` or the `challenge` route.
+    ///
+    /// The extras are read back off disk and that directory is writable by anything running as the
+    /// operator, so the id is untrusted. A `/` makes a new route; `?` and `#` truncate the URL.
+    #[test]
+    fn a_supersedes_that_is_not_one_path_segment_is_dropped() {
+        let dir = scratch("supersedes-shape");
+        let record_at = |id: &str| {
+            let text = format!(
+                r#"{{"tool":"sage_remember","body":{{"content":"x"}},"supersedes":"{id}"}}"#
+            );
+            let path = dir.join(format!("{}.json", id.replace(['/', '?', '#'], "-")));
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+
+        assert_eq!(
+            parse_spooled(&record_at("abc-123_ok.id"))
+                .unwrap()
+                .supersedes,
+            Some("abc-123_ok.id".to_string()),
+            "a real id survives"
+        );
+        for bad in ["a/b", "a?x=1", "a#frag", "with space", "../up"] {
+            assert_eq!(
+                parse_spooled(&record_at(bad)).unwrap().supersedes,
+                None,
+                "{bad:?} is not one path segment and must be dropped"
+            );
+        }
+
+        // A bound, so a spool file cannot carry a megabyte into a URL path.
+        let long = "a".repeat(MAX_MEMORY_ID_BYTES + 1);
+        assert_eq!(parse_spooled(&record_at(&long)).unwrap().supersedes, None);
     }
 }

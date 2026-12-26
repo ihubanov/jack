@@ -51,10 +51,10 @@ rustls = { version = "0.23", default-features = false, features = [
     "logging",
 ] }
 
-# #489 rule 2: the local embedding server is armed with `PR_SET_PDEATHSIG` in `pre_exec`, so it
-# cannot outlive the process that spawned it. `prctl`/`getppid`/`_exit` are the whole use.
-# TARGET-SCOPED for the same reason `jack-sandbox` scopes its `libc` (#357): `scripts/release.sh`
-# builds `--all-features` on every host, and an unconditional `libc` here would put a Linux-only
-# mechanism into the darwin dependency graph for no reason.
-[target.'cfg(target_os = "linux")'.dependencies]
+# `libc` is used from `cfg(unix)` code, not only Linux code: `O_NOFOLLOW` on the private-file open
+# (#561) and `flock`/`O_CLOEXEC` on the outbox lock are plain Unix. `PR_SET_PDEATHSIG`/`prctl`
+# (#489 rule 2) is the Linux-only part, and it gates itself at the call site.
+# TARGET-SCOPED to `unix`, as `jack-core`, `jack-config` and `jack-dynmem` do: Windows has no
+# `libc`, and the callers all carry a `cfg(not(unix))` fallback.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
