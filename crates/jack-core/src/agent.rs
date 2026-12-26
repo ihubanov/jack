@@ -1867,7 +1867,7 @@ pub const LEAD_OWNER: &str = "lead";
 /// key at the moment the prompt enters the model-visible context, and the REPL decides on the
 /// settled exit — discard the marked entries (delivered mid-turn, no follow-up turn) or clear the
 /// marks (torn down before it was safe, follow-up turn keeps it).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct PromptQueue {
     queue: Arc<Mutex<Vec<QueuedPrompt>>>,
     /// Keys folded into the live turn's context (`QueuedPrompt::peek_key`), each mapped to the
@@ -1885,19 +1885,13 @@ pub struct PromptQueue {
     /// only way a prompt surfaced was the next tool round, which a lead blocked on a graph pool
     /// round does not reach for the whole round (15+ minutes in the #744 session).
     ///
-    /// One slot, because one turn is ever in flight: a registration from an earlier wait is
-    /// replaced, and waking a waker whose future has already completed is a no-op.
-    waker: Arc<AtomicWaker>,
-}
-
-impl Default for PromptQueue {
-    fn default() -> Self {
-        Self {
-            queue: Arc::default(),
-            delivered: Arc::default(),
-            waker: Arc::new(AtomicWaker::new()),
-        }
-    }
+    /// A LIST, not one slot (#797 review). One turn is not one wait: the lead's graph-pool yield
+    /// and every foreground spawn's preempt watch are armed at once against this one queue, and a
+    /// single slot would let each new registration silently replace the last -- the earlier wait
+    /// then sleeps forever while a prompt sits queued, which is the very wedge #797 exists to
+    /// close. Registration dedupes by `will_wake`, so a task that re-polls keeps one entry, and
+    /// waking a waker whose future has already completed is a no-op.
+    wakers: Arc<Mutex<Vec<std::task::Waker>>>,
 }
 
 impl std::fmt::Debug for PromptQueue {
@@ -1920,12 +1914,20 @@ impl PromptQueue {
         self.queue.lock_ok().push(prompt);
         // #744: the turn may be blocked on a graph pool round rather than on a model call, with
         // no tool round in sight. Wake whatever is awaiting so it can yield to this prompt.
-        self.waker.wake();
+        // #921 review (4): TAKE the list rather than cloning it. Nothing ever removed an entry, so
+        // the vector only grew — one waker per wait ever armed, all of them woken again on every
+        // deposit. A woken wait re-registers itself on its next poll, so taking loses no live wait;
+        // a wait that did not poll again is spent by definition.
+        let woken = std::mem::take(&mut *self.wakers.lock_ok());
+        woken.into_iter().for_each(std::task::Waker::wake);
     }
 
     /// #744: register the awaiting task's waker, so [`Self::enqueue`] can wake it.
     pub fn register_waker(&self, waker: &std::task::Waker) {
-        self.waker.register(waker);
+        let mut held = self.wakers.lock_ok();
+        if !held.iter().any(|w| w.will_wake(waker)) {
+            held.push(waker.clone());
+        }
     }
 
     /// #744: is there a prompt the model has **not** been given yet?
@@ -1941,6 +1943,48 @@ impl PromptQueue {
             .lock_ok()
             .iter()
             .any(|prompt| !delivered.contains_key(&prompt.peek_key()))
+    }
+
+    /// #921: is an **operator** prompt waiting that the **lead** has not delivered yet?
+    ///
+    /// **Keyed on the LEAD mark, not on ANY mark.** A child shares this queue and folds a steer at
+    /// its OWN tool round, marking it with its own agent_id. The preempt watch is polled AFTER the
+    /// child runs, so "nobody has delivered it" is already false by the time it is read: the child
+    /// took the words, the very preemption this arm exists for never fired, and the lead turn went
+    /// on sitting in the Agent call. Delivered *to the lead* is the real question - a child mark
+    /// says the operator words reached a model, not that the LEAD is done waiting. Delivery is
+    /// unaffected: take_undelivered still skips a child-marked key, so widening the arm here
+    /// cannot draw the prompt on the grid twice.
+    ///
+    /// Only the operator's own words count -- a team-inbox frame or a due schedule is a peer or a
+    /// timer speaking and may not cut short a wait the lead chose to sit in
+    /// ([]).
+    ///
+    /// The  mark, not a baseline snapshot of the queue, answers "while the run is in the
+    /// foreground": a prompt the turn folded before the spawn is marked and stays put, while one
+    /// typed during the run is unmarked and fires at once. A snapshot gets both edges wrong -- a
+    /// prompt typed while the model was still producing the  call is already in the queue
+    /// when the spawn snapshots it, so it never fires, and  being the text makes a second
+    ///  collide with the first.
+    ///
+    /// A queued **slash command** is skipped too:  deliberately does not fold
+    /// it (#809) and it waits unmarked for its own turn, so testing the mark alone would let a
+    /// command typed between two spawns detach every later one without ever being delivered here.
+    ///
+    /// Deliberately narrower than [], which the graph-pool yield asks: that
+    /// one takes any origin and any kind, because the lead's own turn can fold all of them.
+    #[must_use]
+    pub fn has_undelivered_operator(&self) -> bool {
+        let delivered = self.delivered.lock_ok();
+        self.queue.lock_ok().iter().any(|prompt| {
+            prompt.origin.is_operator()
+                && !prompt.is_command
+                // Unmarked, or marked by another agent: a child fold does not relieve the wait
+                // this arm is watching.
+                && !delivered
+                    .get(&prompt.peek_key())
+                    .is_some_and(|holder| holder == LEAD_OWNER)
+        })
     }
 
     /// **Non-destructive** look at every pending prompt, oldest first. Does **not** remove anything
@@ -39891,6 +39935,54 @@ mod tests {
         assert!(
             queue.has_undelivered(),
             "and it is not marked delivered by this turn"
+        );
+    }
+
+    /// **#921 review (4): the waker list is taken on wake, not cloned.**
+    ///
+    /// Every enqueue used to clone the whole list and wake every entry, and nothing ever removed
+    /// one — so the vector only grew, in a long session holding a waker per wait ever armed. A
+    /// wait whose future is polled again re-registers itself, so taking the list loses nothing.
+    ///
+    /// Observed through a counting waker: the SECOND enqueue must wake nobody until the wait has
+    /// registered again, and re-registering must still work afterwards.
+    #[tokio::test]
+    async fn a_woken_waker_is_taken_off_the_queue_instead_of_cloned() {
+        struct Count(std::sync::atomic::AtomicU8);
+        impl std::task::Wake for Count {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let queue = PromptQueue::new();
+        let seen = std::sync::Arc::new(Count(std::sync::atomic::AtomicU8::new(0)));
+        let waker = std::task::Waker::from(std::sync::Arc::clone(&seen));
+        queue.register_waker(&waker);
+
+        queue.enqueue(QueuedPrompt::new("one"));
+        assert_eq!(
+            seen.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the registered wait must be woken"
+        );
+
+        // The wait was woken, so its registration is spent until it polls again: a second deposit
+        // must not wake it a second time.
+        queue.enqueue(QueuedPrompt::new("two"));
+        assert_eq!(
+            seen.0.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a woken waker must be TAKEN off the list — cloning it leaves one entry per wait ever \
+             armed, and wakes them all again on every deposit"
+        );
+
+        // Re-registering (what a re-poll does) puts it back, so a take never loses a live wait.
+        queue.register_waker(&waker);
+        queue.enqueue(QueuedPrompt::new("three"));
+        assert_eq!(
+            seen.0.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "a wait that registers again after a take is woken again"
         );
     }
 

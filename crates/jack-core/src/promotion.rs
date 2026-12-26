@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::task::AtomicWaker;
+use jack_provider::ProviderError;
 
 /// How long a foreground sub-agent run may take before it moves to the background. The
 /// compile-time **default**; the live value comes from [`thresholds`], which honours the operator
@@ -272,6 +273,124 @@ where
     }
 }
 
+/// #797: an operator prompt arriving is the **other** reason a foreground run stops being
+/// foreground.
+///
+/// The promote budget alone is blind to what the operator is doing: on 2026-12-22 a lead sat inside
+/// one foreground `Agent` call for 2 h 23 min while a stop request typed at 10:40 stayed "queued —
+/// the model sees it at the next tool call". There was no next tool call. A message the operator
+/// typed is a reason to hand the lead back its turn *now*, not in 120 s, so it joins the budget as a
+/// second detachment trigger.
+///
+/// Asked "is an operator prompt waiting that no agent has delivered yet", NOT compared against a
+/// snapshot of the queue: the `delivered` marks already tell the two cases apart. A prompt folded
+/// before the spawn is marked, so it stays put; one typed during the run is unmarked, so it fires
+/// at once. A baseline snapshot gets this wrong twice over -- it misses a prompt typed while the
+/// model was still producing the `Agent` call (the prompt is already in the queue when the spawn
+/// snapshots, so it never fires), and it reads a folded prompt as new.
+pub struct OperatorWatch {
+    queue: crate::agent::PromptQueue,
+}
+
+impl OperatorWatch {
+    /// Watch a queue for an operator prompt that has not been delivered to any agent yet.
+    #[must_use]
+    pub fn new(queue: crate::agent::PromptQueue) -> Self {
+        Self { queue }
+    }
+
+    /// Is such a prompt waiting? See the type doc for why a delivered mark, not a snapshot.
+    #[must_use]
+    fn fired(&self) -> bool {
+        self.queue.has_undelivered_operator()
+    }
+}
+
+/// Why a foreground run was taken out of the foreground.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detach {
+    /// The promote budget expired with nothing said.
+    Budget,
+    /// The operator typed something while the run was in the foreground.
+    Operator,
+}
+
+/// Which side of [`race_preempted`] fired.
+enum Shot<T> {
+    Done(T),
+    Preempt,
+    Elapsed,
+}
+
+/// [`race_boxed`] against an [`OperatorWatch`] as well as the budget.
+///
+/// The run is polled **first** for the reason [`race_boxed`] documents, and the operator condition
+/// before the timer: a prompt arriving at the same instant the budget expires is attributed to the
+/// operator, which is the more informative of the two reasons. Both arms hand the **same untaken
+/// box** back, so a caller adopting it continues the run where it stands whichever fired.
+///
+/// A `None` watch is exactly [`race_boxed`] — no second poll source, so a runner with no queue pays
+/// nothing for this.
+pub async fn race_preempted<T>(
+    mut work: RunFut<T>,
+    budget: Duration,
+    watch: Option<&OperatorWatch>,
+) -> Result<T, (RunFut<T>, Detach)> {
+    let mut timer = Box::pin(after(budget));
+    let shot = futures_util::future::poll_fn(|cx: &mut std::task::Context<'_>| {
+        if let std::task::Poll::Ready(value) = work.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Shot::Done(value));
+        }
+        if let Some(watch) = watch {
+            // Registered every poll, so a prompt enqueued mid-wait re-polls this future instead of
+            // waiting out the timer.
+            watch.queue.register_waker(cx.waker());
+            if watch.fired() {
+                return std::task::Poll::Ready(Shot::Preempt);
+            }
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Shot::Elapsed);
+        }
+        std::task::Poll::Pending
+    })
+    .await;
+    match shot {
+        Shot::Done(value) => Ok(value),
+        Shot::Preempt => Err((work, Detach::Operator)),
+        Shot::Elapsed => Err((work, Detach::Budget)),
+    }
+}
+
+/// [`race_with_hint`] with an [`OperatorWatch`] as a third source, for the #797 spawn hand-off.
+///
+/// The hint is only ever announced on the budget crossing: a run the operator preempted left the
+/// foreground just as early as one that finished, so "it will move to the background after 120 s"
+/// would be stale by the time the lead read it.
+pub async fn race_preempted_with_hint<F: Future + Send + 'static>(
+    work: F,
+    thresholds: Thresholds,
+    watch: Option<&OperatorWatch>,
+    on_hint: impl FnOnce(),
+) -> Result<F::Output, (RunFut<F::Output>, Detach)>
+where
+    F::Output: Send + 'static,
+{
+    let boxed: RunFut<F::Output> = Box::pin(work);
+    let Some(hint) = thresholds.hint else {
+        return race_preempted(boxed, thresholds.promote, watch).await;
+    };
+    match race_preempted(boxed, hint, watch).await {
+        Ok(value) => Ok(value),
+        // The operator spoke inside the hint window: say nothing, just hand it over.
+        Err((suspended, Detach::Operator)) => Err((suspended, Detach::Operator)),
+        Err((suspended, Detach::Budget)) => {
+            on_hint();
+            race_preempted(suspended, thresholds.promote.saturating_sub(hint), watch).await
+        }
+    }
+}
+
 /// Resolve once `delay` has elapsed.
 ///
 /// Runtime-agnostic by construction: jack-core carries no executor (`jack-core/Cargo.toml` has tokio
@@ -317,6 +436,316 @@ pub(crate) async fn after(delay: Duration) {
         }
     })
     .await
+}
+
+/// Shared state between the worker polling a run and the future the lead awaits (#921).
+struct Slot<T> {
+    out: std::sync::Mutex<Option<T>>,
+    work: std::sync::Mutex<Option<RunFut<T>>>,
+    /// Set once the first poll has RETURNED (see the comment at its store).
+    entered: AtomicBool,
+    /// Woken when `entered` flips, so the caller need not spin for it.
+    enter_waker: AtomicWaker,
+    fallback: AtomicBool,
+    /// Set by [`Abandon`]'s drop: the worker must stop at its next opportunity.
+    abandoned: AtomicBool,
+    waker: AtomicWaker,
+    /// #921 review (2): the waker of the poll **in flight** on the worker, registered there.
+    ///
+    /// `waker` above is the lead's own, and the worker is not parked on it — it sits inside
+    /// `block_on` polling the run. With no token there is nothing else to reach the worker with, so
+    /// a run parked on a future that never wakes kept its thread for ever. Waking the run's own
+    /// waker makes `block_on` re-poll, the poll sees `abandoned` and returns, and the run is dropped.
+    work_waker: AtomicWaker,
+}
+
+/// #921: stop a run on the way out. Dropping the returned future is how a torn-down turn, an Esc
+/// and a `ctrl+k` abort reach the run — before this issue, dropping the future stopped the child
+/// because the child *was* the future on the caller's stack. A worker keeps polling regardless, so
+/// without this a cancelled helper would go on editing files.
+///
+/// The child's own token stops the round **in flight** (`Bash` kills its process group), and
+/// `abandoned` stops the next poll and drops the run at the worker's next opportunity. A future that
+/// is *taken* by `adopt` is not dropped and so is not abandoned: it has merely changed executor.
+struct Abandon<T> {
+    slot: Arc<Slot<T>>,
+    token: Option<crate::tasks::CancelToken>,
+    /// #921 review (1): cleared once the run has actually finished. An atomic so the polling
+    /// closure can disarm through the shared borrow it holds (and so the future stays `Sync`).
+    armed: AtomicBool,
+}
+
+impl<T> Drop for Abandon<T> {
+    fn drop(&mut self) {
+        self.slot.abandoned.store(true, Ordering::SeqCst);
+        // #921 review (1): only while ARMED. The returned future is dropped on the way out of a
+        // normal finish too — `poll_fn` is dropped after it has gone `Ready` — so cancelling here
+        // unconditionally cancelled a token belonging to a child that had finished all its work.
+        // The runner reads `is_cancelled()` after that drop, so every completed helper was recorded
+        // `Cancelled` (and a helper kept for `continue_named` could not take another round). A
+        // disarmed drop leaves the token alone; only a real stop cancels.
+        if self.armed.load(Ordering::SeqCst) {
+            if let Some(token) = &self.token {
+                token.cancel();
+            }
+        }
+        self.slot.waker.wake();
+        // #921 review (2): reach the worker too. `slot.waker` is the LEAD's waker and the worker is
+        // not parked on it — it is inside `block_on`, parked on the run's own waker. With no token
+        // nothing else can wake it, so a run suspended on a future that never wakes kept its thread
+        // for ever. This re-polls the run, its poll sees `abandoned` and returns, and the run drops.
+        self.slot.work_waker.wake();
+    }
+}
+
+impl<T> Abandon<T> {
+    /// A run that has returned is not being abandoned, so its token stays uncancelled.
+    fn disarm(&self) {
+        self.armed.store(false, Ordering::SeqCst);
+    }
+}
+
+/// #921: poll a run on a thread of its own, so the lead's own poll never enters it.
+///
+/// The race above can only hand a run back while **the lead is polling** — and a run whose body
+/// blocks (the wire's own `recv()`, a `Bash` sitting in `try_wait`) never returns to the runtime, so
+/// neither the timer arm nor the operator arm is ever reached and the lead is frozen for the whole
+/// command. Moving the poll itself off the lead's thread is what makes those arms reachable: this
+/// future returns `Pending` on the first poll and wakes when the worker is done, so what the lead
+/// waits on is a waker, never the child's stack.
+///
+/// The run is expected to pair its **child with the outcome** ([`catch_panics`] is what makes that
+/// safe), because the foreground path records a named spawn after the report and the detach path
+/// hands the child to the dispatcher — the child must outlive the run either way.
+///
+/// A worker thread that cannot be started falls back to an inline poll, so the only cost of the
+/// fallback is the very blocking this issue is about — never a lost run.
+pub fn off_thread<T>(
+    work: RunFut<T>,
+    token: Option<crate::tasks::CancelToken>,
+) -> impl Future<Output = T>
+where
+    T: Send + 'static,
+{
+    /// How long the caller waits for the run to be OPENED before it hands its own turn back. The
+    /// first poll returns in microseconds for a child that reaches its provider immediately, so this
+    /// is a ceiling, not a cost: only a first poll that blocks (a `Bash` in `try_wait`) spends it,
+    /// and it is bounded so such a child still hands the lead its turn.
+    const OPEN_WAIT: Duration = Duration::from_millis(100);
+    let slot = Arc::new(Slot::<T> {
+        out: std::sync::Mutex::new(None),
+        work: std::sync::Mutex::new(Some(work)),
+        entered: AtomicBool::new(false),
+        enter_waker: AtomicWaker::new(),
+        fallback: AtomicBool::new(false),
+        abandoned: AtomicBool::new(false),
+        waker: AtomicWaker::new(),
+        work_waker: AtomicWaker::new(),
+    });
+    // The run may reach `tokio::spawn` (a named continuation does), so the worker needs a runtime —
+    // the same current-thread shape the background dispatcher uses. `enable_all` is not optional: a
+    // run polled inline used to inherit the caller's runtime, and that is where its timer driver
+    // came from — without one here, any child that awaits `tokio::time` never wakes.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok();
+    // A current-thread runtime drives only the futures `block_on` polls; what the child hands to
+    // `tokio::spawn` (a named continuation, a background `Bash`, a memory commit) would then be
+    // dropped with this runtime and never run. Entering the SESSION's handle means those spawns land
+    // on the session's own runtime and outlive the child, exactly as they did while the child was
+    // polled on the lead's thread. `None` when the caller is outside a runtime, which is the only
+    // case where the worker's own runtime has to serve.
+    let handle = tokio::runtime::Handle::try_current().ok();
+    // #921: `peer_origin` and the child-bound test window are **thread-local**, so a run moved to a
+    // worker would read `Operator` (and authorise a tool nothing should have authorised, #419) and
+    // would not see the caller's cap override. Both are captured here, on the caller's thread, and
+    // installed on the worker before the run is polled for the first time. Taking them up front
+    // rather than in the worker is the point: by then the calling frame is gone.
+    // #921 review (5): `capture()` answers `None` for "no scope on this thread", which
+    // `enter_captured` reads as `UntrustedPeer` — fail-closed, and right for a pool worker, but the
+    // caller HERE is a live turn, and an ordinary operator turn with no latch holds no scope. Read
+    // without the fallback, every helper spawned by a clean operator turn landed on the strictest
+    // origin and was refused anything outside the workspace. `current_origin()` is what the rest of
+    // the turn reads on this thread, so it is the honest answer for a caller that is a turn.
+    let captured = jack_perm::peer_origin::capture().or_else(|| {
+        Some((
+            jack_perm::peer_origin::current_origin(),
+            jack_perm::peer_origin::UntrustedText::default(),
+        ))
+    });
+    #[cfg(test)]
+    let window = crate::child_bound::test_env::held();
+    #[cfg(not(test))]
+    let window = false;
+    // Started HERE rather than on the first poll, so the child is already being driven: the lead's
+    // first poll then only waits on a waker, never on the child's own stack.
+    let started = match runtime {
+        Some(runtime) => {
+            let worker = Arc::clone(&slot);
+            std::thread::Builder::new()
+                .name("jack-child".to_owned())
+                .spawn(move || {
+                    // #921: installed on the worker BEFORE the first poll, so the child's very
+                    // first tool call already reads the lead's latch rather than `Operator`.
+                    let _scope = jack_perm::peer_origin::enter_captured(captured);
+                    // Held across the whole run, so every `tokio::spawn` the child makes lands on
+                    // the session runtime instead of dying with this worker's own.
+                    let _session = handle.as_ref().map(tokio::runtime::Handle::enter);
+                    if window {
+                        // #921: the cap override is a thread-local window, so the worker must hold
+                        // it too — otherwise the child reads the shipped defaults and runs to its
+                        // safety valve instead of the bound under test.
+                        #[cfg(test)]
+                        crate::child_bound::test_env::mark_held();
+                    }
+                    let Some(work) = worker.work.lock().ok().and_then(|mut held| held.take())
+                    else {
+                        return;
+                    };
+                    let mut work = Box::pin(work);
+                    let mut first = true;
+                    runtime.block_on(futures_util::future::poll_fn(
+                        |cx: &mut std::task::Context<'_>| {
+                            // #921 review (3): `block_on` ENTERS THE WORKER'S OWN runtime, which
+                            // shadows the `_session` guard held for the thread body — so a
+                            // `tokio::spawn` the run makes lands on this worker and is dropped with
+                            // it. Entering the session handle around the poll itself puts it back
+                            // for exactly the window the run is executing in.
+                            let _session = handle.as_ref().map(tokio::runtime::Handle::enter);
+                            // #921 review (2): keep the in-flight waker where the drop can reach
+                            // it. `block_on` parks on THIS waker, so waking it is the only way to
+                            // re-poll a run that suspended on a future which never wakes.
+                            worker.work_waker.register(cx.waker());
+                            let polled = work.as_mut().poll(cx);
+                            // #921: the run counts as OPENED once its first poll has RETURNED —
+                            // not as it begins. Beginning is not enough: a preemption at that
+                            // point would hand over a run that had not yet reached its provider,
+                            // and a re-dispatch would then open it a second time.
+                            if first {
+                                first = false;
+                                worker.entered.store(true, Ordering::SeqCst);
+                                worker.enter_waker.wake();
+                            }
+                            if let std::task::Poll::Ready(pair) = polled {
+                                if let Ok(mut held) = worker.out.lock() {
+                                    *held = Some(pair);
+                                }
+                                return std::task::Poll::Ready(());
+                            }
+                            // #921: a dropped run stops HERE — the poll in flight has already been
+                            // asked to stop through the child's token; this ends the loop before
+                            // the next round can start, and the boxed run is dropped below.
+                            if worker.abandoned.load(Ordering::SeqCst) {
+                                return std::task::Poll::Ready(());
+                            }
+                            std::task::Poll::Pending
+                        },
+                    ));
+                    drop(work);
+                    worker.waker.wake();
+                })
+                .map(|_| ())
+                .map_err(|_| ())
+        }
+        // No runtime either: the run is untouched in the slot, so the inline path below takes it.
+        None => Err(()),
+    };
+    // A refused start leaves the run in the slot and it is polled inline by the caller.
+    if started.is_err() {
+        slot.fallback.store(true, Ordering::SeqCst);
+    }
+    // #921: dropping this future is how Esc, ctrl+k and a torn-down turn reach the child. Moved into
+    // the closure so it lives exactly as long as the future does — and NOT dropped when `adopt`
+    // takes the future over, which is why handing a run to another executor is not a stop.
+    let abandon = Abandon {
+        slot: Arc::clone(&slot),
+        token,
+        armed: AtomicBool::new(true),
+    };
+    let mut waited = false;
+    futures_util::future::poll_fn(move |cx: &mut std::task::Context<'_>| {
+        let _guard = &abandon;
+        if let Some(out) = slot.out.lock().ok().and_then(|mut out| out.take()) {
+            // The run has returned, so this is a finish, not a stop.
+            abandon.disarm();
+            return std::task::Poll::Ready(out);
+        }
+        if slot.fallback.load(Ordering::SeqCst) {
+            // Nothing is on a worker: poll it here, exactly as it was before this issue.
+            let polled = slot
+                .work
+                .lock()
+                .ok()
+                .and_then(|mut held| held.as_mut().map(|work| work.as_mut().poll(cx)));
+            return match polled {
+                Some(std::task::Poll::Ready(pair)) => {
+                    abandon.disarm();
+                    std::task::Poll::Ready(pair)
+                }
+                _ => std::task::Poll::Pending,
+            };
+        }
+        slot.waker.register(cx.waker());
+        // Re-check after registering: the worker may already be done, and a `Pending` over a filled
+        // slot would never be woken.
+        if let Some(out) = slot.out.lock().ok().and_then(|mut out| out.take()) {
+            abandon.disarm();
+            return std::task::Poll::Ready(out);
+        }
+        // #921 review (6): wait for the run to be OPENED, but at most ONCE per spawn. This used to
+        // park the session's own executor for up to `OPEN_WAIT` on EVERY poll until the first poll
+        // returned, so a child whose first call blocks for minutes cost 100 ms per wake on the
+        // lead's thread. The worker drives the run regardless, so only the first hand-over needs the
+        // open guaranteed — after that a bare `Pending` is answered by the worker's wake, not a clock.
+        if !waited {
+            waited = true;
+            if !slot.entered.load(Ordering::SeqCst) {
+                let deadline = std::time::Instant::now() + OPEN_WAIT;
+                while !slot.entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    std::thread::park_timeout(Duration::from_millis(2));
+                }
+            }
+        }
+        std::task::Poll::Pending
+    })
+}
+
+/// Run `work`, turning a panic in it into an ordinary [`ProviderError::Panicked`].
+///
+/// A child's run is polled off the lead's thread (#921), where an unwind can no longer travel up the
+/// lead's own stack and end its turn. Catching **per poll** is what lets that happen: a child's
+/// state is not `UnwindSafe`, so `catch_unwind` cannot wrap the `.await`, but it can wrap each poll
+/// — the future is dropped once it has unwound, and the caller's frame, which owns the child,
+/// carries on and still hands it back.
+pub fn catch_panics<F>(work: F) -> impl Future<Output = Result<F::Output, ProviderError>>
+where
+    F: Future,
+{
+    let mut work = Box::pin(work);
+    let mut caught = false;
+    futures_util::future::poll_fn(move |cx: &mut std::task::Context<'_>| {
+        if caught {
+            return std::task::Poll::Ready(Err(ProviderError::Panicked("panic".to_owned())));
+        }
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(std::task::Poll::Ready(value)) => std::task::Poll::Ready(Ok(value)),
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Err(payload) => {
+                caught = true;
+                std::task::Poll::Ready(Err(ProviderError::Panicked(panic_text(&payload))))
+            }
+        }
+    })
+}
+
+/// The payload a panic carried, as text. A payload in neither form `panic!` produces reads `panic`.
+fn panic_text(payload: &Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "panic".to_owned())
 }
 
 #[cfg(test)]
@@ -458,6 +887,131 @@ mod tests {
             Race::Finished(value) => assert_eq!(value, "now"),
             Race::Elapsed(_) => panic!("a ready future must win even with a zero budget"),
         }
+    }
+
+    /// #921: dropping the future is how Esc, `ctrl+k` and a torn-down turn reach a child that no
+    /// longer shares the lead's stack. Before this issue the child WAS the future, so a drop stopped
+    /// it for free; a worker keeps polling regardless, and without [`Abandon`] a cancelled helper
+    /// would go on editing files.
+    ///
+    /// Two claims, both required: the child's token is cancelled (the round in flight is killed) and
+    /// the run stops being polled (no next round starts). The counter is the witness — only the
+    /// second claim can be seen at all, and a token cancel alone would leave the run running.
+    #[tokio::test]
+    async fn dropping_the_future_stops_the_run_on_the_worker() {
+        let token = crate::tasks::CancelToken::new();
+        let polls = Arc::new(AtomicU8::new(0));
+        let counter = Arc::clone(&polls);
+        let work: RunFut<()> = Box::pin(async move {
+            loop {
+                counter.fetch_add(1, Ordering::SeqCst);
+                after(Duration::from_millis(2)).await;
+            }
+        });
+        let mut fut = Box::pin(off_thread(work, Some(token.clone())));
+        // One poll: this is what opens the run on the worker.
+        futures_util::future::poll_fn(|cx| {
+            let _ = std::future::Future::poll(fut.as_mut(), cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // Let it run a few rounds, so "stopped" below is measured against a run that was really
+        // going rather than one that had not started yet.
+        std::thread::sleep(Duration::from_millis(50));
+        let before = polls.load(Ordering::SeqCst);
+        assert!(before >= 2, "the run never started on the worker: {before}");
+
+        drop(fut);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            token.is_cancelled(),
+            "the drop must cancel the child's token — a round already in flight is stopped by it"
+        );
+        let after_drop = polls.load(Ordering::SeqCst);
+        // A round polled between the drop and the worker's next check can add one; a run still
+        // going adds one every 2 ms, so 100 ms of silence is decisive.
+        assert!(
+            after_drop <= before + 2,
+            "the run went on being polled after the drop ({before} -> {after_drop}), so a cancelled \
+             helper would keep working"
+        );
+    }
+
+    /// #921 review (2): with no token the drop wakes only the CALLER's waker, which the worker is
+    /// not parked on — so a run sitting on a future that never wakes keeps its thread for ever.
+    /// The row above cannot see this: its run re-polls every 2 ms by itself.
+    ///
+    /// The witness is a drop flag INSIDE the run, set only when the run itself is dropped. The run
+    /// parks on `pending()`, so nothing but the worker can ever wake it.
+    #[tokio::test]
+    async fn a_dropped_run_with_no_token_is_stopped_without_waiting_for_the_child() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let flag = Flag(Arc::clone(&dropped));
+        let work: RunFut<()> = Box::pin(async move {
+            let _flag = flag;
+            std::future::pending::<()>().await;
+        });
+        // No token at all: `Abandon` has nothing to cancel, so only a waker of the worker's own
+        // can reach it.
+        let mut fut = Box::pin(off_thread(work, None));
+        futures_util::future::poll_fn(|cx| {
+            let _ = std::future::Future::poll(fut.as_mut(), cx);
+            std::task::Poll::Ready(())
+        })
+        .await;
+        std::thread::sleep(Duration::from_millis(50));
+        drop(fut);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while !dropped.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the run was still parked after the drop: with no token the worker is never woken, so \
+             a child that suspends on a future that does not wake holds its thread for ever"
+        );
+    }
+
+    /// #921 review (3): a run may reach `tokio::spawn`. `Runtime::block_on` enters its own runtime,
+    /// so inside the run `Handle::current()` is the WORKER's — a task spawned there dies with it
+    /// when the run returns. Entering the session handle only around the thread body is shadowed by
+    /// `block_on`'s own enter, which is why this needs the session handle inside the poll closure.
+    #[tokio::test]
+    async fn a_task_the_run_spawns_outlives_the_run() {
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::clone(&done);
+        let work: RunFut<u8> = Box::pin(async move {
+            tokio::spawn(async move {
+                after(Duration::from_millis(50)).await;
+                worker_done.store(true, Ordering::SeqCst);
+            });
+            // Return at once: a spawn that did not leave the worker's runtime is dropped here.
+            7
+        });
+        assert_eq!(off_thread(work, None).await, 7);
+        // Yield to the SESSION's runtime instead of blocking on it. The spawned task belongs there
+        // now, and a `#[tokio::test]` runtime is current-thread: a `std::thread::sleep` in this
+        // loop blocks the only thing that could drive the task, so its timer never fires and the
+        // assertion fails on a machine where the 300 ms simply ran out. Awaiting drives it — and
+        // keeps the test honest, since a task wrongly left on the worker's own runtime would still
+        // never run here.
+        for _ in 0..60 {
+            if done.load(Ordering::SeqCst) {
+                break;
+            }
+            after(Duration::from_millis(10)).await;
+        }
+        assert!(
+            done.load(Ordering::SeqCst),
+            "the spawned task never finished: it was left on the worker's runtime and dropped with \
+             it, exactly as a named continuation or a background command would be"
+        );
     }
 
     #[test]

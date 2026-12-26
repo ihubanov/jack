@@ -839,14 +839,35 @@ impl SteerDesk {
     /// second turn that reset them would report the last turn's work as zero. What is cleared is
     /// the evidence buffer and the two counting rules' latches (which triggers fired, whether the
     /// one steer was spent), because those are per-turn by definition.
+    ///
+    /// Two things also survive, for one reason: they describe WORK STILL IN FLIGHT rather than the
+    /// turn that observed it (#921). A queued interrupt has not been taken yet, and a child's
+    /// failure streak is a property of that child, not of the turn.
+    ///
+    /// Before #921 neither could vanish, because the lead waited in place for its child: every
+    /// firing was taken inside the turn that judged it. A detach now hands the lead its answer in a
+    /// NEW turn, so the boundary arrives between the judgement and the assembly that would have
+    /// applied it. Measured (`s4_a_child_going_nowhere_…`): the child's third failure queued the
+    /// interrupt in the very turn that returned the lead's answer, this reset then wiped it before
+    /// `apply_companion_interrupt` ran, and the whole stage reported `interrupts=0` with a trace
+    /// reading `queue=true` at the reset.
     pub fn reset_turn(&self) {
         let mut inner = self.inner.lock_ok();
         // The ARM is not turn state: it was resolved once from the switch at construction, so
         // rebuilding `Inner` wholesale would silently disarm the stage after the first turn and
         // make S4 an armed-once-then-inert stage.
         let armed = inner.interrupt_armed;
+        // #921: the in-flight pair, taken before the wholesale replace below drops them. The take
+        // is per-turn on the far side: a carried interrupt is applied once, because
+        // `take_interrupt` empties the queue as it hands it over.
+        let carried = inner.interrupt.take();
+        let pending = inner.interrupt_pending;
+        let streaks = std::mem::take(&mut inner.child_failures);
         *inner = Inner {
             interrupt_armed: armed,
+            interrupt: carried,
+            interrupt_pending: pending,
+            child_failures: streaks,
             ..Inner::default()
         };
     }
@@ -938,7 +959,15 @@ impl Inner {
             } => {
                 // The result carries no name; the call before it does. A dropped call event means
                 // no attribution, and an unattributed result is skipped rather than guessed at.
-                let name = self.calls.get(call_id).cloned()?;
+                let Some(name) = self.calls.get(call_id).cloned() else {
+                    jack_provider::debug::log(&format!(
+                        "jack-companion: agent={} event=trace unattributed call_id={call_id} \
+                         known={}",
+                        agent.as_str(),
+                        self.calls.len()
+                    ));
+                    return None;
+                };
                 // T4: a CHILD failing call after call with nothing succeeding. Lead results are
                 // T1's — a lead that fails three times is the turn's own problem and has the
                 // directive for it, while a child's streak is evidence that the child itself is
@@ -1088,15 +1117,22 @@ mod tests {
         }
     }
 
-    /// Fail `child` `n` times in a row, returning the last observe result.
+    /// Fail `child` `n` times in a row, returning the first trigger that fired.
     fn fail_child(desk: &SteerDesk, child: &str, n: u32) -> Option<(Trigger, Action)> {
-        let mut last = None;
+        // The FIRST firing, not the last (#921). A child's streak is carried across a turn reset on
+        // purpose, so a turn that begins with the streak already at 2 fires T4 on its very first new
+        // failure, and the two after that are the same trigger again — rule 1 suppresses them.
+        // Reading the last observe therefore reported `None` for a turn that had fired perfectly
+        // well, and the reset row read as inert.
+        let mut fired = None;
         for i in 0..n {
             let id = format!("{child}-{i}");
             desk.observe(&child_call(child, &id, "Bash"));
-            last = desk.observe(&child_result(child, &id, true));
+            if let Some(hit) = desk.observe(&child_result(child, &id, true)) {
+                fired = fired.or(Some(hit));
+            }
         }
-        last
+        fired
     }
 
     /// Drive T1 to its firing as the turn's steer, leaving the steer slot spent.
