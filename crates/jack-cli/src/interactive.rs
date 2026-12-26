@@ -3857,11 +3857,19 @@ pub async fn run_interactive(
         // the field consumed it, so the reader drops the paste instead of inserting it into the
         // composer — the composer is not the thing being edited then.
         move |text| {
-            if !paste_ui.question_is_typing() {
-                return false;
+            // #942: a paste is never an answer. While the question field is taking text it is the
+            // editor, so the field keeps it (#899); otherwise it belongs to the composer, and an
+            // open dialog starts holding the keyboard from here on.
+            if paste_ui.question_is_typing() {
+                paste_ui.question_paste(text);
+                return true;
             }
-            paste_ui.question_paste(text);
-            true
+            // #958: no paste flag — the text below lands in the composer, so the composer itself
+            // is what says typing was under way, and it stops saying it when the line is sent.
+            if paste_ui.modal_is_permission() || paste_ui.modal_is_question() {
+                paste_ui.dialog_took_typing();
+            }
+            false
         },
         move |text, caret| composer_ui.set_composer_caret(text, caret),
         move |hint| mouse_ui.on_mouse(hint),
@@ -3929,6 +3937,63 @@ pub async fn run_interactive(
             let cycle_mod = mods.contains(crossterm::event::KeyModifiers::SHIFT)
                 || mods.contains(crossterm::event::KeyModifiers::CONTROL);
             if cycle_arrow && cycle_mod {
+                return ModalRoute::NotOpen;
+            }
+            // #942: a dialog that opened OVER typing already under way draws itself but does not
+            // take the keyboard — every key keeps going to the composer, so the operator finishes
+            // the line they were writing and Enter still sends it. Tab or a plain arrow TAKES the
+            // dialog on purpose: it arms and the key is CONSUMED, so the taking key only takes. A
+            // key that armed and then acted would be two things at once — `Tab` is also
+            // `QuestionKey::Next`, so at the first of several questions it would page past one
+            // unseen, and an arrow would move a cursor the operator has not looked at yet. An open
+            // typed-answer field is exempt, being the editor itself.
+            //
+            // #958: `Esc` while held drops the hold and nothing else. Letting it fall through would
+            // reach the composer path, whose own rule reads a single Esc as "abort the streaming
+            // turn" — and a turn is always running behind a dialog, so one Esc would kill the turn
+            // the operator is waiting on while the line stayed typed. Arming is exactly "drop the
+            // hold"; the NEXT Esc then reaches the dialog and cancels, as it did before.
+            if modal_ui.dialog_holds_keyboard() && !modal_ui.question_is_typing() {
+                if matches!(
+                    code,
+                    crossterm::event::KeyCode::Tab
+                        | crossterm::event::KeyCode::Esc
+                        | crossterm::event::KeyCode::Up
+                        | crossterm::event::KeyCode::Down
+                        | crossterm::event::KeyCode::Left
+                        | crossterm::event::KeyCode::Right
+                ) {
+                    modal_ui.arm_dialog();
+                    return ModalRoute::Consumed;
+                } else if matches!(code, crossterm::event::KeyCode::Char(_))
+                    && (mods.contains(crossterm::event::KeyModifiers::CONTROL)
+                        || mods.contains(crossterm::event::KeyModifiers::ALT))
+                {
+                    // `ctrl+c` and friends stay answers for the dialog, so a held prompt is never
+                    // un-refusable from the composer. None of them ALLOW anything (#958): the dialog
+                    // table binds only Enter (confirm) and shift+Tab (allow-always cursor move), and
+                    // `ctrl+e` (explain) resolves nothing, so a chord can at most refuse.
+                } else {
+                    return ModalRoute::NotOpen;
+                }
+            } else if modal_ui.modal_is_question()
+                && !modal_ui.question_is_typing()
+                && matches!(code, crossterm::event::KeyCode::Char(_)
+                    if !mods.contains(crossterm::event::KeyModifiers::CONTROL)
+                        && !mods.contains(crossterm::event::KeyModifiers::ALT))
+            {
+                // #942 (b): a question dialog with no draft behind it still answers to the arrows,
+                // Enter and Esc, but a line of ordinary letters is never a choice — it is the start
+                // of a message, so it goes to the composer and the dialog holds from here. This
+                // stays off the PERMISSION dialog because there a letter already means something:
+                // `y` on the workspace-trust prompt is the explicit yes (#495).
+                //
+                // #958: a DIGIT is a letter here too. The options are drawn numbered, but a number
+                // is not a choice — the dialog has no digit key, so a digit used to end in
+                // `_ => None` and be swallowed as "no meaning", losing the opening character of
+                // `3 things to change`. Digits keep their meaning on the PERMISSION dialog, which
+                // has its own table below.
+                modal_ui.dialog_took_typing();
                 return ModalRoute::NotOpen;
             }
             // #247: a MODAL owns the keyboard while it is open. `Up`/`Down` navigate, `Enter`
