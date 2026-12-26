@@ -2233,10 +2233,10 @@ mod tests {
             1,
             "still exactly one real closing tag — the frame's own: {framed}"
         );
-        // A bare `&` in ordinary body text stays visible as `&amp;`.
+        // A lone `&` in ordinary body text is code, copied byte for byte.
         assert!(
-            escape_frame_tags("a & b") == "a &amp; b",
-            "a bare ampersand is escaped: {:?}",
+            escape_frame_tags("a & b") == "a & b",
+            "a lone ampersand between words forges no frame: {:?}",
             escape_frame_tags("a & b")
         );
     }
