@@ -549,7 +549,9 @@ impl ToolSet {
     /// captured description and schema — the same idiom the CLI already uses to wire `Monitor`'s
     /// sink. Callers that never call this keep the purely in-memory tool, unchanged.
     pub fn register_with_journal(&mut self, journal: jack_graph::Journal) {
-        self.register(Arc::new(TodoWrite::with_journal(journal)));
+        // #932: this is the LEAD's planning surface (a child's `TodoWrite` is the read-only,
+        // journal-less one), so a non-empty list written here is the plan act that lifts a ctrl+k.
+        self.register(Arc::new(TodoWrite::with_journal(journal).with_lead_plan()));
     }
 
     /// Open or close the out-of-workspace read gate (#680).

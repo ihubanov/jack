@@ -1668,9 +1668,23 @@ impl NotificationChannel {
 
 /// #891: the process-wide source of [`QueuedPrompt::seq`]. Monotonic and never reused, so a row
 /// and its delivery agree even when two queued prompts carry identical text.
-fn next_queued_seq() -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+static NEXT_QUEUED_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The value the fetch_added slot lands on, POST-increment (#932).
+///
+/// `fetch_add` yields the value *before* the add, and `queued_seq_now` reads the counter's current
+/// value — so returning the pre-increment value would hand the first prompt after a `ctrl+k` a `seq`
+/// EQUAL to the stop mark, and the seam's strict `>` would never lift the stop.
+pub fn next_queued_seq() -> u64 {
+    NEXT_QUEUED_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// #932: the counter's current value. `ctrl+k` records this as its stop mark, so any operator
+/// prompt created afterwards carries a strictly greater `seq` and can lift the stop once the lead
+/// has read it.
+#[must_use]
+pub fn queued_seq_now() -> u64 {
+    NEXT_QUEUED_SEQ.load(Ordering::Relaxed)
 }
 
 /// #400: who authored a queued prompt — the operator, the team inbox, or a due schedule.
@@ -1880,6 +1894,13 @@ pub struct PromptQueue {
     /// Only the asking owner's marks are touched now, so one agent's teardown cannot reach
     /// another's delivery.
     delivered: Arc<Mutex<std::collections::HashMap<String, String>>>,
+    /// #932: the highest `seq` of an **operator** message the LEAD has read. One number that only
+    /// ever grows, so it survives the turn settling — which the `delivered` marks do not, since
+    /// `discard_delivered_by` drops them and a message that OPENS a turn is never in the queue by
+    /// the time the seam looks. Set at the fold and when an operator message opens a turn, and only
+    /// by [`LEAD_OWNER`]: a child folding the operator's words is not the lead reading them, and a
+    /// peer, schedule or machine delivery is not the operator asking.
+    lead_read_seq: Arc<AtomicU64>,
     /// #744: woken when a prompt is enqueued, so a turn blocked on something that is **not** a
     /// model call can yield to the operator instead of waiting the block out. Before this the
     /// only way a prompt surfaced was the next tool round, which a lead blocked on a graph pool
@@ -2039,6 +2060,46 @@ impl PromptQueue {
             .filter(|prompt| !delivered.contains_key(&prompt.peek_key()))
             .cloned()
             .collect()
+    }
+
+    /// #932: the highest `seq` of an **operator** message the lead has READ, `0` when none.
+    ///
+    /// This is the watermark the dispatch seam compares a ctrl+k mark against: a pool may start
+    /// again only once the lead has read an operator message issued after the key.
+    ///
+    /// It is one number that only grows, NOT a query over the queue. Two things broke the queued
+    /// version: `discard_delivered_by` drops a folded prompt when the turn settles, and a message
+    /// that OPENS a turn is never in the queue by the time the seam looks. Either way the queue is
+    /// empty again at exactly the moment the seam needs the answer — ctrl+k, the turn ends, the
+    /// operator types a new request, and the pool stayed stopped for ever.
+    ///
+    /// Set at the fold ([`Self::peek_queued_prompts`]) and by a turn that OPENS on an operator
+    /// message ([`Self::note_operator_turn_open`]), so "read" covers both ways the words reach the
+    /// model. Never by a child's mark: a child folding the operator's words is not the lead reading
+    /// them. Never by a peer, schedule or machine delivery either — only the operator may restart a
+    /// pool the operator stopped.
+    #[must_use]
+    pub fn delivered_operator_seq(&self) -> u64 {
+        self.lead_read_seq.load(Ordering::Relaxed)
+    }
+
+    /// #932: record that the lead has read operator prompts up to `seq`. Monotonic — a lower value
+    /// arriving late (an older prompt folded after a newer one) never walks the watermark back.
+    pub fn note_operator_read(&self, seq: u64) {
+        self.lead_read_seq.fetch_max(seq, Ordering::Relaxed);
+        // #932: mirror it into the process hold too. The plan acts that lift a stop live in
+        // `jack-tools` (the `TodoWrite` tool), which cannot see this agent, so the hold is what they
+        // ask whether the read has happened. Both callers are the LEAD's — a child folding the
+        // operator's words is not the lead having read them, so it must not arm the gate.
+        crate::graph_workers::note_pool_read(seq);
+    }
+
+    /// #932: an operator message OPENED this turn, so the lead read it before any tool round and
+    /// before this turn can reach the dispatch seam. Called by the REPL, which is the lead; a child
+    /// never takes a turn off the queue, so it never lands here. A peer, schedule or machine
+    /// delivery is not passed at all — the seam lifts only for what the operator wrote.
+    pub fn note_operator_turn_open(&self, seq: u64) {
+        self.note_operator_read(seq);
     }
 
     /// Remove and return every pending prompt **no agent** has delivered yet, oldest first.
@@ -3389,6 +3450,41 @@ fn is_verify_steer(messages: &[Message]) -> bool {
 
 fn latest_user_task(messages: &[Message]) -> String {
     latest_user_task_skipping(messages).0
+}
+
+/// #924 (3): the newest ask and WHO asked it, for the subtree brief.
+///
+/// [`latest_user_task`] deliberately SKIPS a machine delivery so the task identity does not flip on
+/// a peer's arrival. The BRIEF has the opposite need: it must describe the turn that actually opened
+/// this one, because that is the text the plan was made from. So the newest non-meta user turn is
+/// taken whatever its origin, and the origin is labelled rather than hidden — a peer's "merge it"
+/// reported as the operator's own words is what mislabelled the whole tree below it.
+fn latest_task_and_source(
+    messages: &[Message],
+) -> Option<(String, crate::graph_workers::AskSource)> {
+    use crate::graph_workers::AskSource;
+    let message = messages.iter().rev().find(|message| {
+        message.is_user_turn() && !message.is_meta() && !message.is_tool_result()
+    })?;
+    let head = match message.content.first() {
+        Some(ContentBlock::Text { text }) => text.trim_start().to_string(),
+        _ => String::new(),
+    };
+    // A machine delivery says who by its own frame; the peer frames name a peer outright.
+    let source =
+        if head.starts_with("<peer-message from=") || head.starts_with("<cross-session-message") {
+            AskSource::Peer
+        } else if MACHINE_DELIVERIES
+            .iter()
+            .any(|delivery| head.starts_with(delivery))
+        {
+            AskSource::Machine
+        } else {
+            AskSource::Operator
+        };
+    let digest_bound = transcript_has_monitor_digest(messages);
+    let ask = operator_words_of(message, digest_bound);
+    (!ask.trim().is_empty()).then_some((ask, source))
 }
 
 /// [`latest_user_task`], and whether the search had to step OVER a machine delivery to reach the
@@ -5045,6 +5141,12 @@ pub struct Agent {
     /// fold budget, no recall armed, or the block was narrowed away by the preflight), and the
     /// ledger then reports zeros rather than a stale figure.
     last_shape: Mutex<Option<crate::token_ledger::ShapeFacts>>,
+    /// #932 review: the operator seq whose stop line is already in this turn's request history, so
+    /// the line is written ONCE per (stop, message). `0` means none. Set by [`Self::stop_line`],
+    /// which is the ONE place the line is built — the fold used to push it into the operator's own
+    /// user message instead, where `operator_words_of` and `latest_user_task` read model text
+    /// (titles) back as the operator's words and a path in a title could grant a folder (#915).
+    stop_line_for: Mutex<Option<u64>>,
     /// #431 probe: the seats and the block identity the `msg0..msg3=` slot hashes cannot see —
     /// where the fold's prefix stops, what the newest message is, and which recalled block this
     /// request carries. Hashes and id sets only, never a body (see [`RequestProbe`]).
@@ -5556,6 +5658,7 @@ impl Agent {
             folded_older: AtomicUsize::new(0),
             user_turns: AtomicU64::new(0),
             last_shape: Mutex::new(None),
+            stop_line_for: Mutex::new(None),
             request_probe: Mutex::new(RequestProbe::default()),
             prev_recall: Mutex::new(None),
             retry_tighten: AtomicBool::new(false),
@@ -5942,6 +6045,10 @@ impl Agent {
         if crate::graph_workers::pool_workers() <= 1 {
             return None;
         }
+        // #932: the operator's stop, at the dispatch seam.
+        if !self.pool_may_dispatch() {
+            return None;
+        }
         let execute = self.graph_execute.as_ref()?;
         let journal = self.graph_journal.as_ref()?;
         let claims = self.graph_claims.as_ref()?;
@@ -5957,6 +6064,40 @@ impl Agent {
             crate::graph_workers::run_graph_workers(journal, claims.clone(), execute.as_ref()).ok();
         self.note_pool_report(report.as_ref());
         report
+    }
+
+    /// #932: may a pool dispatch right now? It answers only "is a stop in force".
+    ///
+    /// The LIFT is not here. Reading the operator's words is not the same as answering them: the
+    /// operator says "stop that, do X instead", and the old row being re-claimed before the model
+    /// has answered starts work they have just replaced. So the stop is lifted by the lead's own
+    /// PLAN ACT — a non-empty `TodoWrite` of the lead, or the planner split written for the
+    /// operator's message, each of them only once the lead has read a later operator message. If the
+    /// lead writes no plan it does the job itself; the old rows stay `Open` and visible.
+    ///
+    /// Shared by BOTH seams on purpose. `run_graph_pool` runs a round synchronously; the yieldable
+    /// `await_graph_pool` SPAWNS one whenever a prompt queue is armed — which in the CLI is always.
+    /// When only the synchronous path gated, the stop was never consulted on the real path.
+    fn pool_may_dispatch(&self) -> bool {
+        let stopped_at = crate::graph_workers::pool_stopped_at();
+        if stopped_at == 0 {
+            return true;
+        }
+        // No queue armed means no operator message can have been read, so a stop in force holds.
+        let read = self
+            .prompts
+            .as_ref()
+            .is_some_and(|prompts| prompts.delivered_operator_seq() > stopped_at);
+        // Only under a stop, so this is rare enough to read: it is the whole F1 decision.
+        jack_provider::debug::log(&format!(
+            "gate932: stopped_at={stopped_at} delivered={:?} read={read}",
+            self.prompts
+                .as_ref()
+                .map(crate::PromptQueue::delivered_operator_seq),
+        ));
+        // The seam only ASKS. `read` is logged for the A/B but is no longer sufficient, so a read
+        // message is still `false` here: the stop is lifted by the lead's own PLAN ACT below.
+        false
     }
 
     /// #744: the graph's cheap gates — a pool can only run when the pilot is on, the width is above
@@ -6013,6 +6154,15 @@ impl Agent {
         // `poll_fn` on the default lane. This is the default lane and it is unchanged by #744.
         if self.prompts.is_none() {
             return self.run_graph_pool();
+        }
+        // #932 security F1: the stop gate HERE too, before a round is spawned. The synchronous path
+        // gates inside `run_graph_pool`, and this path only falls back to it when no queue is armed
+        // — which in the CLI is never. So a stopped session used to spawn a round that saw the stop
+        // at its own claim seam, handed out nothing, and never lifted the mark: ctrl+k followed by
+        // any new request left the pool shut for the rest of the session. Checked before the spawn,
+        // because the lift has to happen in the lead, at the seam, and not inside a worker.
+        if !self.pool_may_dispatch() {
+            return None;
         }
         if slot.pending.is_none() {
             slot.pending = self.spawn_graph_pool();
@@ -14237,15 +14387,44 @@ impl Agent {
         planner.plan(&graph, &frontier)
     }
 
-    /// #655: write a decomposition's nodes into the journal and return the steer that describes it.
-    ///
-    /// The write set has to ride the CREATING record — `Graph::apply` refuses a duplicate id and the
-    /// journal has no amend — so the nodes are appended here, at the one moment the claim exists.
-    /// Once written, `safe_round` reads them unchanged and the next frontier can run wide.
-    ///
-    /// A journal fault is not propagated: the plan is an improvement, never a requirement, and a
-    /// full disk must not end a turn that was otherwise fine. The steer is returned either way, so a
-    /// decomposition the journal refused is still visible to the worker.
+    /// #932: the subtasks a stop left `Open`, as their summaries — what the harness line in the turn
+    /// after a stop names for the model. Read off the JOURNAL, not a running pool, because a stopped
+    /// pool is not running. Capped and sorted: the line is a nudge, not a listing.
+    fn open_row_titles(&self) -> Vec<String> {
+        const MAX: usize = 8;
+        let Some(graph) = self
+            .graph_journal
+            .as_ref()
+            .and_then(|journal| journal.replay().ok())
+        else {
+            return Vec::new();
+        };
+        let mut titles: Vec<String> = graph
+            .nodes()
+            .filter(|node| matches!(node.kind, jack_graph::NodeKind::Subtask))
+            // No state recorded reads as open — the same rule the frontier uses.
+            .filter(|node| {
+                matches!(
+                    graph.state(&node.id),
+                    None | Some(jack_graph::NodeState::Open)
+                )
+            })
+            .map(|node| {
+                // The TITLE, not the id: a todo row carries its words in `content` (the tree row
+                // reads that field too), and `todo-<hash>` tells the operator and the model nothing
+                // (#932 review). `summary` serves a planner row; the id is the last resort.
+                node.fields
+                    .get("summary")
+                    .or_else(|| node.fields.get("content"))
+                    .and_then(serde_json::Value::as_str)
+                    .map_or_else(|| node.id.clone(), str::to_string)
+            })
+            .collect();
+        titles.sort();
+        titles.truncate(MAX);
+        titles
+    }
+
     fn spend_decomposition(
         &self,
         graph: &jack_graph::Graph,
@@ -14357,6 +14536,13 @@ impl Agent {
             }
         }
         // The steer: the same channel the prose plan uses, so the worker reads it identically.
+        // #932: the SECOND plan act — the planner's split, written for the operator's message, lifts
+        // a ctrl+k exactly as the lead's `TodoWrite` does. Reached only once the plan was journaled,
+        // so a plan the journal refused (and the declines above) lift nothing. Same read condition:
+        // a split made before the lead read the message is a split for text still sitting queued.
+        if crate::graph_workers::pool_may_lift_stop() {
+            crate::graph_workers::resume_pool();
+        }
         let mut text = String::from("The plan was re-decomposed into these subtasks:\n");
         for (index, node) in decomposition.nodes.iter().enumerate() {
             let claim = match node.files.as_deref() {
@@ -14649,6 +14835,26 @@ impl Agent {
             // spawn edge, and reports the plan as prose only. That was the measured shape
             // (`inference trigger=stagnation ready=0`, zero graph subtasks in 3h20m).
             self.mint_arrival_goal(messages);
+            // #924 (1)-(3): the request is the operator's, so it goes in as OPERATOR text — the
+            // named-path rule grants from it, and the folders it names become grants for the
+            // children that serve it.
+            //
+            // #924 (3): LEAD ONLY, and labelled. The cell is one for the whole process, so a CHILD's
+            // turn used to overwrite the operator's request with the model-written spawn prompt and
+            // then call it "the operator asked for this, in their own words". A child does not
+            // install at all; a lead installs, but says who asked when the turn is a peer's or a
+            // machine's rather than the operator's.
+            //
+            // Lifting a ctrl+k hold is no longer done here (#932): the dispatch seam owns that, and
+            // only after the lead has read a message that came after the key.
+            if self.config.agent_id.is_none() {
+                if let Some((ask, source)) = latest_task_and_source(messages) {
+                    crate::graph_workers::install_session_brief(&ask, source);
+                    jack_graph::workers::set_current_ask(&ask, source.label());
+                } else {
+                    jack_graph::workers::clear_current_ask();
+                }
+            }
         }
         // The arming check: never on the run's first request, never before a worker turn ran.
         if turns == 0 {
@@ -16099,6 +16305,12 @@ impl Agent {
         // so a request whose arm stamps nothing cannot print the previous request's seats.
         self.reset_probe();
         let (out, folded) = self.shape_request_inner(messages, thread, cue);
+        // #932 review: the stop line rides HERE, after the shaping, as its own message. One seam for
+        // both ways a message reaches the lead — the fold and an idle-prompt turn — because both
+        // shape their first request through this function; the fold alone would cover only the
+        // queued case and miss the ordinary one.
+        let mut out = out;
+        self.append_stop_line(&mut out);
         // #675: the inner body prices the memory block while its items still exist; the fold flag
         // is only known once it has decided, so it is stamped here.
         //
@@ -16116,6 +16328,62 @@ impl Agent {
                 .folded = folded;
         }
         (out, folded)
+    }
+
+    /// #932 review: append the stop line as its OWN `is_meta` message, once per (stop, message).
+    ///
+    /// Three things this must be, and the review named all three:
+    ///
+    /// (1) Its own message, `is_meta`. Pushed as a content block into the operator's user message, a
+    /// title carrying a path became the operator's own words: `operator_words_of` and
+    /// `latest_user_task` read that message, so a model-written path cleared the latch and could
+    /// grant a folder — the laundering #915 closed.
+    /// (2) ONE place, for both ways a message reaches the lead. The fold covers a queued prompt
+    /// only; a message typed at an idle prompt opens the turn and never folds, which is the ordinary
+    /// case. Both shape their first request through [`Self::shape_request`], so the line is built
+    /// here and the marker makes it once per (stop, seq) rather than once per request.
+    /// (3) LEAD only. A child folding the operator's words is not the lead reading them, so a child
+    /// gets no line.
+    /// (4) Only once a message has been READ after the stop. Right after the key the last delivered
+    /// prompt is the one from BEFORE it, and a line there would invite a re-plan that cannot lift the
+    /// stop yet (#932 review). So the guard is `delivered > stopped_at`, not merely "a message was
+    /// ever delivered".
+    fn append_stop_line(&self, out: &mut Vec<Message>) {
+        if self.config.agent_id.is_some() || !jack_graph::workers::pool_is_stopped() {
+            return;
+        }
+        let stopped_at = jack_graph::workers::pool_stopped_at();
+        let seq = self
+            .prompts
+            .as_ref()
+            .map_or(0, |queue| queue.delivered_operator_seq());
+        if seq <= stopped_at {
+            return;
+        }
+        {
+            let mut seen = self.stop_line_for.lock_ok();
+            if *seen == Some(seq) {
+                return;
+            }
+            *seen = Some(seq);
+        }
+        let open = self.open_row_titles();
+        let mut line =
+            String::from("The operator stopped the helpers with ctrl+k, so no subtask is running.");
+        if open.is_empty() {
+            line.push_str(" No subtask was left open.");
+        } else {
+            line.push_str(&format!(
+                " Still open: {}. Send the todo list again with them in it to start them; \
+                 leave them out and do the work yourself.",
+                open.join(", ")
+            ));
+        }
+        out.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: line }],
+            is_meta: true,
+        });
     }
 
     /// The fold half proper — see [`Self::shape_request`], which wraps it to record #675's facts.
@@ -19598,6 +19866,7 @@ impl Agent {
         // mark it took stays — the prompt really is in `messages` — and the next round skips it
         // again through `surfaced`, so the dedupe is unchanged.
         taken.retain(|prompt| surfaced.insert(prompt.peek_key()));
+        let mut folded_operator_seq = 0u64;
         for prompt in taken {
             let rank = match prompt.origin {
                 PromptOrigin::Operator => 0,
@@ -19605,6 +19874,9 @@ impl Agent {
                 PromptOrigin::Schedule => 2,
             };
             let seq = prompt.seq();
+            if prompt.origin.is_operator() {
+                folded_operator_seq = folded_operator_seq.max(seq);
+            }
             buckets
                 .entry(rank)
                 .or_default()
@@ -19612,6 +19884,11 @@ impl Agent {
         }
         if buckets.is_empty() {
             return;
+        }
+        // #932: the text is in `messages` from here, so the LEAD has read it. Only the lead: in a
+        // child this same text is the parent's instruction handed down, not the operator arriving.
+        if owner == LEAD_OWNER && folded_operator_seq > 0 {
+            queue.note_operator_read(folded_operator_seq);
         }
         for (rank, batch) in buckets {
             let texts: Vec<String> = batch.iter().map(|(text, _, _)| text.clone()).collect();
@@ -25583,12 +25860,11 @@ mod tests {
     /// so an expired fixture row would be reclaimed and this would measure the sweep arm instead.
     #[tokio::test]
     async fn a_round_whose_every_attempt_is_refused_still_writes_a_pool_line() {
-        let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
-            .iter()
-            .map(|key| (key.to_string(), std::env::var(key).ok()))
-            .collect();
-        std::env::set_var("JACK_GRAPH", "1");
-        std::env::set_var("JACK_GRAPH_MAX_WORKERS", "2");
+        // The env keys AND the process hold are shared, and since #932 a stop in force suppresses
+        // the claim this row measures, so it has to take the same cell every other pool row takes
+        // rather than saving the two variables itself (#932 review). The cell also lifts any stop
+        // and puts both keys back on drop.
+        let _cell = pool_hold_cell();
 
         let dir = std::env::temp_dir().join(format!(
             "jack-120-refused-{}-{:?}",
@@ -25656,16 +25932,6 @@ mod tests {
             "the refused row is still open and must be reported as pending, got {fresh:?}"
         );
 
-        for key in ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"] {
-            match saved
-                .iter()
-                .find(|(name, _)| name == key)
-                .and_then(|(_, v)| v.clone())
-            {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -25798,6 +26064,736 @@ mod tests {
                 None => std::env::remove_var(key),
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932: a serial cell over the PROCESS-WIDE pool hold, with the pool switched on.
+    ///
+    /// `PROCESS_HOLD` is one cell per process and these rows all move it, so they cannot overlap.
+    /// On drop the hold is lifted and both environment keys are put back, so a row that panics
+    /// cannot park a neighbour.
+    struct PoolCell {
+        _serial: std::sync::MutexGuard<'static, ()>,
+        saved: Vec<(String, Option<String>)>,
+    }
+
+    impl Drop for PoolCell {
+        fn drop(&mut self) {
+            for (key, value) in &self.saved {
+                match value {
+                    Some(text) => std::env::set_var(key, text),
+                    None => std::env::remove_var(key),
+                }
+            }
+            jack_graph::workers::resume_pool();
+        }
+    }
+
+    fn pool_hold_cell() -> PoolCell {
+        static SERIAL: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let guard = SERIAL
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
+            .iter()
+            .map(|key| (key.to_string(), std::env::var(key).ok()))
+            .collect();
+        std::env::set_var("JACK_GRAPH", "1");
+        std::env::set_var("JACK_GRAPH_MAX_WORKERS", "2");
+        jack_graph::workers::resume_pool();
+        PoolCell {
+            _serial: guard,
+            saved,
+        }
+    }
+
+    /// #932: one scratch dir holding a single READY row, and its claims dir.
+    fn pool_fixture(name: &str) -> (std::path::PathBuf, jack_graph::Journal, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-932-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let journal = journal_with_readers(1, &dir);
+        let claims_dir = dir.join("claims");
+        std::fs::create_dir_all(&claims_dir).expect("claims");
+        (dir, journal, claims_dir)
+    }
+
+    /// #932: the same agent as a CHILD — its `agent_id` makes its queue owner its own, so a fold it
+    /// makes is a child's fold and not the lead reading the operator.
+    fn pool_child_agent(journal: jack_graph::Journal, claims_dir: &std::path::Path) -> Agent {
+        let mut agent = pool_agent(journal, claims_dir);
+        agent.config.agent_id = Some("child-1".into());
+        agent
+    }
+
+    /// The LEAD's plan act, as the production plan writers perform it (#932 review).
+    ///
+    /// `TodoWrite` (jack-tools) and the planner split (this file) each run exactly these two lines —
+    /// ask [`pool_may_lift_stop`], then [`resume_pool`]. A core row cannot call the tool, so it
+    /// drives the same pair directly: the read alone must never be enough, which is what these rows
+    /// now assert.
+    fn lead_plan_act() {
+        if jack_graph::workers::pool_may_lift_stop() {
+            jack_graph::workers::resume_pool();
+        }
+    }
+
+    fn pool_agent(journal: jack_graph::Journal, claims_dir: &std::path::Path) -> Agent {
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            |_id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
+                crate::graph_workers::SubtaskRun::done("ran", 1)
+            },
+        );
+        Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, claims_dir)
+    }
+
+    /// #932: the key ENDS the round and nothing restarts it until the lead has READ a later
+    /// operator message.
+    ///
+    /// The reported bug was the opposite: the submit resumed the pool, so the planner started the
+    /// next row on text still sitting in the queue. So the message here is queued and NOT delivered
+    /// — a claim would be the bug — and the round must return `None` with the stop still in force.
+    /// The second half marks that same message delivered, which is the only thing that may lift it,
+    /// and the round then runs its row. Returning rather than blocking matters twice over: the lead
+    /// gets control back at once, and the message is never stuck behind the wait (#797).
+    #[tokio::test]
+    async fn a_stop_holds_until_the_lead_has_read_a_later_operator_message() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("unread");
+        let queue = PromptQueue::new();
+        let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
+
+        // The key: the mark is the operator stream's seq at this instant.
+        jack_graph::workers::stop_pool(queued_seq_now());
+        let prompt = QueuedPrompt::new("stop that, do X instead");
+        queue.enqueue(prompt.clone());
+
+        assert!(
+            agent.run_graph_pool().is_none(),
+            "a queued but UNREAD message must not start a row"
+        );
+        assert!(
+            jack_graph::workers::pool_is_stopped(),
+            "and the stop stays in force for the seam behind it"
+        );
+
+        // The fold into the model's context is the read — `mark_delivered` alone is not, it only
+        // records that someone took the prompt.
+        let mut messages = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
+        assert!(
+            jack_graph::workers::pool_is_stopped(),
+            "folding alone is not a decision about the pool"
+        );
+        assert!(
+            jack_graph::workers::pool_may_lift_stop(),
+            "but it IS the read, so the plan act may now lift"
+        );
+        // Reading is not answering (#932 review): the stop still holds until the lead plans.
+        assert!(
+            agent.run_graph_pool().is_none(),
+            "a read message on its own still dispatches nothing"
+        );
+        let report = {
+            lead_plan_act();
+            agent
+                .run_graph_pool()
+                .expect("the lead's plan act, on a read message, lifts the stop")
+        };
+        assert_eq!(
+            report.claimed, 1,
+            "the stopped row is dispatched after the plan act"
+        );
+        assert!(
+            !jack_graph::workers::pool_is_stopped(),
+            "the stop is lifted by the plan act"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932, the case that hid the bug: the stop, the turn ends on it, then the OPERATOR opens a
+    /// new turn. The pool may start.
+    ///
+    /// A message that opens a turn is never in the queue by the time the seam looks, so a watermark
+    /// queried over the queue answered "unread" for ever and the pool stayed stopped. The turn-open
+    /// set-point is what makes this row green.
+    #[tokio::test]
+    async fn a_new_operator_turn_lifts_the_stop() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("openturn");
+        let queue = PromptQueue::new();
+        let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        let prompt = QueuedPrompt::operator("do Y instead");
+        queue.enqueue(prompt.clone());
+        assert!(
+            agent.run_graph_pool().is_none(),
+            "still unread at this point"
+        );
+
+        // The REPL opens its own turn on the message.
+        let taken = queue.take_one().expect("the operator's message");
+        queue.note_operator_turn_open(taken.seq());
+
+        // The read alone is not enough: the seam still refuses until the lead plans.
+        assert!(
+            agent.run_graph_pool().is_none(),
+            "an opened operator turn is only the READ"
+        );
+        lead_plan_act();
+        let report = agent
+            .run_graph_pool()
+            .expect("the operator's own turn, plus the lead's plan, lifts it");
+        assert_eq!(report.claimed, 1, "the stopped row is dispatched");
+        assert!(!jack_graph::workers::pool_is_stopped());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932: the same, but a PEER opened the turn. A peer body is not the operator's words, so it
+    /// must not lift a stop the operator set.
+    #[tokio::test]
+    async fn a_peer_opened_turn_does_not_lift_the_stop() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("peeropen");
+        let queue = PromptQueue::new();
+        let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        let prompt = QueuedPrompt::team_inbox("a peer asks for a row");
+        queue.enqueue(prompt.clone());
+
+        // The turn opens on the peer's text, and the peer's text is also folded.
+        queue.take_one().expect("the peer's message");
+        let mut messages = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
+
+        assert!(
+            agent.run_graph_pool().is_none(),
+            "a peer message must not lift the operator's stop"
+        );
+        assert!(jack_graph::workers::pool_is_stopped());
+
+        // Control: the operator's own message, opened as a turn, plus the lead's plan, lifts it.
+        let next = QueuedPrompt::operator("and now Y");
+        queue.enqueue(next.clone());
+        let opened = queue.take_one().expect("the operator's message");
+        queue.note_operator_turn_open(opened.seq());
+        lead_plan_act();
+        assert!(
+            agent.run_graph_pool().is_some(),
+            "the operator's turn lifts it"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932: a MIXED take — a peer's message and the operator's in ONE turn. `promote_meta` is true
+    /// here (a prompt in it is not the operator's), so a mark gated on that flag marked NOTHING and
+    /// the stop stayed, even though the lead was reading the operator's words. The take is filtered
+    /// instead, and the mark must be the operator's own seq — not the newer peer's, which would jump
+    /// a stop the operator set after writing.
+    #[tokio::test]
+    async fn a_mixed_take_lifts_the_stop_by_the_operators_seq_not_the_peers() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("mixedtake");
+        let queue = PromptQueue::new();
+        let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        // Operator first, peer second, so the PEER carries the newer seq.
+        queue.enqueue(QueuedPrompt::operator("do Y instead"));
+        queue.enqueue(QueuedPrompt::team_inbox("a peer asks for a row"));
+
+        // The REPL's take: both in one turn.
+        let taken = queue.take_all();
+        assert_eq!(taken.len(), 2, "the take is mixed");
+        let operator_seq = taken[0].seq();
+        let peer_seq = taken[1].seq();
+        assert!(
+            peer_seq > operator_seq,
+            "the peer's seq must be the newer one or the row proves nothing"
+        );
+
+        if let Some(seq) = taken
+            .iter()
+            .filter(|prompt| prompt.origin.is_operator())
+            .map(QueuedPrompt::seq)
+            .max()
+        {
+            queue.note_operator_turn_open(seq);
+        }
+
+        assert_eq!(
+            queue.delivered_operator_seq(),
+            operator_seq,
+            "marked by the operator's own seq, not the newer peer's"
+        );
+        // The read alone lifts nothing (#932 review): the lead must also plan.
+        assert!(
+            agent.run_graph_pool().is_none(),
+            "read, but not yet planned"
+        );
+        lead_plan_act();
+        let report = agent
+            .run_graph_pool()
+            .expect("the operator's words, read in this turn, plus the plan, lift it");
+        assert_eq!(report.claimed, 1, "the stopped row is dispatched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932: a CHILD folds the operator's message and the lead has not. The child's fold is marked
+    /// under its own owner, so it must not lift the lead's stop.
+    #[tokio::test]
+    async fn a_child_folding_the_operators_message_does_not_lift_the_leads_stop() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("childfold");
+        let queue = PromptQueue::new();
+        let lead = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
+        let child = pool_child_agent(journal_with_readers(1, &dir), &claims_dir)
+            .with_queued_prompts(queue.clone());
+
+        assert_ne!(child.prompt_owner(), lead.prompt_owner(), "disjoint owners");
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        let prompt = QueuedPrompt::operator("do Z instead");
+        queue.enqueue(prompt.clone());
+
+        // The child takes and folds it — its own tool round reaches the queue first.
+        let mut messages = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        child.peek_queued_prompts(None, &mut messages, &mut surfaced);
+        assert!(!messages.is_empty(), "the child did fold the words");
+
+        assert!(
+            lead.run_graph_pool().is_none(),
+            "a child's fold is not the lead having read it"
+        );
+        assert!(jack_graph::workers::pool_is_stopped());
+
+        // Control: a LATER operator message, folded by the LEAD, lifts the stop. It has to be a
+        // later one, not the same prompt folded again: the child's take already MARKED that key, and
+        // `take_undelivered` skips a marked key whoever marked it, so the lead folding the same
+        // prompt would find an empty take and return before it could set the watermark.
+        queue.enqueue(QueuedPrompt::operator("and now Z"));
+        let mut lead_messages = Vec::new();
+        let mut lead_surfaced = std::collections::HashSet::new();
+        lead.peek_queued_prompts(None, &mut lead_messages, &mut lead_surfaced);
+        assert!(
+            !lead_messages.is_empty(),
+            "the lead did fold the later operator message"
+        );
+        assert!(
+            queue.delivered_operator_seq() > jack_graph::workers::pool_stopped_at(),
+            "the lead's fold must set the watermark past the stop: read={} stopped_at={}",
+            queue.delivered_operator_seq(),
+            jack_graph::workers::pool_stopped_at()
+        );
+        // The read alone lifts nothing (#932 review): the lead must also plan.
+        assert!(
+            lead.run_graph_pool().is_none(),
+            "the lead has read, but not yet planned"
+        );
+        lead_plan_act();
+        lead.run_graph_pool();
+        assert!(
+            !jack_graph::workers::pool_is_stopped(),
+            "the lead's own plan act lifts the stop, whatever the round claims"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932 review (1): the stop line is its own `is_meta` message, so a path in a row TITLE does not
+    /// become the operator's own words.
+    ///
+    /// The line used to be pushed as a content block INTO the operator's user message, and
+    /// `operator_words_of` / `latest_user_task` read that message. A plan's summary is model-written
+    /// text, so a title carrying an absolute path cleared the latch and could grant the folder — the
+    /// very laundering #915 closed. Here the open row's summary IS an outside path: the line must
+    /// carry it, and neither operator reader may.
+    #[tokio::test]
+    async fn a_stop_line_does_not_launder_a_path_in_a_row_title() {
+        // Neutral on purpose: this file ships publicly, so the leak guard rejects a real
+        // host path. It only has to be OUTSIDE a workspace, not real.
+        const OUTSIDE: &str = "/work/outside-door";
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("titlepath");
+        // No readers: the row is then `None`, which the frontier reads as OPEN — a row a stop leaves
+        // behind, which is exactly what the line is built from.
+        journal
+            .append(&jack_graph::GraphEvent::Node {
+                id: "row".to_string(),
+                kind: jack_graph::NodeKind::Subtask,
+                ts: 1,
+                fields: serde_json::json!({ "summary": OUTSIDE, "write_set": [] }),
+            })
+            .expect("row");
+        let queue = PromptQueue::new();
+        let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        queue.enqueue(QueuedPrompt::operator("stop that, do something else"));
+        let mut messages = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
+        assert!(!messages.is_empty(), "the operator message must be folded");
+
+        let mut out = messages.clone();
+        agent.append_stop_line(&mut out);
+
+        // The line exists, names the row, and carries the path — on its own meta message. Read as
+        // raw text, not through `operator_words_of`: that reader stops at `is_meta` by design, which
+        // is the whole reason the line is safe here.
+        let line = out
+            .iter()
+            .filter(|message| message.is_meta)
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            line.contains("stopped the helpers"),
+            "the stop line must be appended: {out:#?}"
+        );
+        assert!(
+            line.contains(OUTSIDE),
+            "the line must name the open row: {line}"
+        );
+
+        // And no OPERATOR reader sees it: the operator message is the folded one, unchanged.
+        let operator = out
+            .iter()
+            .find(|message| !message.is_meta)
+            .expect("the operator's own message");
+        for (name, words) in [
+            ("operator_words_of", operator_words_of(operator, false)),
+            ("latest_user_task", latest_user_task(&out)),
+        ] {
+            assert!(
+                !words.contains(OUTSIDE),
+                "{name} read the row's path back as the operator's words, so the title launders a \
+                 path into the latch (#915): {words}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932 review (2): the line is written ONCE per (stop, message), however many requests the turn
+    /// then shapes.
+    ///
+    /// Every request of a turn shapes through the same seam, so without the marker the lead would
+    /// re-read "the operator stopped the helpers" above its own tool rounds. The second call is the
+    /// same `(stop, seq)` and must add nothing.
+    #[tokio::test]
+    async fn the_stop_line_is_appended_once_and_not_on_every_request() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("onceline");
+        let queue = PromptQueue::new();
+        let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        queue.enqueue(QueuedPrompt::operator("stop that"));
+        let mut messages = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
+        assert!(!messages.is_empty(), "the operator message must be folded");
+
+        let mut out = messages.clone();
+        agent.append_stop_line(&mut out);
+        let after_first = out.len();
+        agent.append_stop_line(&mut out);
+
+        let lines = out
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { text } if text.contains("stopped the helpers")))
+            })
+            .count();
+        assert_eq!(lines, 1, "the line must be written once: {out:#?}");
+        assert_eq!(out.len(), after_first, "the second request adds nothing");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932 review (3): LEAD only — a child folding the operator's words is not the lead reading
+    /// them, so a child's request carries no stop line.
+    #[tokio::test]
+    async fn a_childs_request_carries_no_stop_line() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("childline");
+        let queue = PromptQueue::new();
+        let child = pool_child_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        queue.enqueue(QueuedPrompt::operator("stop that"));
+        let mut messages = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        child.peek_queued_prompts(None, &mut messages, &mut surfaced);
+        assert!(!messages.is_empty(), "the child did fold the words");
+
+        let mut out = messages.clone();
+        child.append_stop_line(&mut out);
+        assert!(
+            !out.iter().any(|message| {
+                message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { text } if text.contains("stopped the helpers")))
+            }),
+            "a child's request must not carry the lead's stop line: {out:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932 review (2): the line waits for a message READ after the stop, and never rides the request
+    /// that is already in flight when the key lands.
+    ///
+    /// Right after ctrl+k the last delivered prompt is the one from BEFORE it, and the line would
+    /// invite a re-plan ("send the list again") whose plan cannot lift the stop yet — the operator
+    /// gets nothing back for it. So a delivered seq at or below the stop mark must produce no line.
+    #[tokio::test]
+    async fn the_stop_line_waits_for_a_message_read_after_the_stop() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("lineorder");
+        let queue = PromptQueue::new();
+        let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
+
+        queue.enqueue(QueuedPrompt::operator("the message from BEFORE the key"));
+        let mut messages = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
+        assert!(!messages.is_empty(), "the pre-key message must be folded");
+
+        // The key records the LAST operator prompt already in the stream — it does not jump ahead of
+        // it, so the mark EQUALS the delivered seq here. That is exactly the shape that must not
+        // produce a line.
+        jack_graph::workers::stop_pool(queued_seq_now());
+
+        let mut out = messages.clone();
+        agent.append_stop_line(&mut out);
+        assert!(
+            !out.iter().any(|message| matches!(
+                message.content.first(),
+                Some(ContentBlock::Text { text }) if text.contains("stopped the helpers")
+            )),
+            "the line rode a request whose message was read BEFORE the key: {out:#?}"
+        );
+
+        // A message typed after the key is read, and now the line belongs on its request.
+        queue.enqueue(QueuedPrompt::operator("stop that, do something else"));
+        let mut messages = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
+        let mut out = messages.clone();
+        agent.append_stop_line(&mut out);
+        assert!(
+            out.iter().any(|message| matches!(
+                message.content.first(),
+                Some(ContentBlock::Text { text }) if text.contains("stopped the helpers")
+            )),
+            "the line is missing from the first request carrying a message read after the key: \
+             {out:#?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932 review: the line names the row's TITLE, not its `todo-<hash>` id.
+    ///
+    /// A todo row carries its words in `content` (the tree row reads that field too); the id tells
+    /// the operator and the model nothing. `summary` still wins where a planner row has one, and the
+    /// id stays the last resort.
+    #[tokio::test]
+    async fn the_stop_line_names_the_row_title_rather_than_its_id() {
+        const TITLE: &str = "hold this open";
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("linetitle");
+        journal
+            .append(&jack_graph::GraphEvent::Node {
+                id: "todo-3a766a9b84ceee51-0".to_string(),
+                kind: jack_graph::NodeKind::Subtask,
+                ts: 1,
+                fields: serde_json::json!({ "content": TITLE, "write_set": [] }),
+            })
+            .expect("row");
+        let queue = PromptQueue::new();
+        let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        queue.enqueue(QueuedPrompt::operator("stop that"));
+        let mut messages = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
+
+        let mut out = messages.clone();
+        agent.append_stop_line(&mut out);
+        let line = out
+            .iter()
+            .filter(|message| message.is_meta)
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(
+            line.contains(TITLE),
+            "the line must name the row by title: {line}"
+        );
+        assert!(
+            !line.contains("todo-3a766a9b84ceee51-0"),
+            "the line named the id instead of the title: {line}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932: ctrl+k with no message at all — nothing starts, and the lead's turn simply ends.
+    ///
+    /// No queue is armed here, so no operator message can ever have been read: the stop holds
+    /// unconditionally and the round returns instead of running the ready row.
+    #[tokio::test]
+    async fn a_stop_with_no_operator_message_queued_starts_nothing() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("silent");
+        let agent = pool_agent(journal, &claims_dir);
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+
+        assert!(
+            agent.run_graph_pool().is_none(),
+            "without a message there is nothing to lift the stop, so no row may start"
+        );
+        assert!(
+            jack_graph::workers::pool_is_stopped(),
+            "the stop still holds"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932: the MODEL's empty `TodoWrite` retires the pass but never lifts the operator's stop.
+    ///
+    /// A model call may retire a pool; only the operator's own later message resumes one. So the
+    /// clear must leave the seam refusing, and the stop must still be there afterwards.
+    #[tokio::test]
+    async fn a_model_clear_does_not_lift_the_operators_stop() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("cleared");
+        let agent = pool_agent(journal, &claims_dir);
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        jack_graph::workers::clear_pool();
+
+        assert!(
+            agent.run_graph_pool().is_none(),
+            "a clear alone must not restart the pool the operator stopped"
+        );
+        assert!(
+            jack_graph::workers::pool_is_stopped(),
+            "the clear leaves the stop in force"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932: the rows a stop left open are dispatched by a later round, once it is lifted.
+    ///
+    /// This is the other half of "the key ends the round": nothing is lost. The row refused above
+    /// must still be on the frontier afterwards, so the next dispatch claims and finishes it.
+    #[tokio::test]
+    async fn a_row_stopped_earlier_is_dispatched_by_a_later_round() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("later");
+        let agent = pool_agent(journal.clone(), &claims_dir);
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        assert!(
+            agent.run_graph_pool().is_none(),
+            "stopped, so nothing starts"
+        );
+
+        jack_graph::workers::resume_pool();
+        let report = agent.run_graph_pool().expect("the lifted pool runs");
+        assert_eq!(report.claimed, 1, "the row it was working is still there");
+        assert_eq!(report.done, 1);
+
+        assert_eq!(
+            journal.replay().expect("replay").state("s0"),
+            Some(jack_graph::NodeState::Done),
+            "the same row is finished, not a replacement"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #932 (the issue comment): a subtask claimed BETWEEN the key and the model's empty list.
+    ///
+    /// The worker was mid-row when ctrl+k landed, so its row is claimed and unproven. The clear
+    /// then retires the pass. The row must come out still open — not `Done` — and no new row may
+    /// start: the operator stopped a child, so its work is unproven rather than finished.
+    #[tokio::test]
+    async fn a_row_claimed_between_the_key_and_the_clear_is_left_open() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("midflight");
+        let agent = pool_agent(journal.clone(), &claims_dir);
+
+        // The claim that was in flight when the key landed: a live lease on the only row.
+        std::fs::write(
+            jack_graph::claims::Claims::new(&claims_dir).path_for("s0"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "token": "midflight-token",
+                    "pid": std::process::id(),
+                    "expires_at_ms": u64::MAX,
+                })
+            ),
+        )
+        .expect("claim the row");
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        jack_graph::workers::clear_pool();
+
+        assert!(
+            agent.run_graph_pool().is_none(),
+            "the cleared, stopped pool starts nothing"
+        );
+        assert_ne!(
+            journal.replay().expect("replay").state("s0"),
+            Some(jack_graph::NodeState::Done),
+            "a row stopped mid-flight is unproven, so it is not finished"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

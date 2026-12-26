@@ -13659,13 +13659,37 @@ fn serve_seq_capturing(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>
     assert!(!bodies.is_empty(), "serve_seq needs at least one body");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
+    // #932: the stub STOPS. A blocking `incoming()` left the thread in `accept()` for ever, and a row
+    // whose script has one request fewer than the session still makes ("no plan" is exactly that
+    // shape) then hung on a request that never came. Non-blocking accept with a hard backstop ends
+    // the thread; it is detached, so the cap costs no test any time.
+    //
+    // The listener must stay BOUND until the backstop — an idle window that closes it as soon as the
+    // script is spent is wrong, because Jack still connects at turn end and during shutdown.
+    listener
+        .set_nonblocking(true)
+        .expect("non-blocking listener");
     let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&seen);
     std::thread::spawn(move || {
         // Model-turn counter, not the stream ordinal — see `serve_seq` (#838).
         let mut n = 0usize;
-        for stream in listener.incoming() {
-            let Ok(mut sock) = stream else { break };
+        const HARD: Duration = Duration::from_secs(180);
+        let started = Instant::now();
+        loop {
+            let mut sock = match listener.accept() {
+                Ok((sock, _)) => sock,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if started.elapsed() > HARD {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            // `accept` inherited non-blocking; the body read wants a blocking socket.
+            let _ = sock.set_nonblocking(false);
             let request = read_full_request(&mut sock);
             // #838: not recorded and not indexed — `seen` is asserted as the model requests.
             if is_judge_request(&request) {
@@ -29043,6 +29067,410 @@ fn gate220_ctrl_k_stops_a_graph_subtask_on_a_busy_turn() {
         "ctrl+k stops a graph subtask on a busy turn — the frame drew {}",
         format_args!("{:?}", drew(&sess, "stopped 1 agent")),
     ));
+    sess.quit();
+}
+
+/// #932 security F1: a turn that plans ONE subtask and blocks on it, with `tail` served after the
+/// fixture's own bodies are spent.
+///
+/// The stop is per PROCESS and keyed on the operator's message counter, so these rows have to drive
+/// the real REPL: the rows in `agent.rs` call `note_operator_turn_open` themselves and therefore
+/// cannot see the hole F1 describes, where the operator's message never touches the queue at all.
+fn plan_then_hold(
+    tag: &str,
+    tail: Vec<String>,
+) -> (
+    Session,
+    common::ScratchDir,
+    std::path::PathBuf,
+    Arc<Mutex<Vec<Vec<u8>>>>,
+) {
+    const TITLE: &str = "G932 hold this open";
+    let home = private_home(tag);
+    // A bound inbox on every one of these rows, whether the row uses it or not, so the peer row can
+    // deliver real words over the session's own socket instead of a second fixture.
+    let sock = inbox_sock(&home, tag);
+    let session_id = format!("eeeeeeee-eeee-4eee-8eee-{:012x}", std::process::id());
+    let todos = serde_json::json!({
+        "todos": [{"content": TITLE, "status": "pending", "activeForm": "holding"}]
+    })
+    .to_string();
+    // `serve_seq` is strict-ordered across every request, children included, so these three land in
+    // the order the turn makes them: the plan, the child's held shell, then the lead's own body
+    // once the child has been cancelled. `tail` follows, for whatever the key leaves behind.
+    let mut bodies = vec![
+        text_tool_body("G932_PLAN", "g932_todo", "TodoWrite", &todos),
+        text_tool_body(
+            "G932_HOLD",
+            "g932_sleep",
+            "Bash",
+            "{\"command\":\"sleep 180  # jack:allow-shell\"}",
+        ),
+        text_turn_body("G932_KEYED_DONE"),
+    ];
+    bodies.extend(tail);
+    // Capturing, so a row can assert on the request body the lead actually sent (#932 review).
+    let (base, seen) = serve_seq_capturing(bodies);
+    let dlog = home.join("gate932.log");
+    let dlog_s = dlog.to_str().expect("utf-8 debug path");
+    let extra = [
+        "--name",
+        tag,
+        "--session-id",
+        &session_id,
+        "--messaging-socket-path",
+        sock.to_str().expect("utf-8 socket path"),
+        "--debug-file",
+        dlog_s,
+    ];
+    let sess = boot_accept(
+        &base,
+        &home,
+        &[
+            ("JACK_DYN_MEM_THREAD", "0"),
+            ("JACK_GRAPH", "1"),
+            ("JACK_GRAPH_MAX_WORKERS", "2"),
+        ],
+        &extra,
+    );
+    await_or_block!(
+        sess.wait_until(|_| peer_ping(&sock)),
+        "the peer inbox never answered ping with pong"
+    );
+    submit(&sess, "plan it and run the first item");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            let row = grid
+                .lines()
+                .any(|line| line.contains("\u{21e2} agent:") && line.contains(TITLE));
+            row && grid.contains("waiting on 1 subtask")
+        }),
+        "the turn is not provably blocked on a pool subtask — expected a `⇢ agent:` row carrying \
+         {TITLE:?} AND the footer's `waiting on 1 subtask`:\n{}",
+        sess.grid_text()
+    );
+    (sess, home, sock, seen)
+}
+
+/// The `gate932:` / input-path lines the child wrote to `plan_then_hold`'s debug file, for a
+/// failure message. Empty when the file was never written, so it can only ever add detail.
+fn stop_seam_lines(home: &std::path::Path) -> String {
+    let Ok(body) = std::fs::read_to_string(home.join("gate932.log")) else {
+        return "(no debug file)".to_string();
+    };
+    let kept: Vec<&str> = body
+        .lines()
+        .filter(|line| {
+            line.contains("gate932:") || line.contains("gate932b:") || line.contains("input-")
+        })
+        .collect();
+    if kept.is_empty() {
+        return "(no gate lines)".to_string();
+    }
+    kept.join("\n")
+}
+
+/// #932 security F1, the RED row: `ctrl+k` at a SETTLED turn, then the operator's next request.
+///
+/// The message typed while idle never goes through the queue — the idle `rx.recv()` hands the
+/// `Submit` straight to the arm that opens the turn — so the read watermark is the only thing that
+/// can ever arm a lift on this path, which is the most ordinary case there is.
+#[test]
+fn gate221_ctrl_k_then_a_new_request_writes_a_new_list_and_only_that_row_runs() {
+    let _serial = pty_lock();
+    const NEXT: &str = "G932 second hold";
+    let todos = serde_json::json!({
+        "todos": [{"content": NEXT, "status": "pending", "activeForm": "holding again"}]
+    })
+    .to_string();
+    let (sess, home, _sock, _seen) = plan_then_hold(
+        "932f1",
+        vec![
+            text_tool_body("G932_PLAN2", "g932_todo2", "TodoWrite", &todos),
+            text_tool_body(
+                "G932_HOLD2",
+                "g932_sleep2",
+                "Bash",
+                "{\"command\":\"sleep 180  # jack:allow-shell\"}",
+            ),
+            text_turn_body("G932_DONE"),
+            text_turn_body("G932_DONE_AGAIN"),
+        ],
+    );
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
+        sess.grid_text()
+    );
+    // Settled: the operator is the next actor again, which is the state F1 lives in.
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("waiting on 1 subtask")),
+        "the turn never settled after `ctrl+k`, so the message below would be typed MID-turn and \
+         take the queued path instead of the idle one this row is about:\n{}",
+        sess.grid_text()
+    );
+
+    submit(&sess, "now do the plan again");
+    // The lift is the lead's OWN plan now, so what proves it is the NEW row running — and, just as
+    // important, the OLD one NOT running: the operator's list left it out, so a helper started from
+    // the previous plan would be work they have just replaced.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            // Both halves are read off `⇢ agent:` rows: a plan's title also shows up in the
+            // tool-call text earlier in the transcript, so a bare `contains` could match that.
+            let on_agent_row = |needle: &str| {
+                grid.lines()
+                    .any(|line| line.contains("\u{21e2} agent:") && line.contains(needle))
+            };
+            on_agent_row(NEXT) && grid.contains("waiting on 1 subtask")
+        }),
+        "a request typed at an idle prompt after `ctrl+k` did not restart the pool (#932 F1) — the \
+         stop was never lifted by the operator's own words, so it would stay shut for the whole \
+         session:\n{}\n--- gate/input log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    // The row the operator left out of the new list must not have been dispatched either.
+    assert!(
+        !sess
+            .grid_text()
+            .lines()
+            .any(|line| line.contains("\u{21e2} agent:") && line.contains("G932 hold this open")),
+        "the row left out of the new list ran anyway (#932):\n{}",
+        sess.grid_text()
+    );
+    witness(&format!(
+        "a new list after ctrl+k starts only the row it names — the frame drew {}",
+        format_args!("{:?}", drew(&sess, NEXT)),
+    ));
+    sess.quit();
+}
+
+/// #932, row (a): `ctrl+k`, then "stop that, do X instead", and the model's answer writes NO plan.
+///
+/// Reading the operator's words is not answering them. The turn opens and the mark counts as read,
+/// so if the seam lifted the stop the OLD helper would start again before the model has said a word
+/// — the reported bug with one more step. With no plan from the lead nothing runs: it does the work
+/// itself and the stopped rows stay `Open`, visible.
+#[test]
+fn gate223_ctrl_k_then_a_request_with_no_plan_starts_nothing() {
+    let _serial = pty_lock();
+    // No tail plan: the model simply answers, which is the shape of "stop that, do X instead".
+    let (sess, home, _sock, seen) =
+        plan_then_hold("932noplan", vec![text_turn_body("G932_NO_NEW_PLAN")]);
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("waiting on 1 subtask")),
+        "the turn never settled after `ctrl+k`, so the message below would be typed MID-turn:\n{}",
+        sess.grid_text()
+    );
+
+    submit(&sess, "stop that, do something else");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G932_NO_NEW_PLAN")),
+        "the model's answer to the new request never landed:\n{}",
+        sess.grid_text()
+    );
+    // The answer is in: had the read lifted the stop, a helper would be running by now.
+    let grid = sess.grid_text();
+    assert!(
+        !grid.contains("waiting on 1 subtask"),
+        "a helper started although the lead wrote no plan, so the old row ran before the model \
+         answered (#932):\n{grid}\n--- gate/input log:\n{}",
+        stop_seam_lines(&home)
+    );
+    assert!(
+        !grid
+            .lines()
+            .any(|line| line.contains("\u{21e2} agent:") && line.contains("G932 hold this open")),
+        "the stopped row was dispatched on the read alone (#932):\n{grid}"
+    );
+    // #932 review (2): a message typed at an IDLE prompt never folds, and that is the ordinary case,
+    // so the line must be there too — built at the one seam both ways shape through. Asserted on the
+    // request BODY the lead actually sent: a line that existed only in a fold would pass every grid
+    // assertion above and still leave the lead un-told.
+    let bodies = seen.lock().unwrap();
+    let last = bodies
+        .last()
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .unwrap_or_default();
+    drop(bodies);
+    assert!(
+        last.contains("The operator stopped the helpers"),
+        "the stop line is missing from the request after an idle message, so only a queued fold \
+         would ever tell the lead the helpers were stopped:\n{last}"
+    );
+    assert!(
+        last.contains("G932 hold this open"),
+        "the line did not name the open row, so the lead cannot tell what it may restart:\n{last}"
+    );
+    // #932 review (2): a message typed at an IDLE prompt never folds — and that is the ordinary case,
+    // not the exception. The line must still be there, built at the one seam both ways shape through.
+    // Asserted on the request BODY, which is what the model actually saw: a line that only ever
+    // existed in a fold would pass every grid assertion above and still leave the lead un-told.
+    let bodies = seen.lock().unwrap();
+    let last = bodies
+        .last()
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .unwrap_or_default();
+    assert!(
+        last.contains("The operator stopped the helpers"),
+        "the stop line is missing from the request after an IDLE message, so only a fold would ever \
+         tell the lead the helpers were stopped:\n{last}"
+    );
+    assert!(
+        last.contains("G932 hold this open"),
+        "the line did not name the open row, so the lead cannot tell what it may start again:\n{last}"
+    );
+    witness(&format!(
+        "a request after ctrl+k with no plan starts nothing — the frame drew {}",
+        format_args!("{:?}", drew(&sess, "G932_NO_NEW_PLAN")),
+    ));
+    drop(grid);
+    // The guard must go BEFORE the block below locks again: shadowing a `MutexGuard` does not drop
+    // it (only `_` does) and a std `Mutex` is not reentrant, so the next `seen.lock()` deadlocked
+    // here — the witness printed and then the row hung for ever.
+    drop(bodies);
+    // #932 review (2): a message typed at an IDLE prompt never folds, and that is the ordinary case,
+    // so the line must be there too — built at the one seam both ways shape through. Asserted on the
+    // request BODY the lead actually sent: a line that existed only in a fold would pass every grid
+    // assertion above and still leave the lead un-told.
+    let bodies = seen.lock().unwrap();
+    let last = bodies
+        .last()
+        .map(|raw| String::from_utf8_lossy(raw).into_owned())
+        .unwrap_or_default();
+    assert!(
+        last.contains("The operator stopped the helpers"),
+        "the stop line is missing from the request after an idle message, so only a queued fold \
+         would ever tell the lead the helpers had been stopped:\n{last}"
+    );
+    assert!(
+        last.contains("G932 hold this open"),
+        "the line did not name the open row, so the lead cannot tell what it may restart:\n{last}"
+    );
+    // This block was pasted a FOURTH time and asserted the same thing again; worse, the guard above
+    // is still alive here and a std `Mutex` is not reentrant, so locking once more deadlocked. Drop
+    // it and go straight to the exit.
+    drop(bodies);
+    sess.quit();
+}
+
+/// #932, row (c): "go on" — the model re-sends the list WITH the stopped row in it, and it runs.
+///
+/// The other side of (a): same key, same idle prompt, but the lead does want the work. It writes the
+/// list again with the old row in it, and that row is dispatched. This is what makes the stop a stop
+/// rather than a cancel — nothing is lost, and the lead decides.
+#[test]
+fn gate224_relisting_the_stopped_row_after_a_request_runs_it() {
+    let _serial = pty_lock();
+    // The SAME row again, by title: "go on" means carry on with what the operator stopped.
+    let todos = serde_json::json!({
+        "todos": [{"content": "G932 hold this open", "status": "pending", "activeForm": "holding"}]
+    })
+    .to_string();
+    let (sess, home, _sock, _seen) = plan_then_hold(
+        "932go-on",
+        vec![
+            text_tool_body("G932_RELIST", "g932_todo3", "TodoWrite", &todos),
+            text_tool_body(
+                "G932_HOLD3",
+                "g932_sleep3",
+                "Bash",
+                "{\"command\":\"sleep 180  # jack:allow-shell\"}",
+            ),
+            text_turn_body("G932_RELISTED_DONE"),
+        ],
+    );
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("waiting on 1 subtask")),
+        "the turn never settled after `ctrl+k`, so the message below would be typed MID-turn:\n{}",
+        sess.grid_text()
+    );
+
+    submit(&sess, "go on");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let grid = s.grid_text();
+            grid.lines().any(|line| {
+                line.contains("\u{21e2} agent:") && line.contains("G932 hold this open")
+            }) && grid.contains("waiting on 1 subtask")
+        }),
+        "re-sending the list with the stopped row in it did not start it again (#932) — the lead \
+         asked to carry on, so the row it named has to run:\n{}\n--- gate/input log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    witness(&format!(
+        "relisting the stopped row starts it — the frame drew {}",
+        format_args!("{:?}", drew(&sess, "G932 hold this open")),
+    ));
+    sess.quit();
+}
+
+/// #932 security F1, the counter row: a PEER wake at an idle prompt must NOT lift the stop.
+///
+/// The new idle-arm note must be the operator's own submit only. A peer message is another
+/// session's words, and the whole point of the key is that nothing but the operator lifts it.
+#[test]
+fn gate222_an_idle_peer_wake_does_not_lift_the_stop() {
+    let _serial = pty_lock();
+    let (sess, home, sock, _seen) =
+        plan_then_hold("932peer", vec![text_turn_body("G932_PEER_ANSWER")]);
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains("waiting on 1 subtask")),
+        "the turn never settled after `ctrl+k`:\n{}",
+        sess.grid_text()
+    );
+
+    // A real peer message over the session's own inbox socket, the way another Jack would send one.
+    let reply = format!("uds:{}", home.join("932-reply.sock").display());
+    let addr = format!("uds:{}", sock.display());
+    let receipt = jack_peer::send_message(&addr, "peer-932", "G932_PEER_BODY", &reply)
+        .expect("the peer inbox is reachable");
+    assert!(
+        receipt.is_delivered(),
+        "the peer wake was not acked: {receipt:?}"
+    );
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G932_PEER_ANSWER")),
+        "the peer wake never ran a turn at all, so this would measure nothing:\n{}",
+        sess.grid_text()
+    );
+    // Give the wake's own turn time to reach its dispatch seam, then assert the pool stayed shut.
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        !sess.grid_text().contains("waiting on 1 subtask"),
+        "a PEER wake at an idle prompt lifted the operator's stop (#932 F1) — only the operator's \
+         own words may:\n{}",
+        sess.grid_text()
+    );
+    witness("an idle peer wake leaves the ctrl+k stop in force");
     sess.quit();
 }
 

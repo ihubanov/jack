@@ -778,6 +778,12 @@ pub fn explicit_self_doing(text: &str) -> bool {
         "implement that one yourself",
         "fix this one yourself",
         "fix that one yourself",
+        // #924: where the work goes, said as a PLACE rather than reflexively. "do this in the main
+        // thread" names Jack as the doer as plainly as "do it yourself" does but matched nothing
+        // here, so a request asking for the main thread still pooled its rows (the #797 case).
+        "in the main thread",
+        "in the main session",
+        "in this thread",
     ];
     // Equally explicit, but as bare substrings these also occur in ordinary requests
     // ("can you do it?" / "could you fix it?"), which must still hand off.
@@ -821,7 +827,34 @@ pub fn explicit_self_doing(text: &str) -> bool {
                 .take(3)
                 .any(|word| NOT_AN_ORDER.contains(&word))
         })
-    })
+    }) || asks_in_bulgarian(text)
+}
+
+/// Whether a request written in **Bulgarian** asks for the work in the main thread (#924).
+///
+/// The operator writes both languages, so each order is matched in both. One table, beside the
+/// English ones, so the two can never disagree about what "do it yourself" means.
+///
+/// `сам`/`сама`/`сами` are matched as WORDS, not substrings: `сам` is a prefix of `само`
+/// ("only"), which is far too common to read as an order. The `без …` ("without …") forms are
+/// matched as phrases, because that is how they occur.
+///
+/// Only the main-thread family is here, not every English synonym: these are the words the
+/// operator actually writes ("сам", "без агенти", "без помощници").
+#[must_use]
+pub fn asks_in_bulgarian(text: &str) -> bool {
+    const ORDERS: &[&str] = &["сам", "сама", "сами", "самостоятелно"];
+    const WITHOUT: &[&str] = &[
+        "без агенти",
+        "без агент",
+        "без помощници",
+        "без помощник",
+        "без подизпълнители",
+        "без субагенти",
+    ];
+    let lower = text.to_lowercase();
+    words(&lower).any(|word| ORDERS.contains(&word.as_str()))
+        || WITHOUT.iter().any(|phrase| lower.contains(phrase))
 }
 
 /// Split into lowercase alphanumeric words, treating every non-alphanumeric as a separator.
@@ -1639,6 +1672,26 @@ mod tests {
         // ...and the same words as a question still hand off.
         assert!(!explicit_self_doing("can you do this one for me"));
         assert!(!explicit_self_doing("could you fix this one yourself"));
+    }
+
+    /// #924 (3): the operator writes Bulgarian as well, so the main-thread order is matched there
+    /// too — and "сам" must be a WORD, because it is a prefix of "само" ("only").
+    #[test]
+    fn the_main_thread_order_is_read_in_bulgarian_too() {
+        // The bare pronoun: the operator's own wording.
+        assert!(explicit_self_doing("оправи го сам, без агенти"));
+        assert!(explicit_self_doing("направи го сама"));
+        assert!(explicit_self_doing("направете го сами"));
+        // The `без …` family.
+        assert!(explicit_self_doing("поправи теста без помощници"));
+        assert!(explicit_self_doing("направи го без агенти"));
+        assert!(explicit_self_doing("пусни тестовете без подизпълнители"));
+        // No order: "само" is not "сам", and an English-only request stays as it was.
+        assert!(!explicit_self_doing("само да питам какво става"));
+        assert!(!explicit_self_doing("поправи падащия тест"));
+        // A word boundary is what keeps `само` out even where `сам` is embedded.
+        assert!(!asks_in_bulgarian("само да питам"));
+        assert!(asks_in_bulgarian("направи го сам"));
     }
 
     #[test]

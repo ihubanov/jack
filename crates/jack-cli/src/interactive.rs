@@ -5853,6 +5853,22 @@ pub async fn run_interactive(
             // the operator. A team-inbox drain or a due schedule is flagged `is_meta` at the turn
             // start below, so it reaches the model without becoming the operator's ask.
             promote_meta = taken.iter().any(|p| !p.origin.is_operator());
+            // #932: an operator message that OPENS a turn is read at once — it is the turn's own
+            // text, so it never waits for a tool round, and it is out of the queue by the time the
+            // dispatch seam could look. Recorded before the take's entries are gone from view.
+            // Only a prompt that is the OPERATOR's lifts a stop the operator set: a peer, schedule
+            // or machine body carries no operator read. The take is FILTERED rather than gated on
+            // `promote_meta`, because that flag only says any prompt here is not the operator's —
+            // in a MIXED take the lead still reads the operator's message, so the stop must lift by
+            // THAT message's seq, not by a newer peer's and not by nothing at all.
+            if let Some(seq) = taken
+                .iter()
+                .filter(|prompt| prompt.origin.is_operator())
+                .map(jack_core::QueuedPrompt::seq)
+                .max()
+            {
+                queued_prompts.note_operator_turn_open(seq);
+            }
             // #846: the images that came with a queued prompt reach the row as real blocks. The
             // label is already in the text; without this the turn started with `[Image #1]` prose
             // and the model answered "I can't read the image".
@@ -7230,6 +7246,24 @@ pub async fn run_interactive(
                     }
                 }
                 turn += 1;
+                // #932 security F1: an operator message typed while NO turn runs never touches the
+                // queue. During a turn the `select!` enqueues it and the take above notes its seq;
+                // while idle the fallback `rx.recv()` hands the Submit straight here, so without
+                // this the most ordinary case of all — `ctrl+k` at a settled turn, then a new
+                // request — mints no seq, notes nothing, and leaves the pool shut for the rest of
+                // the session. That is the F1 hole: the stop outlived every message the operator
+                // could type. Here the lead has the text in hand and is about to run it, which is
+                // exactly what "the lead has read it" means.
+                //
+                // Minted rather than reused: `InputEvent::Submit` carries no seq. Only the
+                // operator's OWN submit notes — an autonomous relay's input is a background report,
+                // and a peer wake (`:5893`, rendered `<peer:name>`) is another session's words, so
+                // neither may lift a stop the operator set. A queued take already noted its own
+                // seqs above and is skipped by `promote_seqs` being non-empty, which also keeps F3
+                // intact: a message typed BEFORE the key carries a lower seq and still cannot lift.
+                if !autonomous && peer_woke.is_none() && promote_seqs.is_empty() {
+                    queued_prompts.note_operator_turn_open(jack_core::next_queued_seq());
+                }
                 // #497: this submit opened a turn rather than being queued — the other half of
                 // the input-path record. `chars=` is the size the model will receive (pastes
                 // already expanded above), and the preview is screened and capped.
@@ -9241,7 +9275,7 @@ async fn stop_running_agents(
     let killed = jack_tools::kill_live_children();
     #[cfg(not(unix))]
     let killed = 0usize;
-    let message = if stopped == 0 && killed == 0 && monitors_stopped == 0 {
+    let mut message = if stopped == 0 && killed == 0 && monitors_stopped == 0 {
         "no agents are running".to_string()
     } else if killed > 0 {
         let mut message = format!("stopped {stopped} agent(s), {killed} shell process group(s)");
@@ -9256,6 +9290,12 @@ async fn stop_running_agents(
         }
         message
     };
+    // #932: `ctrl+k` ENDS the round, so the operator is told the helpers' rows are open again
+    // rather than left to guess whether the key also cancelled the work. The rows are NOT done:
+    // nothing restarts until the lead has read an operator message issued after this key.
+    if jack_graph::workers::pool_is_stopped() {
+        message.push_str("; the operator stopped the helpers, their rows are open");
+    }
     ui.emit(UiEvent::Notice {
         level: jack_tui::NoticeLevel::Info,
         message,
@@ -11192,6 +11232,12 @@ fn spawn_key_reader<
                                     }
                                 };
                                 if submit {
+                                    // #932: NOTHING is lifted here. `ctrl+k` ENDS the round, and the
+                                    // stop is lifted only once the lead has READ an operator message
+                                    // issued after the key — checked at the dispatch seam
+                                    // (`run_graph_pool`). Lifting at the submit instead would start a
+                                    // row on text still sitting in the queue, which is the bug: the
+                                    // lead had not seen "stop that, do X instead" yet.
                                     let text = composer.clear();
                                     // #178 (site 1 of 6): Jack advertises `attr_fmt=json1`, so a
                                     // herdr-web client sends `{"herdr":1,"author":"…","text":"…"}`
@@ -11381,6 +11427,12 @@ fn spawn_key_reader<
                         // It is a separate intent from the turn's interrupt, so it neither arms nor
                         // resets the Ctrl-C exit window.
                         Some(ComposerKey::StopAgents) => {
+                            // #932: `ctrl+k` ENDS the round. Record the MARK — the operator prompt
+                            // sequence at this instant — so a later operator message can lift the
+                            // stop once the lead has READ it, and no pool starts before then. Set
+                            // here rather than in the reactor: it must be in force by the time the
+                            // stop is handled, and this arm is the key itself.
+                            jack_graph::workers::stop_pool(jack_core::queued_seq_now());
                             let _ = tx.send(InputEvent::StopAgents);
                         }
                         // #387: `shift+↓`/`shift+↑` cycle main → agent 1 → … → agent n → main.

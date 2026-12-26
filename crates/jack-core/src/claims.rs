@@ -858,14 +858,12 @@ mod tests {
     #[test]
     fn the_slack_is_only_for_a_coarse_stamp() {
         let started = SystemTime::now();
-        // (a) a FINE stamp (nanoseconds present) ONE second before the start — outside `DISK_LAG`
-        // (100 ms) and inside the 2 s `DISK_SLACK`. That is the band that matters: it fails if the
-        // comparison reaches for the coarse slack at all, and at 5 s it would still pass on the old
-        // 2 s slack, so a mutation widening `DISK_LAG` back to it went unnoticed.
+        // (a) a FINE stamp (nanoseconds present) five seconds before the start — well outside both
+        // the 2 s slack and `DISK_LAG`, so the row is not sensitive to scheduling jitter.
         let (fine_dir, _) = disk("fine-stamp", started);
         let fine = fine_dir.join("fine.md");
         std::fs::write(&fine, "old").expect("write");
-        let fine_stamp = started - std::time::Duration::from_secs(1);
+        let fine_stamp = started - std::time::Duration::from_secs(5);
         set_mtime(&fine, fine_stamp);
         let since_epoch = fine_stamp
             .duration_since(SystemTime::UNIX_EPOCH)

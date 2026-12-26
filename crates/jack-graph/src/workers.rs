@@ -72,7 +72,7 @@
 //! planner's, exactly as choosing the rows in the first place is.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -416,6 +416,213 @@ impl From<GraphError> for PoolError {
     }
 }
 
+/// #924 (4)/#932: the operator's two controls over a running pool, in one cell.
+///
+/// * [`Self::stop`] (ctrl+k): END the round. Every worker stops at its next claim, and a row still
+///   in flight is put back to `Open` rather than being recorded `Done` or `Exhausted` — the operator
+///   stopped a child, so its row is unproven, not finished. A run's lead gets control back at once.
+/// * [`Self::clear`] (an empty `TodoWrite`): retire the pass for good, because the rows it was
+///   built from are gone. It does NOT lift the operator's stop: a model call may retire a pool,
+///   never resume one the operator stopped.
+///
+/// #932: the stop is a MARK (the operator prompt sequence at the instant of the key), never a flag a
+/// worker waits on. A backlog is a `while` loop over a 25 ms cadence; a mark is one compare. It also
+/// carries the answer to "may a pool start again?" — only once the lead has READ an operator
+/// message that came after the key, which is the delivered-prompt watermark the dispatch seam
+/// compares against. Merely submitting that message is not enough: at the submit the lead has not
+/// read it, and starting a row on it is the very bug (#932) this replaces.
+///
+/// The retiring half is a generation counter, not a second flag: a worker captures the generation
+/// when it starts its pass and compares before each claim, so a bump retires it at the next claim
+/// without any state to keep in step.
+#[derive(Debug, Default)]
+pub struct PoolHold {
+    /// The `seq` of the last operator prompt issued when ctrl+k was pressed, or `0` for "not
+    /// stopped". A prompt issued after the key has a strictly greater `seq`, so `0` cannot name a
+    /// real stop and needs no separate flag.
+    stopped_at: AtomicU64,
+    generation: AtomicU64,
+    /// #932: the highest `seq` of an operator prompt the LEAD has read, `0` when none. The stop is
+    /// lifted by the lead's own plan act, and the writer of that act is `jack-tools`' `TodoWrite`,
+    /// which cannot see the prompt queue — so the watermark is mirrored here and the tool asks
+    /// this cell whether the act is allowed yet.
+    read_seq: AtomicU64,
+}
+
+impl PoolHold {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// ctrl+k: stop every pool, and record where in the operator's stream the stop landed.
+    /// `at_seq` is the sequence of the most recent operator prompt (see [`Self::stopped_at`]).
+    pub fn stop(&self, at_seq: u64) {
+        self.stopped_at.store(at_seq, Ordering::SeqCst);
+    }
+
+    /// Lift the stop, so a pool may dispatch again (#932). Called from the lead's OWN PLAN ACT —
+    /// a non-empty `TodoWrite` of the lead, or the planner split made for the operator's message —
+    /// and never from the dispatch seam or the submit. At the submit the lead has not read the
+    /// message, so starting a row there is the reported bug; at the seam the message is merely
+    /// READ, and the operator's wish was "do X instead", which the old rows do not answer.
+    pub fn resume(&self) {
+        self.stopped_at.store(0, Ordering::SeqCst);
+    }
+
+    /// #932: mirror the LEAD's read watermark. Written from the two places the lead reads an
+    /// operator prompt — the fold, and a turn opening on one — never from a child's mark.
+    pub fn note_read(&self, seq: u64) {
+        self.read_seq.fetch_max(seq, Ordering::SeqCst);
+    }
+
+    /// #932: has the lead read an operator message issued AFTER the stop? This is the FIRST of the
+    /// two conditions a plan act must meet to lift the stop; the act is the second. A plan written
+    /// before the read is a plan for text still sitting in the queue.
+    #[must_use]
+    pub fn has_read_past_stop(&self) -> bool {
+        self.is_stopped() && self.read_seq.load(Ordering::SeqCst) > self.stopped_at()
+    }
+
+    /// The empty `TodoWrite`: retire the running passes. The stop MARK is left in place, so a model
+    /// that clears and re-sends its own list still does not restart a pool the operator stopped.
+    pub fn clear(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Is an operator stop in force?
+    ///
+    /// Only that the key was pressed — whether it may now be lifted depends on the lead having read
+    /// a later operator message, which this cell cannot see (it is the prompt queue's watermark).
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.stopped_at.load(Ordering::SeqCst) != 0
+    }
+
+    /// The sequence the stop was recorded at, `0` when not stopped. A caller holding this can ask
+    /// whether a prompt with a greater sequence has been delivered.
+    #[must_use]
+    pub fn stopped_at(&self) -> u64 {
+        self.stopped_at.load(Ordering::SeqCst)
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+}
+
+/// The process-wide hold both writers act on.
+///
+/// `jack-cli` owns the ctrl+k key and `jack-tools` owns the `TodoWrite` tool; neither crate can see
+/// the other from here, so a process cell is the plumbing rather than a knob threaded through
+/// `run_ready`, the spawn, and every caller between. A test that needs isolation builds its own
+/// [`PoolHold`] and arms it with [`Pool::with_hold`].
+static PROCESS_HOLD: PoolHold = PoolHold {
+    stopped_at: AtomicU64::new(0),
+    generation: AtomicU64::new(0),
+    read_seq: AtomicU64::new(0),
+};
+
+/// The process hold, for a caller arming a pool with it.
+#[must_use]
+pub fn process_hold() -> &'static PoolHold {
+    &PROCESS_HOLD
+}
+
+/// #924 (5): the request a row being created RIGHT NOW belongs to.
+///
+/// A row has to carry the ask it was planned under, not whatever is current when it eventually
+/// runs. Without it a row from a finished plan, resumed after the operator asked something new, is
+/// told it is "one part of" the new request and reads as if it served it.
+///
+/// The site that creates a row is `TodoWrite` (in `jack-tools`) and the planner; the site that
+/// KNOWS the request is the turn loop (in `jack-core`), which `jack-tools` cannot name. So the ask
+/// travels through a process cell, exactly as the hold above does, and the row is stamped once on
+/// creation — `Graph::apply` refuses a duplicate id, so later rewrites of the same row cannot
+/// change it.
+static CURRENT_ASK: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
+
+/// Record the request the rows about to be created belong to, and its author label.
+///
+/// The label rides beside the text because the crate that stamps a row (`jack-tools`) cannot name
+/// `jack-core`'s `AskSource`; it writes the label through verbatim and the render parses it.
+pub fn set_current_ask(request: &str, source: &str) {
+    if let Ok(mut held) = CURRENT_ASK.lock() {
+        *held = Some((request.to_string(), source.to_string()));
+    }
+}
+
+/// The request rows are currently being created under, with its author label, or `None` between
+/// requests.
+#[must_use]
+pub fn current_ask() -> Option<(String, String)> {
+    // Cloned THROUGH the guard, not cloned off it: `lock().ok()` is an `Option<MutexGuard>`, so a
+    // bare `Clone::clone` would want to clone the guard, not the `Option` it holds.
+    CURRENT_ASK.lock().ok().and_then(|held| held.clone())
+}
+
+/// Forget the live request — a new session's, or a turn that had no operator text.
+pub fn clear_current_ask() {
+    if let Ok(mut held) = CURRENT_ASK.lock() {
+        *held = None;
+    }
+}
+
+/// #932: the ctrl+k half — stop every pool in this process. `at_seq` is the `seq` of the most
+/// recent operator prompt, recorded so a later one can lift the stop. Idempotent.
+pub fn stop_pool(at_seq: u64) {
+    PROCESS_HOLD.stop(at_seq);
+}
+
+/// Lift an operator stop, so a pool may dispatch again.
+///
+/// #932: called from the DISPATCH seam only, and only once the lead has READ an operator message
+/// that came after the key. Not from the submit — at the submit the lead has not read it, and
+/// starting a row on it is the very bug.
+pub fn resume_pool() {
+    PROCESS_HOLD.resume();
+}
+
+/// #932: mirror the lead's read watermark into the process cell, so the plan act can ask whether
+/// the operator's message is genuinely read. Called from the lead's two read sites.
+pub fn note_pool_read(seq: u64) {
+    PROCESS_HOLD.note_read(seq);
+}
+
+/// #932: may a plan act lift the stop? True only when a stop is in force AND the lead has read an
+/// operator message issued after the mark. The plan writers (`TodoWrite`, the planner split) ask
+/// this before lifting, so a plan for an unread message lifts nothing.
+#[must_use]
+pub fn pool_may_lift_stop() -> bool {
+    PROCESS_HOLD.has_read_past_stop()
+}
+
+/// #924 (5): the empty `TodoWrite` — retire the running passes, leaving any stop in force.
+pub fn clear_pool() {
+    PROCESS_HOLD.clear();
+}
+
+/// Whether an operator stop is in force. For the dispatch gate and for a test.
+#[must_use]
+pub fn pool_is_stopped() -> bool {
+    PROCESS_HOLD.is_stopped()
+}
+
+/// The sequence the operator's stop was recorded at, `0` when not stopped (#932). A pool may start
+/// again only once the lead has read an operator prompt with a greater sequence.
+#[must_use]
+pub fn pool_stopped_at() -> u64 {
+    PROCESS_HOLD.stopped_at()
+}
+
+/// The process hold's retirement counter. Only a clear moves it, so a caller (or a test) can tell
+/// "the pass was retired" from "nothing happened" without reaching into the cell.
+#[must_use]
+pub fn pool_generation() -> u64 {
+    PROCESS_HOLD.generation()
+}
+
 /// One worker's share of a run: what it tallied, which rows it executed, and the leases it still
 /// holds when its pass over the board ends.
 struct WorkerOutcome {
@@ -440,6 +647,9 @@ pub struct Pool<'a> {
     /// row. Checked before every claim; `None` means "never cancelled", which is what every caller
     /// that runs a round synchronously wants.
     cancel: Option<&'a AtomicBool>,
+    /// #924 (4): consulted before every claim. `None` is "no hold wired"; the production path
+    /// always arms it through [`Pool::with_hold`].
+    hold: Option<&'a PoolHold>,
 }
 
 impl<'a> Pool<'a> {
@@ -460,6 +670,7 @@ impl<'a> Pool<'a> {
             heartbeat_ms: DEFAULT_HEARTBEAT_MS,
             pace: &REAL_TIME,
             cancel: None,
+            hold: None,
         }
     }
 
@@ -472,6 +683,18 @@ impl<'a> Pool<'a> {
     #[must_use]
     pub fn with_cancel(mut self, cancel: &'a AtomicBool) -> Self {
         self.cancel = Some(cancel);
+        self
+    }
+
+    /// #924 (4)/#932: the hold this pool is gated on, read at the claim seam.
+    ///
+    /// Distinct from [`Self::with_cancel`], and the difference is the point: a cancel ends the
+    /// round for good. A stop also ENDS it — nothing waits on the hold, the round returns at once and
+    /// a later DISPATCHED round carries on from the frontier once the stop has been lifted. That is
+    /// why a row timing a `Pace::wait` to observe a stop hangs: nothing ever waits there.
+    #[must_use]
+    pub fn with_hold(mut self, hold: &'a PoolHold) -> Self {
+        self.hold = Some(hold);
         self
     }
 
@@ -577,6 +800,10 @@ impl<'a> Pool<'a> {
                 let pool_width = self.workers;
                 let (lease_ms, heartbeat_ms) = (self.lease_ms, self.heartbeat_ms);
                 let cancel = self.cancel;
+                let hold = self.hold;
+                // #924 (5): the generation this worker's pass was built at. A bump retires the
+                // pass; captured here, once, so a clear that lands mid-pass is seen next claim.
+                let pass_generation = hold.map(PoolHold::generation);
                 let execute = &execute;
                 handles.push(scope.spawn(move || -> Result<WorkerOutcome, PoolError> {
                     let mut tally = RunReport::default();
@@ -615,6 +842,23 @@ impl<'a> Pool<'a> {
                         // released below rather than stranded.
                         if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
                             break;
+                        }
+                        // #924 (4)/#932: the operator's keys, read HERE — before the claim.
+                        //
+                        // ctrl+k ENDS the round, so a stopped pool hands out no further row; what
+                        // makes it a stop rather than a cancel is the settle arm below, which puts
+                        // an already-running row back to `Open`. A later DISPATCH starts the next
+                        // round; the mark is lifted only once the lead has read an operator message
+                        // that came after the key (checked at the dispatch seam, not here).
+                        if let Some(hold) = hold {
+                            // (5) The plan was cleared: this pass is built from rows that no longer
+                            // exist, so retire it rather than let it claim into the next plan.
+                            if Some(hold.generation()) != pass_generation {
+                                break;
+                            }
+                            if hold.is_stopped() {
+                                break;
+                            }
                         }
                         match claims.claim(id, pace.now_ms(), lease_ms) {
                             Ok(lease) => {
@@ -662,9 +906,20 @@ impl<'a> Pool<'a> {
                                 );
                                 match outcome {
                                     Outcome::Done => {
-                                        record(journal, writes, id, NodeState::Done)?;
-                                        held.push((id.clone(), lease));
-                                        tally.done += 1;
+                                        // #932: a STOP during the row outranks the row's own
+                                        // result. The operator stopped the helpers, so what this
+                                        // child produced is unproven: the row goes back to `Open`
+                                        // rather than recording a `Done` nobody is waiting on, and
+                                        // it stays out of the `done` tally for the same reason.
+                                        if hold.is_some_and(PoolHold::is_stopped) {
+                                            record(journal, writes, id, NodeState::Open)?;
+                                            held.push((id.clone(), lease));
+                                            tally.retried += 1;
+                                        } else {
+                                            record(journal, writes, id, NodeState::Done)?;
+                                            held.push((id.clone(), lease));
+                                            tally.done += 1;
+                                        }
                                     }
                                     Outcome::Retried => {
                                         // Back to `Open` AND held to the end: the state is what
@@ -681,14 +936,24 @@ impl<'a> Pool<'a> {
                                         tally.retried += 1;
                                     }
                                     Outcome::Exhausted => {
-                                        record(
-                                            journal,
-                                            writes,
-                                            id,
-                                            retry_state_for(&Failure::Hard),
-                                        )?;
-                                        held.push((id.clone(), lease));
-                                        tally.exhausted += 1;
+                                        // #932: same rule as `Done` above — a stop leaves the row
+                                        // `Open`, not `Exhausted`. Every stopped row must come back
+                                        // as work still to do, so a stop cannot quietly spend the
+                                        // row's hard-failure budget on a round nobody read.
+                                        if hold.is_some_and(PoolHold::is_stopped) {
+                                            record(journal, writes, id, NodeState::Open)?;
+                                            held.push((id.clone(), lease));
+                                            tally.retried += 1;
+                                        } else {
+                                            record(
+                                                journal,
+                                                writes,
+                                                id,
+                                                retry_state_for(&Failure::Hard),
+                                            )?;
+                                            held.push((id.clone(), lease));
+                                            tally.exhausted += 1;
+                                        }
                                     }
                                     Outcome::Lost => {
                                         // The sweep gave the row to someone else. Record nothing —
@@ -1020,6 +1285,245 @@ mod tests {
         );
     }
 
+    // ---- #924: the operator's two controls over a running pool -------------------------------
+    //
+    // Both arm a PRIVATE hold in an `Arc`, so a row is independent of the process cell and of every
+    // other test in the binary. Nothing parks on a hold since #932 — a stopped round RETURNS — so a
+    // row drives the seam itself (a second round, or a clear) rather than waking a parked worker.
+
+    /// #924 (4)/#932: ctrl+k stops the pool CLAIMING, and a later DISPATCH round carries on.
+    ///
+    /// The reported shape is what this pins: the operator stopped a child, the planner started the
+    /// next row at once, so ctrl+k could only ever stop one. A stopped pool must hand out nothing —
+    /// and, since #932, it does that by ENDING the round at the claim seam instead of parking a
+    /// worker there. So the first round returns AT ONCE with nothing claimed, and a SECOND round,
+    /// taken once the seam has lifted the mark, hands out both rows. That two-round shape is the
+    /// correction: the old row waited on a park that no longer happens and hung on CI for it.
+    #[test]
+    fn a_stopped_pool_claims_nothing_and_the_next_round_does() {
+        let dir = scratch("held");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["one", "two"]);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let hold = Arc::new(PoolHold::new());
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_pace(clock.as_ref())
+            .with_hold(hold.as_ref());
+
+        // Held BEFORE the round starts, so it cannot win a row on its way into the first claim.
+        // A real sequence: `0` is the "not stopped" sentinel, so `stop(0)` would read as no stop.
+        hold.stop(1);
+
+        // No resumer thread: the round simply ENDS at the seam. This is the whole behaviour change —
+        // nobody parks a worker on a hold, so a row that waited for a `Pace::wait` hung for ever.
+        let stopped = pool
+            .run(&["one".to_string(), "two".to_string()], |_id| {
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+        assert_eq!(stopped.claimed, 0, "a stopped round hands out no row");
+        assert_eq!(stopped.done, 0);
+        for id in ["one", "two"] {
+            assert_eq!(
+                journal.replay().expect("replay").state(id),
+                None,
+                "{id} is untouched, so the next plan still finds it"
+            );
+        }
+
+        // The seam lifts the mark (what the lead reading a later operator message does), and the
+        // next round, taken afresh, hands both rows out.
+        hold.resume();
+        let resumed = pool
+            .run(&["one".to_string(), "two".to_string()], |_id| {
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+
+        assert_eq!(resumed.claimed, 2, "both rows run once the stop is lifted");
+        assert_eq!(resumed.done, 2);
+        let graph = journal.replay().expect("replay");
+        for id in ["one", "two"] {
+            assert_eq!(
+                graph.state(id),
+                Some(NodeState::Done),
+                "{id} survived the stop — a stop is not a cancel"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #932: a stop that lands DURING a row puts the row back to `Open`, never `Done`.
+    ///
+    /// This is the half of the reported bug the hold alone cannot cover. Stopping only the claim
+    /// still records whatever was in flight as finished, so the operator's key spends the row: the
+    /// child's work was never read, yet the frontier loses it. Every stopped row has to come back as
+    /// work still to do, and it must not be counted done either.
+    #[test]
+    fn a_stop_during_a_row_returns_it_to_open_rather_than_done() {
+        let dir = scratch("stopped-mid-row");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["inflight"]);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let hold = Arc::new(PoolHold::new());
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_pace(clock.as_ref())
+            .with_hold(hold.as_ref());
+
+        // Stopped from INSIDE the execution, which is the only place the row is genuinely in
+        // flight: the claim has already been taken, so this key cannot stop the row being started —
+        // it has to stop it being settled instead.
+        let presser = Arc::clone(&hold);
+        let report = pool
+            .run(&["inflight".to_string()], move |_id| {
+                presser.stop(9);
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+
+        assert_eq!(report.claimed, 1, "the row had already been claimed");
+        assert_eq!(
+            report.done, 0,
+            "a stopped row is unproven, so it is not tallied finished"
+        );
+        assert_eq!(
+            report.retried, 1,
+            "it is tallied back to the frontier instead"
+        );
+        assert_eq!(
+            journal.replay().expect("replay").state("inflight"),
+            Some(NodeState::Open),
+            "the next plan must find the row again"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #924 (5): an empty `TodoWrite` retires the running pass and does NOT lift the operator's stop.
+    ///
+    /// Distinct from the stop above, and the difference is the point: the plan the pass was built
+    /// from is gone, so letting it carry on would claim rows into a plan nobody re-sent. Since #932
+    /// the pass already ENDS at the claim seam, so the retirement is observable as the generation
+    /// bump rather than as a parked worker waking up — and the row also pins that a clear is not a
+    /// resume: the mark survives it, so the next round, taken while the stop is still in force,
+    /// still hands out nothing, while the rows stay claimable by the plan after that.
+    #[test]
+    fn a_clear_retires_the_running_pass_without_lifting_the_stop() {
+        let dir = scratch("cleared");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["stale", "stale2"]);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let hold = Arc::new(PoolHold::new());
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_pace(clock.as_ref())
+            .with_hold(hold.as_ref());
+
+        // A REAL sequence: `stop(0)` stores 0, which `is_stopped` reads as "not stopped", so the
+        // "the mark survives" assertion below would pass for the wrong reason (#932).
+        hold.stop(7);
+
+        let stopped = pool
+            .run(&["stale".to_string(), "stale2".to_string()], |_id| {
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+        assert_eq!(
+            stopped.claimed, 0,
+            "a stopped pass claims none of the rows it was built from"
+        );
+
+        // The empty list: release AND retire. The generation is what proves the retire landed.
+        let before = hold.generation();
+        hold.clear();
+        assert_eq!(
+            hold.generation(),
+            before + 1,
+            "a clear retires the pass it was built from"
+        );
+
+        // Not a resume: the mark is still in force, so another round hands out nothing.
+        let after_clear = pool
+            .run(&["stale".to_string(), "stale2".to_string()], |_id| {
+                Ok(Spent::default())
+            })
+            .expect("the pool must run");
+        assert_eq!(after_clear.claimed, 0, "a clear must not lift the stop");
+        assert!(
+            hold.is_stopped() && hold.stopped_at() == 7,
+            "a clear retires the pass but must NOT lift the operator's stop: only the lead \
+             reading a later operator message may, and a model call cannot"
+        );
+
+        // Never claimed, so the fold still has no state for it; `None` reads as open, which is the
+        // frontier the next plan must find. A claim that was then undone would show `Open` instead.
+        assert!(matches!(
+            journal.replay().expect("replay").state("stale"),
+            None | Some(NodeState::Open)
+        ));
+        assert!(
+            claims.claim("stale", 2_000, DEFAULT_LEASE_MS).is_ok(),
+            "the row is claimable again by the next plan"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #924: a cancel and a stop together still END the pass — neither wedges it, and the row is
+    /// not spent.
+    ///
+    /// A teardown used to be the thing that unstuck a parked worker. Nothing parks now, so the row
+    /// pins the pair instead: a pass that is both cancelled and stopped returns AT ONCE with
+    /// nothing claimed, leaves the row `Open` (unclaimed, so the next plan finds it), and — with
+    /// the stop then lifted and the cancel cleared — the next round runs it. Both controls stay
+    /// live, and neither can wedge the pool against the other.
+    #[test]
+    fn a_cancel_and_a_stop_still_end_the_pass_instead_of_wedging_it() {
+        let dir = scratch("held-cancel");
+        let claims = Claims::new(dir.join("claims"));
+        let journal = Journal::new(dir.join("graph.jsonl"));
+        seed(&journal, &["stuck"]);
+
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let hold = Arc::new(PoolHold::new());
+        let cancel = AtomicBool::new(false);
+        let pool = Pool::new(&claims, &journal)
+            .with_workers(1)
+            .with_pace(clock.as_ref())
+            .with_cancel(&cancel)
+            .with_hold(hold.as_ref());
+
+        // A real sequence: `0` is the "not stopped" sentinel, so `stop(0)` stops nothing (#932).
+        hold.stop(1);
+        cancel.store(true, Ordering::SeqCst);
+        let report = pool
+            .run(&["stuck".to_string()], |_id| Ok(Spent::default()))
+            .expect("the pool must run");
+
+        assert_eq!(report.claimed, 0, "a held row is never claimed");
+        assert_eq!(
+            journal.replay().expect("replay").state("stuck"),
+            None,
+            "and it is left for the next plan, not spent"
+        );
+
+        // Both controls released: the row is picked up again, so the pass above merely returned.
+        cancel.store(false, Ordering::SeqCst);
+        hold.resume();
+        let after = pool
+            .run(&["stuck".to_string()], |_id| Ok(Spent::default()))
+            .expect("the pool must run");
+        assert_eq!(after.claimed, 1, "the row runs once both controls release");
+        assert_eq!(after.done, 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A heartbeat keeps a lease alive past the instant it would otherwise have expired.
     ///
     /// The executor blocks until enough cadences have passed to carry the store clock beyond the
@@ -1111,8 +1615,14 @@ mod tests {
                 // One cadence is guaranteed — the heartbeat loop waits before it does anything
                 // else — so waiting for exactly one always terminates. Waiting for two would not:
                 // the first heartbeat can be refused now that an expired lease is not renewable,
-                // and the loop would break without ever reaching a second cadence.
+                // and the loop would break without ever reaching a second cadence. Bounded anyway,
+                // so a cadence comment that goes stale cannot hang CI.
+                let deadline = Instant::now() + Duration::from_secs(5);
                 while watch.waits() < 1 {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the heartbeat never waited a cadence"
+                    );
                     thread::yield_now();
                 }
                 Ok(Spent::default())
