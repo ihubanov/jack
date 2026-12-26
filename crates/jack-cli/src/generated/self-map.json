@@ -214,10 +214,6 @@
       "config_home_dir": ".jack",
       "env_names": [
         {
-          "name": "JACK_929_CORPUS",
-          "path": "crates/jack-tools/src/probe_929.rs"
-        },
-        {
           "name": "JACK_ACTIVE_WAIT_WARN_SECS",
           "path": "crates/jack-cli/src/vitals.rs"
         },
@@ -378,10 +374,6 @@
           "path": "crates/jack-tools/src/websearch.rs"
         },
         {
-          "name": "JACK_CHROME",
-          "path": "crates/jack-tools/src/websearch_browser.rs"
-        },
-        {
           "name": "JACK_CLAIMS_DISK_OFF",
           "path": "crates/jack-core/src/claims.rs"
         },
@@ -440,10 +432,6 @@
         {
           "name": "JACK_CONFIG_DIR",
           "path": "crates/jack-tasks/src/lib.rs"
-        },
-        {
-          "name": "JACK_CONFIG_DIR",
-          "path": "crates/jack-tools/src/debug_sink.rs"
         },
         {
           "name": "JACK_CONTEXT_WINDOW",
@@ -1517,7 +1505,6 @@
           ],
           "name": "jack-tui",
           "path_deps": [
-            "../jack-core",
             "../jack-herdr"
           ]
         }
