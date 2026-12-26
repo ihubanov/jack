@@ -30057,6 +30057,700 @@ fn gate943_a_resume_replays_each_grant_kind_and_does_not_widen_a_read_root() {
     resumed.quit();
 }
 
+/// #942: `serve_seq_capturing`, but the FIRST model turn is held back for `first_delay` before it is
+/// answered. That opens the window the issue measured: the operator is typing while the turn is in
+/// flight, so the dialog (the first turn's `AskUserQuestion`) arrives over a line already under way.
+fn serve_seq_capturing_after(
+    first_delay: Duration,
+    bodies: Vec<String>,
+) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock gateway addr");
+    listener
+        .set_nonblocking(true)
+        .expect("non-blocking listener");
+    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        let mut n = 0usize;
+        const HARD: Duration = Duration::from_secs(180);
+        let started = Instant::now();
+        loop {
+            let mut sock = match listener.accept() {
+                Ok((sock, _)) => sock,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if started.elapsed() > HARD {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = sock.set_nonblocking(false);
+            let request = read_full_request(&mut sock);
+            if is_judge_request(&request) {
+                answer_judge(&mut sock);
+                continue;
+            }
+            // Only the first model turn is delayed; every later one answers at once.
+            if n == 0 {
+                std::thread::sleep(first_delay);
+            }
+            recorder.lock().unwrap().push(request);
+            let body = bodies[n.min(bodies.len() - 1)].clone();
+            n += 1;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(response.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+    (format!("http://{addr}"), seen)
+}
+
+/// The frame a HELD dialog must paint: the way in.
+const HELD_FOOTER: &str = "Keep typing";
+/// The verbs a bare dialog paints.
+const BARE_FOOTER: &str = "Enter to select";
+
+/// The one-question geometry every row below uses: two options, so the highlight starts on the first
+/// and a bare `Enter` has a determinate answer to give.
+fn colour_ask() -> String {
+    serde_json::json!({
+        "questions": [{
+            "question": "Which colour should the banner be?",
+            "header": "Colour",
+            "options": [
+                {"label": "Red", "description": "A warm accent"},
+                {"label": "Blue", "description": "A cool accent"},
+            ],
+            "multiSelect": false,
+        }]
+    })
+    .to_string()
+}
+
+/// The answer pair the model must receive when option `Red` is chosen.
+const COLOUR_ANSWER: &str =
+    "User has answered your questions: \"Which colour should the banner be?\"=\"Red\". \
+     You can now continue with the user's answers in mind.";
+
+/// #942 (a) — THE MEASURED CASE. A question dialog opens while a line is already being typed.
+///
+/// Measured on 0.2.5708 (debug-run2.txt, 11:55:19Z): the dialog opened over the pasted line, the very
+/// next `Enter` was taken as an option choice, and the lead then ran commands the operator had
+/// already stopped. The rule is that a dialog opening over typing takes no key of it: the line stays
+/// in the composer and `Enter` sends it, and the dialog is entered ON PURPOSE with Tab.
+#[test]
+fn gate946_a_dialog_opening_over_a_typed_line_leaves_the_line_in_the_composer() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    // The ask arrives a beat after the turn starts, so the line below is typed UNDER it.
+    let (base, seen) = serve_seq_capturing_after(
+        Duration::from_millis(1500),
+        vec![
+            tool_use_turn_body("call_ask946", "AskUserQuestion", &colour_ask()),
+            text_turn_body("ASK946_DONE"),
+        ],
+    );
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+
+    // Type the line while the model call is still in flight — no dialog on screen yet.
+    sess.send(b"KEEPME");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("KEEPME")),
+        "the typed line never reached the composer:\n{}",
+        sess.grid_text()
+    );
+
+    // The dialog opens ON TOP of that line: it draws, but says it is holding.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Which colour should the banner be?") && t.contains(HELD_FOOTER)
+        }),
+        "the dialog did not open (or did not hold) over the typed line:\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains(BARE_FOOTER),
+        "a held dialog must not advertise the verbs it is not taking:\n{}",
+        sess.grid_text()
+    );
+
+    // `Enter` sends the line as a MESSAGE; it must not choose an option.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(250));
+
+    // Now enter the dialog on purpose (Tab), and answer it: Enter takes the highlighted option.
+    sess.send(b"\t");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK946_DONE")),
+        "the turn never finished after answering the question:\n{}",
+        sess.grid_text()
+    );
+
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    // The line went to the model as its own message…
+    assert!(
+        bodies.iter().any(|b| b.contains("KEEPME")),
+        "the typed line never reached the model (#942); captured {} request(s)",
+        bodies.len()
+    );
+    // …and the dialog was still answered with the option, not with the line.
+    let want_json = COLOUR_ANSWER.replace('"', "\\\"");
+    assert!(
+        bodies.iter().any(|b| b.contains(&want_json)),
+        "the question was never answered by the armed dialog (#942); wanted {want_json:?}"
+    );
+}
+
+/// #942 (a), the paste half — a PASTE is bulk text under way, so a dialog opening within the hold
+/// window keeps its hands off even once the composer has been emptied by the sending `Enter`.
+#[test]
+fn gate947_a_dialog_opening_over_a_paste_holds_and_the_paste_is_sent() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_ask947", "AskUserQuestion", &colour_ask()),
+        text_turn_body("ASK947_DONE"),
+    ]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+
+    sess.send(b"\x1b[200~PASTED_P_947\x1b[201~");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PASTED_P_947")),
+        "the paste never reached the composer:\n{}",
+        sess.grid_text()
+    );
+    // The dialog holds because the paste is still IN the composer (#958: the text is the whole
+    // reason for the hold). It is sent below, and the hold must outlive that send.
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Which colour should the banner be?") && t.contains(HELD_FOOTER)
+        }),
+        "the dialog did not hold over the pasted, unsent line:\n{}",
+        sess.grid_text()
+    );
+
+    // The next `Enter` still belongs to the message, and must not close the dialog.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        sess.grid_text()
+            .contains("Which colour should the banner be?"),
+        "the dialog closed on an `Enter` that belonged to the pasted line:\n{}",
+        sess.grid_text()
+    );
+
+    sess.send(b"\t");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK947_DONE")),
+        "the turn never finished after answering the question:\n{}",
+        sess.grid_text()
+    );
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains("PASTED_P_947")),
+        "the pasted line never reached the model (#942); captured {} request(s)",
+        bodies.len()
+    );
+}
+
+/// #942 (b) — a BARE dialog (nothing typed, nothing pasted) is untouched: it paints its own verbs
+/// and the first `Enter` answers it, exactly as before this issue.
+#[test]
+fn gate948_a_bare_dialog_still_answers_on_the_first_enter() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_ask948", "AskUserQuestion", &colour_ask()),
+        text_turn_body("ASK948_DONE"),
+    ]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(BARE_FOOTER)),
+        "a bare dialog must keep its own verbs (#942 b):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        !sess.grid_text().contains(HELD_FOOTER),
+        "a bare dialog must not paint the held footer:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK948_DONE")),
+        "a bare dialog no longer answers on Enter:\n{}",
+        sess.grid_text()
+    );
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    let want_json = COLOUR_ANSWER.replace('"', "\\\"");
+    assert!(
+        bodies.iter().any(|b| b.contains(&want_json)),
+        "the bare dialog did not answer the question (#942 b)"
+    );
+}
+
+/// #942 (b) — an ordinary LETTER typed at a bare dialog is never an answer: it opens a line in the
+/// composer and the dialog starts holding. Arrows, Enter and Esc keep their meaning.
+#[test]
+fn gate949_a_letter_typed_at_a_bare_dialog_opens_a_line_instead_of_answering() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_ask949", "AskUserQuestion", &colour_ask()),
+        text_turn_body("ASK949_DONE"),
+    ]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(BARE_FOOTER)),
+        "the bare dialog never opened:\n{}",
+        sess.grid_text()
+    );
+
+    // One ordinary letter: it belongs to a message, so the composer takes it and the dialog holds.
+    sess.send(b"w");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains(HELD_FOOTER) && t.contains("w")
+        }),
+        "an ordinary letter answered (or was swallowed by) the dialog (#942 b):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text()
+            .contains("Which colour should the banner be?"),
+        "the dialog closed itself on a letter:\n{}",
+        sess.grid_text()
+    );
+
+    // Enter sends the line; the dialog survives it, then Tab enters it and it answers as usual.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        sess.grid_text()
+            .contains("Which colour should the banner be?"),
+        "the typed `Enter` answered the dialog instead of sending the line:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\t");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK949_DONE")),
+        "the turn never finished after answering the question:\n{}",
+        sess.grid_text()
+    );
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    let want_json = COLOUR_ANSWER.replace('"', "\\\"");
+    assert!(
+        bodies.iter().any(|b| b.contains(&want_json)),
+        "the question was never answered after the letter was sent (#942 b)"
+    );
+}
+
+/// Two questions, so a paging key has somewhere to go: a first `Tab` that also paged would land on
+/// `Size` and skip `Colour` unseen.
+fn two_ask() -> String {
+    serde_json::json!({
+        "questions": [
+            {
+                "question": "Which colour should the banner be?",
+                "header": "Colour",
+                "options": [
+                    {"label": "Red", "description": "A warm accent"},
+                    {"label": "Blue", "description": "A cool accent"},
+                ],
+                "multiSelect": false,
+            },
+            {
+                "question": "Which size should the banner be?",
+                "header": "Size",
+                "options": [
+                    {"label": "Small", "description": "A narrow band"},
+                    {"label": "Large", "description": "A full stripe"},
+                ],
+                "multiSelect": false,
+            },
+        ]
+    })
+    .to_string()
+}
+
+/// #942 review (1) — a DIGIT is a letter, not a dialog verb. `3 things to change` must reach the
+/// composer whole.
+///
+/// The bare-dialog branch excludes digits (`c.to_digit(10).is_none()`) and the question key table has
+/// no digit arm, so a digit ends in `_ => None` and is swallowed: the operator's opening digit
+/// disappears and `3 things to change` arrives as ` things to change`. Digits are a modal-key matter
+/// only on the PERMISSION dialog, which keeps its own table.
+#[test]
+fn gate957_a_digit_typed_at_a_bare_dialog_starts_the_line() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, seen) = serve_seq_capturing(vec![
+        tool_use_turn_body("call_ask951", "AskUserQuestion", &colour_ask()),
+        text_turn_body("ASK951_DONE"),
+    ]);
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(BARE_FOOTER)),
+        "the bare dialog never opened:\n{}",
+        sess.grid_text()
+    );
+
+    // A digit first, exactly as the operator opens a sentence with a number.
+    sess.send(b"3");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(HELD_FOOTER)),
+        "a digit at a bare dialog did not start a line (#942 1):\n{}",
+        sess.grid_text()
+    );
+    sess.send(b" things to change");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("3 things to change")),
+        "the opening digit was swallowed, so the line reads without it (#942 1):\n{}",
+        sess.grid_text()
+    );
+
+    // And it sends whole; then the dialog is entered on purpose and answers.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(250));
+    sess.send(b"\t");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK951_DONE")),
+        "the turn never finished after answering the question:\n{}",
+        sess.grid_text()
+    );
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains("3 things to change")),
+        "the line reached the model with its digit missing (#942 1); captured {} request(s)",
+        bodies.len()
+    );
+}
+
+/// #942 review (2) — the key that TAKES the dialog must only take it. While the dialog HOLDS, `Tab`
+/// arms the dialog and falls through, so it is also `QuestionKey::Next`: at the first of two
+/// questions one `Tab` skips question 1 unseen and lands on question 2. The taking key arms and is
+/// consumed; the next one acts.
+#[test]
+fn gate952_the_taking_key_arms_without_also_paging() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, seen) = serve_seq_capturing_after(
+        Duration::from_millis(1500),
+        vec![
+            tool_use_turn_body("call_ask952", "AskUserQuestion", &two_ask()),
+            text_turn_body("ASK952_DONE"),
+        ],
+    );
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+
+    // A typewritten line, so the dialog is HELD — the only state in which arming happens.
+    sess.send(b"KEEP952");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Which colour should the banner be?") && t.contains(HELD_FOOTER)
+        }),
+        "the dialog did not open (or did not hold) over the typed line:\n{}",
+        sess.grid_text()
+    );
+
+    // ONE `Tab`: it takes the dialog (the hold ends) and must leave question 1 in front.
+    sess.send(b"\t");
+    await_or_block!(
+        sess.wait_until(|s| !s.grid_text().contains(HELD_FOOTER)),
+        "one `Tab` did not take the dialog (#942 2):\n{}",
+        sess.grid_text()
+    );
+    let taken = sess.grid_text();
+    assert!(
+        taken.contains("Which colour should the banner be?"),
+        "the question in front was lost:\n{taken}"
+    );
+    assert!(
+        !taken.contains("Which size should the banner be?"),
+        "`Tab` armed the dialog AND paged it, so question 1 was skipped unseen (#942 2):\n{taken}"
+    );
+
+    // The TURN survived, so the dialog is still there to answer: Enter settles question 1.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Which size should the banner be?")),
+        "question 1 was not settled by its own Enter:\n{}",
+        sess.grid_text()
+    );
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK952_DONE")),
+        "the turn never finished after answering both questions:\n{}",
+        sess.grid_text()
+    );
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    let both = bodies.iter().any(|b| {
+        b.contains("Which colour should the banner be?")
+            && b.contains("Red")
+            && b.contains("Which size should the banner be?")
+    });
+    assert!(
+        both,
+        "both questions were not answered (#942 2); captured {} request(s)",
+        bodies.len()
+    );
+}
+
+/// #942 review (3) — `Esc` while the dialog HOLDS drops the hold and nothing else. The hold branch
+/// answers `NotOpen` for `Esc`, so it reaches the composer path, whose own rule is "a single Esc
+/// aborts a streaming turn" — and a turn is always running behind a dialog. One `Esc` then kills the
+/// turn the operator was waiting on while the line stays typed.
+///
+/// The row proves the turn still runs (the question is still up, so it was not aborted) and the line
+/// is still there; the footer's verbs are back, so the dialog is taken.
+#[test]
+fn gate953_esc_while_held_drops_the_hold_and_keeps_the_turn() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, seen) = serve_seq_capturing_after(
+        Duration::from_millis(1500),
+        vec![
+            tool_use_turn_body("call_ask953", "AskUserQuestion", &colour_ask()),
+            text_turn_body("ASK953_DONE"),
+        ],
+    );
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    sess.send(b"KEEP953");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Which colour should the banner be?") && t.contains(HELD_FOOTER)
+        }),
+        "the dialog did not open (or did not hold) over the typed line:\n{}",
+        sess.grid_text()
+    );
+
+    // ONE Esc.
+    sess.send(b"\x1b");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(BARE_FOOTER)),
+        "one Esc did not hand the keyboard back to the dialog (#942 3):\n{}",
+        sess.grid_text()
+    );
+    let after = sess.grid_text();
+    assert!(
+        after.contains("Which colour should the banner be?"),
+        "one Esc answered or closed the dialog instead of dropping the hold (#942 3):\n{after}"
+    );
+    assert!(
+        after.contains("KEEP953"),
+        "one Esc lost the typed line (#942 3):\n{after}"
+    );
+
+    // The turn was not aborted: the dialog is still answerable and answers where the ask is
+    // waiting. Dropping the hold handed it the keyboard, so this Enter ANSWERS (Red) and the next
+    // one submits the review — the line stays in the composer through both.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(300));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK953_DONE")),
+        "the turn was aborted by the Esc, so the answer had nowhere to go (#942 3):\n{}",
+        sess.grid_text()
+    );
+    assert!(
+        sess.grid_text().contains("KEEP953"),
+        "the line was lost while the dialog was answered (#942 3):\n{}",
+        sess.grid_text()
+    );
+
+    // Only now, with the turn over, does the line go — the same Enter a fresh composer would need.
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(400));
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains("KEEP953")),
+        "the typed line never reached the model (#942 3); captured {} request(s)",
+        bodies.len()
+    );
+}
+
+/// #942 review (4) — sending the line does NOT clear the hold, and should not: the footer still says
+/// how to get in. The provenance text claimed the hold is cleared on send; only arming and a new
+/// dialog touch it. This row is the corrected claim: line sent, dialog still up, footer still names
+/// `Tab`, and `Tab` then `Enter` answers it.
+#[test]
+fn gate954_sending_the_line_keeps_the_hold_and_its_way_in() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, seen) = serve_seq_capturing_after(
+        Duration::from_millis(1500),
+        vec![
+            tool_use_turn_body("call_ask954", "AskUserQuestion", &colour_ask()),
+            text_turn_body("ASK954_DONE"),
+        ],
+    );
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    sess.send(b"KEEP954");
+    await_or_block!(
+        sess.wait_until(|s| {
+            let t = s.grid_text();
+            t.contains("Which colour should the banner be?") && t.contains(HELD_FOOTER)
+        }),
+        "the dialog did not open (or did not hold) over the typed line:\n{}",
+        sess.grid_text()
+    );
+
+    // Send the line. The composer empties, but the hold must survive it.
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(300));
+    let sent = sess.grid_text();
+    assert!(
+        sent.contains("Which colour should the banner be?"),
+        "the send closed the dialog:\n{sent}"
+    );
+    assert!(
+        sent.contains(HELD_FOOTER),
+        "the send dropped the hold even though the dialog is still up (#942 4):\n{sent}"
+    );
+    assert!(
+        sent.contains("Tab"),
+        "the held footer must still name the way in (#942 4):\n{sent}"
+    );
+
+    sess.send(b"\t");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK954_DONE")),
+        "the dialog was not answerable after the line was sent (#942 4):\n{}",
+        sess.grid_text()
+    );
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains("KEEP954")),
+        "the typed line never reached the model (#942 4); captured {} request(s)",
+        bodies.len()
+    );
+}
+
 /// #944 (1) — THE MECHANISM, on the grid. Esc and CR written as two back-to-back writes are two
 /// separate READS here, so the Enter submits. Written as ONE write, the terminal layer reads the two
 /// bytes as an Alt+Enter — a LINE BREAK — so nothing is submitted and the composer grows an empty row.
@@ -30181,4 +30875,134 @@ fn gate951_a_path_command_submits_without_leaving_blank_rows() {
         rows.len()
     ));
     sess.quit();
+}
+
+/// #958 — the hold must end with the text it stands for. A paste that was SENT leaves the composer
+/// empty, so a question opening twenty minutes later opens over nothing: it is bare, paints its own
+/// verbs, and its first `Enter` answers it instead of being swallowed.
+#[test]
+fn gate955_a_paste_that_was_sent_does_not_hold_a_later_bare_dialog() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, seen) = serve_seq_capturing_after(
+        Duration::from_millis(1500),
+        vec![
+            tool_use_turn_body("call_ask955", "AskUserQuestion", &colour_ask()),
+            text_turn_body("ASK955_DONE"),
+        ],
+    );
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    sess.send(b"\x1b[200~PASTED_P_955\x1b[201~");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("PASTED_P_955")),
+        "the paste never reached the composer:\n{}",
+        sess.grid_text()
+    );
+    // Send it: the composer is empty by the time the question lands.
+    sess.send(b"\r");
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Which colour should the banner be?")),
+        "the question never opened:\n{}",
+        sess.grid_text()
+    );
+    let opened = sess.grid_text();
+    assert!(
+        !opened.contains(HELD_FOOTER),
+        "a question over an EMPTY composer (the paste was already sent) opened held (#958):\n{opened}"
+    );
+
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK955_DONE")),
+        "the bare question did not answer on its first Enter (#958):\n{}",
+        sess.grid_text()
+    );
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        bodies.iter().any(|b| b.contains("PASTED_P_955")),
+        "the pasted line never reached the model (#942); captured {} request(s)",
+        bodies.len()
+    );
+}
+
+/// #958 — pasting and then deleting the lot also leaves an empty composer. Same rule: the question
+/// opens bare and its first `Enter` answers it.
+#[test]
+fn gate956_a_paste_deleted_again_does_not_hold_the_dialog() {
+    let _serial = pty_lock();
+    let home = temp_home();
+    let (base, seen) = serve_seq_capturing_after(
+        Duration::from_millis(1500),
+        vec![
+            tool_use_turn_body("call_ask956", "AskUserQuestion", &colour_ask()),
+            text_turn_body("ASK956_DONE"),
+        ],
+    );
+    let sess = Session::start_full(&base, &home, &[], false, &[], true, None);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    sess.send(b"\x1b[200~GONE_956\x1b[201~");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("GONE_956")),
+        "the paste never reached the composer:\n{}",
+        sess.grid_text()
+    );
+    // Delete every pasted character, leaving the composer empty again.
+    for _ in 0.."GONE_956".len() {
+        sess.send(b"\x7f");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    await_or_block!(
+        sess.wait_until(|s| !s.composer_block().contains("GONE_956")),
+        "the composer never emptied; block={:?}",
+        sess.composer_block()
+    );
+
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("Which colour should the banner be?")),
+        "the question never opened:\n{}",
+        sess.grid_text()
+    );
+    let opened = sess.grid_text();
+    assert!(
+        !opened.contains(HELD_FOOTER),
+        "a question over an emptied composer opened held (#958):\n{opened}"
+    );
+
+    sess.send(b"\r");
+    std::thread::sleep(Duration::from_millis(200));
+    sess.send(b"\r");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("ASK956_DONE")),
+        "the bare question did not answer on its first Enter (#958):\n{}",
+        sess.grid_text()
+    );
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(r).into_owned())
+        .collect();
+    assert!(
+        !bodies.is_empty(),
+        "the turn never reached the model after the question (#942)"
+    );
 }

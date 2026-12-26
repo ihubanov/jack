@@ -2196,6 +2196,12 @@ pub struct TuiUi<B: Backend> {
     /// slot, per the #247 slot discipline: a question the model asked can never be mistaken for a
     /// permission prompt, a rewind picker, or the mode opt-in.
     pending_question: Mutex<Option<QuestionDialog>>,
+    /// #942: `true` when the open permission/question dialog opened OVER typing already under way.
+    /// The dialog then draws itself but holds the keyboard until the operator enters it on purpose.
+    dialog_opened_over_typing: Mutex<bool>,
+    /// #942: `true` once the operator has taken the held dialog on purpose (an arrow, tab). From
+    /// then on the dialog owns the keyboard for its whole life, exactly as it does today.
+    dialog_armed: Mutex<bool>,
     /// The **permissive-mode opt-in** dialog (T-41), if any — drawn as an overlay. It reuses the
     /// [`PermissionDialog`] frame but in its own slot, so an open tool-permission prompt and an open
     /// mode confirmation can never be confused for one another (the #247 slot discipline).
@@ -2700,6 +2706,8 @@ impl<B: Backend> TuiUi<B> {
             scripted_rewinds: Mutex::new(VecDeque::new()),
             rewind_selected: Mutex::new(1),
             pending_question: Mutex::new(None),
+            dialog_opened_over_typing: Mutex::new(false),
+            dialog_armed: Mutex::new(false),
             pending_mode_confirm: Mutex::new(None),
             mode_confirm_selected: Mutex::new(1),
             pending_model: Mutex::new(None),
@@ -4794,6 +4802,7 @@ impl<B: Backend> TuiUi<B> {
     pub fn render_permission(&self, request: &PermissionRequest) {
         *self.pending_dialog.lock().unwrap() = Some(PermissionDialog::from_request(request));
         *self.dialog_selected.lock().unwrap() = 1;
+        self.note_dialog_opened();
         self.draw();
     }
 
@@ -4814,6 +4823,7 @@ impl<B: Backend> TuiUi<B> {
     /// (#431), leaving it open — the driver answers it with [`TuiUi::apply_question_key`].
     pub fn render_question(&self, questions: Vec<crate::DialogQuestion>) {
         *self.pending_question.lock().unwrap() = Some(QuestionDialog::from_questions(questions));
+        self.note_dialog_opened();
         self.draw();
     }
 
@@ -4826,6 +4836,45 @@ impl<B: Backend> TuiUi<B> {
     pub fn clear_question(&self) {
         *self.pending_question.lock().unwrap() = None;
         self.draw();
+    }
+
+    /// #942: called at the moment a dialog opens. The dialog then draws itself but takes no key
+    /// until [`Self::arm_dialog`].
+    ///
+    /// The composer is the WHOLE question, and there are no other flags: a character typed and a
+    /// paste both land in it, so "there is a draft" is exactly "the operator was mid-thought". Text
+    /// that left the composer — typed and sent, or pasted and sent, or pasted and deleted — is not
+    /// under way any more, so a question opening later opens bare and its first `Enter` answers it.
+    /// Anything that kept a paste alive past the text (a flag, a clock) has to be ended by hand;
+    /// this needs nothing.
+    fn note_dialog_opened(&self) {
+        let drafted = !self.composer.lock().unwrap().is_empty();
+        *self.dialog_opened_over_typing.lock().unwrap() = drafted;
+        *self.dialog_armed.lock().unwrap() = false;
+    }
+
+    /// #942: the open permission or question dialog is holding the keyboard — it opened over
+    /// typing already under way and the operator has not entered it on purpose yet.
+    pub fn dialog_holds_keyboard(&self) -> bool {
+        // A closed dialog holds nothing, whatever the flags say: both dialogs are cleared on
+        // several paths, so the slots are the authority on whether there is a hold at all.
+        if !self.modal_is_permission() && !self.modal_is_question() {
+            return false;
+        }
+        *self.dialog_opened_over_typing.lock().unwrap() && !*self.dialog_armed.lock().unwrap()
+    }
+
+    /// #942: the operator entered the dialog on purpose (tab, an arrow, a click), so it takes the
+    /// keyboard for the rest of its life exactly as it did before.
+    pub fn arm_dialog(&self) {
+        *self.dialog_armed.lock().unwrap() = true;
+    }
+
+    /// #942: an ordinary letter or a paste went to the COMPOSER while a dialog was up, so the
+    /// composer now holds text: the dialog starts holding the keyboard from here on.
+    pub fn dialog_took_typing(&self) {
+        *self.dialog_opened_over_typing.lock().unwrap() = true;
+        *self.dialog_armed.lock().unwrap() = false;
     }
 
     /// Apply one dialog key to the open question dialog (#431), mirroring
@@ -9756,7 +9805,9 @@ impl<B: Backend> TuiUi<B> {
                 .min(u16::MAX as usize) as u16;
                 f.render_widget(body.scroll((offset, 0)).block(block), f.area());
                 if let Some(dialog) = &dialog {
-                    render_dialog_overlay(f, dialog, selected);
+                    // #942: the held state is read here too, or the full-screen view would keep
+                    // painting the verbs the hold is not honouring.
+                    render_dialog_overlay(f, dialog, selected, self.dialog_holds_keyboard());
                 }
                 if let Some(rewind) = &rewind {
                     render_rewind_overlay(f, rewind, rewind_selected);
@@ -11184,8 +11235,11 @@ impl<B: Backend> TuiUi<B> {
                     }
                 }
             }
+            // #942: whether the open dialog is holding the keyboard back for a line under way —
+            // read once, so the overlays agree with the key reader for this very frame.
+            let held = self.dialog_holds_keyboard();
             if let Some(dialog) = &dialog {
-                render_dialog_overlay(f, dialog, selected);
+                render_dialog_overlay(f, dialog, selected, held);
             }
             if let Some(rewind) = &rewind {
                 render_rewind_overlay(f, rewind, rewind_selected);
@@ -11198,13 +11252,13 @@ impl<B: Backend> TuiUi<B> {
             }
             if let Some(question) = &question {
                 // #792: the layout already reserved `chunks[8]` for it.
-                render_question_overlay(f, question, chunks[8]);
+                render_question_overlay(f, question, chunks[8], held);
             }
             if let Some(confirm) = &mode_confirm {
-                render_dialog_overlay(f, confirm, mode_confirm_selected);
+                render_dialog_overlay(f, confirm, mode_confirm_selected, held);
             }
             if let Some(confirm) = &restart_confirm {
-                render_dialog_overlay(f, confirm, restart_selected);
+                render_dialog_overlay(f, confirm, restart_selected, held);
             }
             // #847: last, because the menu takes the whole frame.
             if let Some(lines) = &menu_lines {
@@ -11424,15 +11478,34 @@ fn draw_overlay_at(f: &mut ratatui::Frame, title: &str, lines: Vec<String>, widt
     );
 }
 
+/// #942 point (c): what a dialog says while it is holding the keyboard back because the operator is
+/// still mid-message. It replaces the dialog's verbs, because those verbs are not the ones on offer
+/// yet — it names how to get to them (tab or an arrow), and says the line under way can still be
+/// sent.
+const DIALOG_HELD_FOOTER: &str =
+    "Keep typing \u{b7} Tab or \u{2191}/\u{2193} to answer \u{b7} Enter sends your line";
+
 /// Draw the permission dialog as a centered, bordered overlay (spec §5 framing).
-fn render_dialog_overlay(f: &mut ratatui::Frame, dialog: &PermissionDialog, selected: usize) {
+fn render_dialog_overlay(
+    f: &mut ratatui::Frame,
+    dialog: &PermissionDialog,
+    selected: usize,
+    held: bool,
+) {
     // The dialog content: header, title, body, question, options (with the ❯ cursor), footer.
     let mut lines = vec![dialog.header.clone(), dialog.title.clone()];
     lines.extend(dialog.body.iter().cloned());
     lines.push(dialog.question.clone());
     lines.extend(dialog.options_with_cursor(selected));
     lines.push(String::new());
-    lines.push(dialog.footer.clone());
+    // #942 point (c): say how to get to a dialog that is holding back, and say so INSTEAD of the
+    // verbs it is not taking yet — advertising `Enter to confirm` while Enter goes to the composer
+    // would be a lie.
+    lines.push(if held {
+        DIALOG_HELD_FOOTER.to_string()
+    } else {
+        dialog.footer.clone()
+    });
     // T-39 (#288): the question, every option and the footer are the STICKY tail — the body before
     // them is what truncates.
     let sticky = 1 + dialog.options.len() + 2; // question + options + blank + footer
@@ -11551,7 +11624,12 @@ fn question_region_height(dialog: &QuestionDialog, width: u16) -> u16 {
 /// The region also carries the rule that separates the dialog from the transcript above. Unlike
 /// [`render_centered_overlay`] this paints only inside its own rect, so no transcript row is ever
 /// covered.
-fn render_question_overlay(f: &mut ratatui::Frame, dialog: &QuestionDialog, area: Rect) {
+fn render_question_overlay(
+    f: &mut ratatui::Frame,
+    dialog: &QuestionDialog,
+    area: Rect,
+    held: bool,
+) {
     let Some(inner) = area.height.checked_sub(1).filter(|h| *h > 0).map(|h| Rect {
         y: area.y + 1,
         height: h,
@@ -11563,8 +11641,16 @@ fn render_question_overlay(f: &mut ratatui::Frame, dialog: &QuestionDialog, area
         Paragraph::new(Line::from("\u{2500}".repeat(area.width as usize))),
         Rect { height: 1, ..area },
     );
+    // #942 point (c): the footer the held state needs. `lines()` draws the dialog's own verbs,
+    // which the hold is precisely not honouring, so the last row is swapped for the way in.
+    let mut lines = dialog.lines();
+    if held {
+        if let Some(last) = lines.last_mut() {
+            *last = DIALOG_HELD_FOOTER.to_string();
+        }
+    }
     f.render_widget(
-        Paragraph::new(dialog.lines().join("\n"))
+        Paragraph::new(lines.join("\n"))
             .wrap(Wrap { trim: false })
             .block(Block::bordered().title(question_title(dialog))),
         inner,
