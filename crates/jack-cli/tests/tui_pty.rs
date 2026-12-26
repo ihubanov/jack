@@ -25267,17 +25267,33 @@ fn seed_tiny_judge_store(home: &std::path::Path) {
 /// The descriptor is kept here instead of at the call site so that every user of the helper is
 /// covered without having to thread a guard through — the ports are quite dead once their test
 /// has finished, and the process ends with them.
-static HELD_PORTS: std::sync::Mutex<Vec<std::os::unix::io::RawFd>> =
+static HELD_PORTS: std::sync::Mutex<Vec<(u16, std::os::unix::io::RawFd)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Take `port` for this process: bound with `SO_REUSEPORT`, and deliberately NEVER listening.
+/// Lock the registry, tolerating a poisoned mutex (#922).
+///
+/// These rows run on cargo's threads, so one row's panic unwinds while holding the lock and poisons
+/// it for everyone. The registry is a plain append-only list with no invariant a panic can break, so
+/// a sibling's failure must not turn every later row into a `PoisonError` instead of its own verdict.
+fn held_ports() -> std::sync::MutexGuard<'static, Vec<(u16, std::os::unix::io::RawFd)>> {
+    HELD_PORTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Try to take `port` for this process: bound with `SO_REUSEPORT`, deliberately NEVER listening.
+///
+/// Returns whether the port was GOT. `AddrInUse` yields `false` so the caller can move to the next
+/// number instead of dying: the draw and the hold are ONE step (#922), and a port somebody else
+/// took between two steps is only worth the next candidate, not a failed run. Any other bind error
+/// is real and still panics, naming the step.
 ///
 /// Both halves are load-bearing and each was measured rather than assumed: a *plain*-held port
 /// REFUSES the stub's `SO_REUSEPORT` bind with `EADDRINUSE`, and a hold that also *listened*
 /// would swallow about half the connections into a backlog nobody drains. Bound-but-not-listening
 /// hands every connection to the stub while still refusing a dial, so Jack's `addr_answers` reads
 /// "nothing there yet" instead of "a foreign brain".
-fn hold_port(port: u16) {
+fn hold_port(port: u16) -> bool {
     // SAFETY: ordinary socket(2)/setsockopt(2)/bind(2) on a descriptor this process then owns;
     // every error is a panic naming the step, and the descriptor is stashed (never closed early).
     unsafe {
@@ -25305,17 +25321,27 @@ fn hold_port(port: u16) {
         addr.sin_family = libc::AF_INET as libc::sa_family_t;
         addr.sin_port = port.to_be();
         addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
-        assert!(
-            libc::bind(
-                fd,
-                std::ptr::from_ref(&addr).cast(),
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            ) == 0,
-            "bind(2) of {port} for the port hold failed: {:?}",
-            std::io::Error::last_os_error()
-        );
+        let bound = libc::bind(
+            fd,
+            std::ptr::from_ref(&addr).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) == 0;
+        if !bound {
+            let err = std::io::Error::last_os_error();
+            // #922: only "somebody else has it" is worth the next number. A lost race is what the
+            // draw-and-hold exists to survive, so it must not fail the run; every other error
+            // (EACCES, EAFNOSUPPORT, a bad descriptor) is real and still stops the test here.
+            if err.raw_os_error() == Some(libc::EADDRINUSE) {
+                // Closed, not stashed: the caller is trying the next number, and a retained
+                // descriptor per lost race would accumulate for the life of the process.
+                libc::close(fd);
+                return false;
+            }
+            panic!("bind(2) of {port} for the port hold failed: {err:?}");
+        }
         // Deliberately NOT listen(2): see the doc above.
-        HELD_PORTS.lock().expect("held-port registry").push(fd);
+        held_ports().push((port, fd));
+        true
     }
 }
 
@@ -25339,12 +25365,50 @@ fn a_free_port_881() -> u16 {
     loop {
         let port = NEXT.fetch_add(1, Ordering::Relaxed);
         assert!(port < 32768, "ran out of ports below the ephemeral range");
-        // Bound into a LET, not the `if` condition: an `if` condition's temporary outlives the
-        // body, and a plain-held port refuses the hold's SO_REUSEPORT bind, so it must drop first.
-        let free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
-        if free {
-            hold_port(port);
+        if candidate_is_got(port) {
             return port;
+        }
+    }
+}
+
+/// One candidate step of [`a_free_port_881`]: whether `port` could be GOT, and taking it if so (#922).
+///
+/// A PLAIN probe first, then the hold, and BOTH halves are needed. Measured: a `SO_REUSEPORT` bind
+/// over ANOTHER `SO_REUSEPORT` hold SUCCEEDS, so `hold_port` alone cannot see a number that a second
+/// test binary — or a second lane on the same uid — already holds; the two holds would then share
+/// the stub's connections, a silent cross-talk rather than a panic. Only a plain bind (which `std`
+/// makes `SO_REUSEADDR`) is refused by such a port. The probe does leave a window and the hold
+/// covers it, which is why the hold answers whether the number was GOT: either half saying no costs
+/// a number, not the run. Split out so a row can put one named number through the same contract.
+fn candidate_is_got(port: u16) -> bool {
+    let Ok(probe) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+        return false;
+    };
+    drop(probe);
+    hold_port(port)
+}
+
+/// A port a STRANGER holds: drawn below the ephemeral range and bound by a PLAIN listener (#922).
+///
+/// The listener is returned because dropping it would release the port. Plain means `std`'s default
+/// options — `SO_REUSEADDR` and no `SO_REUSEPORT` — which is the only shape that refuses a
+/// `SO_REUSEPORT` bind, and so the only shape that can stand in for another process on the runner.
+/// The cursor is a separate static from [`a_free_port_881`]'s so the two never start on one number;
+/// a collision is a refused bind and costs the next number, exactly as on the runner.
+fn a_stranger_holds_a_port_881() -> (u16, std::net::TcpListener) {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let _ = NEXT.compare_exchange(
+        0,
+        21000 + (std::process::id() % 2000) as u16,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+    loop {
+        let port = NEXT.fetch_add(1, Ordering::Relaxed);
+        assert!(port < 32768, "ran out of ports below the ephemeral range");
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            return (port, listener);
         }
     }
 }
@@ -25405,6 +25469,79 @@ fn gate945_a_stub_port_is_drawn_outside_the_ephemeral_pool() {
             "the hold was released when the stub dropped; {port} must stay reserved for the process"
         );
     }
+}
+
+/// Draw and hold are ONE step: a port somebody else already holds is SKIPPED, not fatal (#922).
+///
+/// The draw is outside the ephemeral pool, but the pool of ports below it is not reserved for us and
+/// another process on the runner can already have one — measured on PR 928 (which does not touch this
+/// file), where `hold_port` died in `bind(2) … AddrInUse` on the port it had just been handed. The
+/// hold therefore answers whether it GOT the port, and the caller moves to the next number.
+///
+/// The stranger here is a PLAIN listener (`SO_REUSEADDR`, no `SO_REUSEPORT`) because that is what the
+/// runner's other processes are, and it is the only shape that refuses: measured, a `SO_REUSEPORT`
+/// bind over a plain holder fails with `EADDRINUSE`, while over ANOTHER `SO_REUSEPORT` hold — which is
+/// what [`a_free_port_881`] leaves — the same bind SUCCEEDS, so that pair proves nothing.
+///
+/// RED against the pre-#922 hold, which asserted the bind and died with `AddrInUse` right here.
+#[test]
+fn a_port_somebody_else_holds_is_skipped_not_fatal() {
+    // `_stranger` stays alive to the end of the row: dropping it would release the port under test.
+    let (taken, _stranger) = a_stranger_holds_a_port_881();
+    let held_before = held_ports().len();
+    assert!(
+        !hold_port(taken),
+        "hold_port claimed {taken} even though a stranger holds it"
+    );
+    // A lost race must not stash a descriptor: the cursor never revisits a number, so a leaked
+    // socket per loss would accumulate for the whole process. Asked by the PORT, not by comparing
+    // the registry LENGTH against `held_before`: the sibling rows run on cargo's threads and push
+    // holds of their own, so a length delta belongs to whichever row grew the list — measured under
+    // a `gate945` select, where a sibling pushed and this read `left: 1, right: 0`.
+    assert!(
+        !held_ports().iter().any(|(port, _)| *port == taken),
+        "a refused hold still pushed a descriptor for {taken} (registry was {held_before} long)"
+    );
+    // The control runs on a number nothing holds, so the refusal above cannot be hold_port
+    // refusing everything. It takes its port from `a_free_port_881` rather than binding and
+    // dropping one here: a bare bind-then-drop would demand that the very next `hold_port` gets
+    // that exact number, which is the window this issue is about, so the control would flake on
+    // its own. What must hold is that a port the helper RETURNED is genuinely reserved, and a
+    // plain bind — what any other process does — is refused on it.
+    let fresh = a_free_port_881();
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", fresh)).is_err(),
+        "the accepted hold of {fresh} did not reserve it: every draw would hand out a taken port"
+    );
+}
+
+/// A port a second `SO_REUSEPORT` holder has is NOT drawn either (#922).
+///
+/// [`candidate_is_got`]'s plain probe exists for this and the hold alone cannot see it: measured, a
+/// `SO_REUSEPORT` bind over ANOTHER `SO_REUSEPORT` hold SUCCEEDS, so the hold would claim a port
+/// that is already held and two stubs would then share its connections — a silent cross-talk,
+/// rather than the panic this issue fixes. Two test binaries, or two lanes on one uid, meet on the
+/// same band and are exactly this shape, so the probe must refuse it.
+///
+/// RED if the probe is removed: `hold_port` succeeds over the second holder and the step says got.
+#[test]
+fn a_second_reuseport_holder_is_not_drawn_again() {
+    let held = a_free_port_881();
+    // A second `SO_REUSEPORT` holder on that same number, joining the hold. It is NOT in
+    // `HELD_PORTS`, so nothing but the probe can know about it. Held live to the end of the row.
+    let _second_holder = socket_with_reuseport_881(held).expect("a second SO_REUSEPORT holder");
+    assert!(
+        !candidate_is_got(held),
+        "the draw would hand out {held} again although a SO_REUSEPORT holder already has it, \
+         and two stubs would share its connections"
+    );
+    // And it really was only the second holder that made it unusable: the plain holder that was
+    // there first must still refuse a plain bind, or the assertion above could pass for a port
+    // that had simply broken.
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", held)).is_err(),
+        "the refused step did not leave {held} held"
+    );
 }
 
 /// Bind `port` the way a stub does, with `SO_REUSEPORT` so it may join the hold.
