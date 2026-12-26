@@ -2016,6 +2016,40 @@ impl Session {
         }
     }
 
+    /// Wait for the KEYED answer to land AND the turn to come to rest, before typing the next
+    /// message (#948).
+    ///
+    /// Waiting only for `waiting on N subtask` to clear is not enough. On a slow host that line is
+    /// already gone while the answer to the key's own round is still open, so a message typed there
+    /// folds into the OLD request, the scripted answer to the next request is never asked for, and a
+    /// row waiting on that answer reds — in the CI of a PR that touched only a shell script. The
+    /// marker is the answer being on screen; the rest of the frame is the turn really having settled,
+    /// and then the message takes the settled path the rows are about rather than the queued one.
+    ///
+    /// [`Self::wait_idle`] is not usable here as it stands: it is the mode-cycle helper and waits for
+    /// the `^D exit` hint row, which a STOPPED turn replaces with its own footer ("the turn is
+    /// waiting on the operator"), so all four rows blocked at its deadline. Either footer is that
+    /// turn at rest, so either one answers this.
+    fn settle_after_key(&self, marker: &str) -> String {
+        if !self.wait_until(|s| s.grid_text().contains(marker)) {
+            fail_blocked(&format!(
+                "the answer to the keyed round (`{marker}`) never landed, so the message below would \
+                 be typed MID-turn; grid:\n{}",
+                self.grid_text()
+            ));
+        }
+        match self.wait_settled(|grid| {
+            grid.contains("^D exit") || grid.contains("the turn is waiting on the operator")
+        }) {
+            Some(frame) => frame,
+            None => fail_blocked(&format!(
+                "the turn never came to rest after the keyed answer (`{marker}`), so the message \
+                 below would be typed MID-turn; grid:\n{}",
+                self.grid_text()
+            )),
+        }
+    }
+
     /// THE shared deadline for **every** wait in this suite (#209). A fixed tick count measures the
     /// MACHINE's speed, not Jack's behaviour: on a runner shared with up to a dozen MR pipelines any
     /// short budget can trip, and each trip reads as a regression in whatever branch happened to be
@@ -2122,7 +2156,6 @@ impl Session {
                 self.composer_block()
             ));
         }
-        self.send(b"\x1b");
         // The pair is not deterministic: the dropdown can (re)open as the text settles, and an Enter
         // that lands while it is open ACCEPTS a candidate instead of submitting. So Esc first, every
         // time, and drive it until the composer actually CLEARS — the observable that the line was
@@ -2134,14 +2167,34 @@ impl Session {
                 .collect::<String>()
                 .contains(&want)
         };
+        // #944: Esc and CR are TWO writes, and that is not the same as `b"\x1b\r"`. When both bytes
+        // reach the terminal layer in one read they parse as Alt+Enter — a LINE BREAK — so the CR
+        // below never submitted and each retry left one more blank row in the composer (the build
+        // failed with exactly six of them, one per attempt of this loop). Esc alone, then WAIT for
+        // its effect to be on screen — the dropdown gone; with no dropdown open that is a settled
+        // frame — and only then the CR, on its own.
+        let no_menu = |s: &Session| menu_rows(s).is_empty();
         for _ in 0..6 {
             self.send(b"\x1b");
-            self.send(b"\r");
             // The shared deadline, not a 2 s tick (#209): a per-gate integer measures the
             // machine, and this is the last such site in the file.
+            if !self.wait_until(no_menu) {
+                fail_blocked(&format!(
+                    "the completion dropdown never closed on Esc, so the Enter would accept a \
+                     candidate instead of submitting {line:?}; block={:?}",
+                    self.composer_block()
+                ));
+            }
+            self.send(b"\r");
             if self.wait_until(cleared) {
                 return;
             }
+            // A try that re-opened the list can also have left a line break behind. Take the whole
+            // line out and type it again, so the next try submits one row and not a spanning line.
+            for _ in 0..(line.chars().count() + 8) {
+                self.send(b"\x7f");
+            }
+            self.send(line.as_bytes());
         }
         fail_blocked(&format!(
             "the composer never cleared after {line:?} — it would neither dismiss nor submit; \
@@ -13656,6 +13709,28 @@ fn gate78_mcp_resource_tools_are_advertised_and_read_a_real_server() {
 /// Like [`serve_seq`], but every request body is also recorded, so a gate can assert what the model
 /// was SENT (not just what the screen showed).
 fn serve_seq_capturing(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+    serve_seq_capturing_delayed(bodies, None, Vec::new())
+}
+
+/// Like [`serve_seq_capturing`], but every answer is held back by `hold` BEFORE it is written (#948).
+///
+/// A uniform hold is how a SLOW HOST is made reproducible, and it has to be uniform rather than one
+/// chosen index: a scripted body is consumed per REQUEST, and which request is the keyed round is
+/// not a number the test can rely on. On a loaded runner the pane goes idle while an answer is still
+/// in flight, so a message typed there folds into the open request and the scripted answer to the
+/// next one is never asked for — which is the gate223 flake, in the CI of a PR that touched only a
+/// shell script. Three seconds is past any local latency, so a row that types mid-turn reds here.
+///
+/// `routes` answers by CONTENT before the order is consulted: the first `(needle, body)` whose needle
+/// the request carries wins, and that body is used without consuming the sequence. A row whose point
+/// is one particular reply uses it so that WHERE the key lands stops deciding which body the operator's
+/// message receives — with a pure order script, a key that lands while a request is open hands the
+/// message the keyed round's body and the reply meant for the message is never served (#948).
+fn serve_seq_capturing_delayed(
+    bodies: Vec<String>,
+    hold: Option<Duration>,
+    routes: Vec<(&'static str, String)>,
+) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
     assert!(!bodies.is_empty(), "serve_seq needs at least one body");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
@@ -13696,9 +13771,21 @@ fn serve_seq_capturing(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>
                 answer_judge(&mut sock);
                 continue;
             }
+            let text = String::from_utf8_lossy(&request).into_owned();
             recorder.lock().unwrap().push(request);
-            let body = bodies[n.min(bodies.len() - 1)].clone();
-            n += 1;
+            let routed = routes.iter().find(|(needle, _)| text.contains(needle));
+            let body = match routed {
+                // A routed answer does NOT consume the sequence: it stands for the request it names.
+                Some((_, body)) => body.clone(),
+                None => bodies[n.min(bodies.len() - 1)].clone(),
+            };
+            // Hold every answer back, so the pane goes idle while it is still in flight (#948).
+            if let Some(hold) = hold {
+                std::thread::sleep(hold);
+            }
+            if routed.is_none() {
+                n += 1;
+            }
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
@@ -29076,9 +29163,11 @@ fn gate220_ctrl_k_stops_a_graph_subtask_on_a_busy_turn() {
 /// The stop is per PROCESS and keyed on the operator's message counter, so these rows have to drive
 /// the real REPL: the rows in `agent.rs` call `note_operator_turn_open` themselves and therefore
 /// cannot see the hole F1 describes, where the operator's message never touches the queue at all.
+#[allow(clippy::type_complexity)]
 fn plan_then_hold(
     tag: &str,
     tail: Vec<String>,
+    routes: Vec<(&'static str, String)>,
 ) -> (
     Session,
     common::ScratchDir,
@@ -29110,7 +29199,12 @@ fn plan_then_hold(
     ];
     bodies.extend(tail);
     // Capturing, so a row can assert on the request body the lead actually sent (#932 review).
-    let (base, seen) = serve_seq_capturing(bodies);
+    //
+    // Body 2 is `G932_KEYED_DONE` — the answer to the key's OWN round — and it is held two seconds
+    // (#948). That is the slow CI host made reproducible: the `waiting on N subtask` line is long
+    // gone while that round is still open, so a message typed there folds into it and the scripted
+    // answer is never asked for. Every row here therefore waits for the marker and the idle footer.
+    let (base, seen) = serve_seq_capturing_delayed(bodies, Some(Duration::from_secs(3)), routes);
     let dlog = home.join("gate932.log");
     let dlog_s = dlog.to_str().expect("utf-8 debug path");
     let extra = [
@@ -29197,6 +29291,7 @@ fn gate221_ctrl_k_then_a_new_request_writes_a_new_list_and_only_that_row_runs() 
             text_turn_body("G932_DONE"),
             text_turn_body("G932_DONE_AGAIN"),
         ],
+        Vec::new(),
     );
 
     sess.send(&[0x0b]);
@@ -29205,11 +29300,22 @@ fn gate221_ctrl_k_then_a_new_request_writes_a_new_list_and_only_that_row_runs() 
         "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
         sess.grid_text()
     );
-    // Settled: the operator is the next actor again, which is the state F1 lives in.
+    // Settled: the operator is the next actor again, which is the state F1 lives in — the key's own
+    // answer in AND the pane idle, or the message folds into the keyed round instead (#948).
+    sess.settle_after_key("G932_KEYED_DONE");
+
+    // #944 (2): the operator has to SEE the stop. `stopped_end_reason` builds "Stopped by you: N
+    // items open. Write to go on." and sends it through `observer.notice`, and it is in the debug log
+    // of the installed 0.2.5713 — but no gate had ever read it off the grid, so "it is emitted" was
+    // the only thing established. Asserted HERE, once: the same emitter and the same seam serve
+    // gate222 to gate224, and restating it in each would only re-run the same path.
     await_or_block!(
-        sess.wait_until(|s| !s.grid_text().contains("waiting on 1 subtask")),
-        "the turn never settled after `ctrl+k`, so the message below would be typed MID-turn and \
-         take the queued path instead of the idle one this row is about:\n{}",
+        sess.wait_until(|s| s
+            .grid_text()
+            .contains("Stopped by you: 1 item open. Write to go on.")),
+        "the `ctrl+k` stop was never drawn for the operator, so the only record of why the work \
+         stopped lives in the debug log (#944) — and the lead is released by the operator's next \
+         words, so a line they never saw is the whole record; grid:\n{}",
         sess.grid_text()
     );
 
@@ -29260,8 +29366,13 @@ fn gate221_ctrl_k_then_a_new_request_writes_a_new_list_and_only_that_row_runs() 
 fn gate223_ctrl_k_then_a_request_with_no_plan_starts_nothing() {
     let _serial = pty_lock();
     // No tail plan: the model simply answers, which is the shape of "stop that, do X instead".
-    let (sess, home, _sock, seen) =
-        plan_then_hold("932noplan", vec![text_turn_body("G932_NO_NEW_PLAN")]);
+    let (sess, home, _sock, seen) = plan_then_hold(
+        "932noplan",
+        vec![text_turn_body("G932_NO_NEW_PLAN")],
+        // Routed by CONTENT, not order: whichever request carries the operator's words answers
+        // with them. Where the key lands changes how many requests precede this one (#948).
+        vec![("stop that", text_turn_body("G932_NO_NEW_PLAN"))],
+    );
 
     sess.send(&[0x0b]);
     await_or_block!(
@@ -29269,11 +29380,10 @@ fn gate223_ctrl_k_then_a_request_with_no_plan_starts_nothing() {
         "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
         sess.grid_text()
     );
-    await_or_block!(
-        sess.wait_until(|s| !s.grid_text().contains("waiting on 1 subtask")),
-        "the turn never settled after `ctrl+k`, so the message below would be typed MID-turn:\n{}",
-        sess.grid_text()
-    );
+    // The key's own answer IN and the pane idle, not just the subtask line gone: on a slow host the
+    // line clears while that round is still open, the request below folds into it, and
+    // `G932_NO_NEW_PLAN` is never asked for (#948 — this is the row that flaked in a shell-only PR).
+    sess.settle_after_key("G932_KEYED_DONE");
 
     submit(&sess, "stop that, do something else");
     await_or_block!(
@@ -29298,13 +29408,15 @@ fn gate223_ctrl_k_then_a_request_with_no_plan_starts_nothing() {
     // #932 review (2): a message typed at an IDLE prompt never folds, and that is the ordinary case,
     // so the line must be there too — built at the one seam both ways shape through. Asserted on the
     // request BODY the lead actually sent: a line that existed only in a fold would pass every grid
-    // assertion above and still leave the lead un-told.
-    let bodies = seen.lock().unwrap();
-    let last = bodies
-        .last()
-        .map(|raw| String::from_utf8_lossy(raw).into_owned())
-        .unwrap_or_default();
-    drop(bodies);
+    // assertion above and still leave the lead un-told. Said ONCE: the guard is dropped first, since
+    // a std `Mutex` is not reentrant and re-locking a live guard deadlocked this row.
+    let last = {
+        let bodies = seen.lock().unwrap();
+        bodies
+            .last()
+            .map(|raw| String::from_utf8_lossy(raw).into_owned())
+            .unwrap_or_default()
+    };
     assert!(
         last.contains("The operator stopped the helpers"),
         "the stop line is missing from the request after an idle message, so only a queued fold \
@@ -29314,55 +29426,11 @@ fn gate223_ctrl_k_then_a_request_with_no_plan_starts_nothing() {
         last.contains("G932 hold this open"),
         "the line did not name the open row, so the lead cannot tell what it may restart:\n{last}"
     );
-    // #932 review (2): a message typed at an IDLE prompt never folds — and that is the ordinary case,
-    // not the exception. The line must still be there, built at the one seam both ways shape through.
-    // Asserted on the request BODY, which is what the model actually saw: a line that only ever
-    // existed in a fold would pass every grid assertion above and still leave the lead un-told.
-    let bodies = seen.lock().unwrap();
-    let last = bodies
-        .last()
-        .map(|raw| String::from_utf8_lossy(raw).into_owned())
-        .unwrap_or_default();
-    assert!(
-        last.contains("The operator stopped the helpers"),
-        "the stop line is missing from the request after an IDLE message, so only a fold would ever \
-         tell the lead the helpers were stopped:\n{last}"
-    );
-    assert!(
-        last.contains("G932 hold this open"),
-        "the line did not name the open row, so the lead cannot tell what it may start again:\n{last}"
-    );
     witness(&format!(
         "a request after ctrl+k with no plan starts nothing — the frame drew {}",
         format_args!("{:?}", drew(&sess, "G932_NO_NEW_PLAN")),
     ));
     drop(grid);
-    // The guard must go BEFORE the block below locks again: shadowing a `MutexGuard` does not drop
-    // it (only `_` does) and a std `Mutex` is not reentrant, so the next `seen.lock()` deadlocked
-    // here — the witness printed and then the row hung for ever.
-    drop(bodies);
-    // #932 review (2): a message typed at an IDLE prompt never folds, and that is the ordinary case,
-    // so the line must be there too — built at the one seam both ways shape through. Asserted on the
-    // request BODY the lead actually sent: a line that existed only in a fold would pass every grid
-    // assertion above and still leave the lead un-told.
-    let bodies = seen.lock().unwrap();
-    let last = bodies
-        .last()
-        .map(|raw| String::from_utf8_lossy(raw).into_owned())
-        .unwrap_or_default();
-    assert!(
-        last.contains("The operator stopped the helpers"),
-        "the stop line is missing from the request after an idle message, so only a queued fold \
-         would ever tell the lead the helpers had been stopped:\n{last}"
-    );
-    assert!(
-        last.contains("G932 hold this open"),
-        "the line did not name the open row, so the lead cannot tell what it may restart:\n{last}"
-    );
-    // This block was pasted a FOURTH time and asserted the same thing again; worse, the guard above
-    // is still alive here and a std `Mutex` is not reentrant, so locking once more deadlocked. Drop
-    // it and go straight to the exit.
-    drop(bodies);
     sess.quit();
 }
 
@@ -29391,6 +29459,7 @@ fn gate224_relisting_the_stopped_row_after_a_request_runs_it() {
             ),
             text_turn_body("G932_RELISTED_DONE"),
         ],
+        Vec::new(),
     );
 
     sess.send(&[0x0b]);
@@ -29399,11 +29468,9 @@ fn gate224_relisting_the_stopped_row_after_a_request_runs_it() {
         "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
         sess.grid_text()
     );
-    await_or_block!(
-        sess.wait_until(|s| !s.grid_text().contains("waiting on 1 subtask")),
-        "the turn never settled after `ctrl+k`, so the message below would be typed MID-turn:\n{}",
-        sess.grid_text()
-    );
+    // The key's own answer IN and the pane idle (#948): otherwise the "go on" below folds into the
+    // keyed round and the relist is never asked for.
+    sess.settle_after_key("G932_KEYED_DONE");
 
     submit(&sess, "go on");
     await_or_block!(
@@ -29432,8 +29499,11 @@ fn gate224_relisting_the_stopped_row_after_a_request_runs_it() {
 #[test]
 fn gate222_an_idle_peer_wake_does_not_lift_the_stop() {
     let _serial = pty_lock();
-    let (sess, home, sock, _seen) =
-        plan_then_hold("932peer", vec![text_turn_body("G932_PEER_ANSWER")]);
+    let (sess, home, sock, _seen) = plan_then_hold(
+        "932peer",
+        vec![text_turn_body("G932_PEER_ANSWER")],
+        Vec::new(),
+    );
 
     sess.send(&[0x0b]);
     await_or_block!(
@@ -29441,11 +29511,8 @@ fn gate222_an_idle_peer_wake_does_not_lift_the_stop() {
         "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
         sess.grid_text()
     );
-    await_or_block!(
-        sess.wait_until(|s| !s.grid_text().contains("waiting on 1 subtask")),
-        "the turn never settled after `ctrl+k`:\n{}",
-        sess.grid_text()
-    );
+    // The key's own answer IN and the pane idle (#948), so the peer wake lands on an idle prompt.
+    sess.settle_after_key("G932_KEYED_DONE");
 
     // A real peer message over the session's own inbox socket, the way another Jack would send one.
     let reply = format!("uds:{}", home.join("932-reply.sock").display());
@@ -29988,4 +30055,130 @@ fn gate943_a_resume_replays_each_grant_kind_and_does_not_widen_a_read_root() {
         ));
     }
     resumed.quit();
+}
+
+/// #944 (1) — THE MECHANISM, on the grid. Esc and CR written as two back-to-back writes are two
+/// separate READS here, so the Enter submits. Written as ONE write, the terminal layer reads the two
+/// bytes as an Alt+Enter — a LINE BREAK — so nothing is submitted and the composer grows an empty row.
+///
+/// This is the defect `submit_path_command` had: it sent `\x1b` and then `\r`, and under load the two
+/// writes coalesced into one read. The build failed with six empty rows, one per retry of its loop
+/// (tui_pty.rs:2146, `the composer never cleared after /add-write-dir …`). The row proves the pair on
+/// the screen rather than in prose, so a future edit that puts the two back into separate writes has
+/// this as the reason not to.
+#[test]
+fn gate950_esc_and_cr_in_one_write_is_a_line_break_not_a_submit() {
+    let _serial = pty_lock();
+    let home = scratch_home("gate950-esc-cr");
+    let ws = workspace860("esc-cr");
+    let outside = Outside860::new("esc-cr");
+    let show = outside.dir.display().to_string();
+    let base_url = serve_sse("ok");
+    let sess = boot860(
+        Session::start_full(&base_url, &home, &[], true, &[], true, Some(&ws)),
+        home,
+    );
+
+    let line = format!("/add-dir {show}");
+    sess.send(line.as_bytes());
+    let want: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+    await_or_block!(
+        sess.wait_until(|s| s
+            .composer_block()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .contains(&want)),
+        "the composer never echoed {line:?}; block={:?}",
+        sess.composer_block()
+    );
+    // The path opened the dropdown, so this is the state the helper has to get out of.
+    await_or_block!(
+        sess.wait_until(|s| !menu_rows(s).is_empty()),
+        "the path never opened the completion dropdown, so this row would measure nothing; grid:\n{}",
+        sess.grid_text()
+    );
+
+    let box_before = sess.composer_block().lines().count();
+    // THE PAIR IN ONE WRITE — exactly what a coalescing write does to the terminal layer.
+    sess.send(b"\x1b\r");
+    std::thread::sleep(Duration::from_millis(400));
+
+    // Nothing submitted: the command's own confirmation is absent…
+    assert!(
+        !sess
+            .grid_text()
+            .contains("to this session's readable scope"),
+        "Alt+Enter SUBMITTED the line (#944), so the pair was harmless here; grid:\n{}",
+        sess.grid_text()
+    );
+    // …and the CR has become a line in the box instead.
+    let box_after = sess.composer_block().lines().count();
+    assert!(
+        box_after > box_before,
+        "the one-write pair left the box at {box_after} row(s), from {box_before} — no line break, \
+         so the CR did something else; block={:?}",
+        sess.composer_block()
+    );
+    witness(&format!(
+        "one-write Esc CR breaks the line instead of submitting: {box_before} -> {box_after} rows"
+    ));
+    sess.quit();
+}
+
+/// #944 (1), the helper — `submit_path_command` must leave NO extra row behind once it has
+/// submitted, one attempt or six.
+///
+/// The loop retried up to six times, and with the coalescing pair every retry left one more empty
+/// continuation row in the composer: the line never cleared, so all six ran and the row that failed
+/// reported a composer six rows deep with the command still sitting in it. The fix is in the helper —
+/// Esc alone, wait for the dropdown to go, then CR alone — and what this row pins is the observer's
+/// view: after the call the command is in the transcript and the box holds no continuation rows.
+#[test]
+fn gate951_a_path_command_submits_without_leaving_blank_rows() {
+    let _serial = pty_lock();
+    let home = scratch_home("gate951-blank-rows");
+    let ws = workspace860("blank-rows");
+    let outside = Outside860::new("blank-rows");
+    let show = outside.dir.display().to_string();
+    let base_url = serve_sse("ok");
+    let sess = boot860(
+        Session::start_full(&base_url, &home, &[], true, &[], true, Some(&ws)),
+        home,
+    );
+
+    sess.submit_path_command(&format!("/add-dir {show}"));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("to this session's readable scope")),
+        "the command never confirmed, so this row would measure nothing; grid:\n{}",
+        sess.grid_text()
+    );
+    // The box is the lead row plus any continuation rows; a submitted one-row command leaves one.
+    let rows: Vec<String> = sess
+        .composer_block()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .collect();
+    let blanks = rows
+        .iter()
+        .filter(|r| {
+            !r.is_empty()
+                && r.chars().all(|c| !c.is_alphanumeric())
+                && !r.contains('\u{276f}')
+                && r.chars().filter(|c| *c == '\u{2502}').count() < 2
+        })
+        .count();
+    assert!(
+        rows.len() <= 1 && blanks == 0,
+        "the composer kept {} row(s) after submitting, {blanks} of them blank — the Esc/CR pair \
+         broke the line instead of submitting, so every retry stacked another one (#944); \
+         block={:?}",
+        rows.len(),
+        sess.composer_block()
+    );
+    witness(&format!(
+        "a path command submits with {} composer row(s) left",
+        rows.len()
+    ));
+    sess.quit();
 }

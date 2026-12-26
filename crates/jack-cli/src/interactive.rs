@@ -9635,6 +9635,17 @@ impl jack_core::TurnObserver for LiveObserver {
         self.send(UiEvent::TurnSettled { turn: self.turn });
     }
 
+    /// #944 (2): a plain-language line for the operator. The trait's default is a no-op, and this
+    /// observer had no override, so the stop line the loop sends (`stopped_end_reason`) reached only
+    /// the debug log — the operator whose key stopped the work never saw why it ended. Same event a
+    /// child's harness notice uses (`AgentTreeObserver::notice`), so it paints the same way.
+    fn notice(&self, text: &str) {
+        self.send(UiEvent::Notice {
+            level: jack_tui::NoticeLevel::Warn,
+            message: text.to_string(),
+        });
+    }
+
     // #798: the persistent memory-hold marker on the status row. `None` comes from the core as
     // soon as a write commits again, so recovery needs no separate event — and it is state, so it
     // is repainted every turn rather than relying on a notice that scrolls away.
