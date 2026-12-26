@@ -176,6 +176,11 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// `pub(crate)` since #160: the plugin lockfile writer needs the same publish guarantee, and two
 /// atomic-write implementations is how one of them ends up not being atomic.
 pub(crate) fn write_atomically(path: &Path, body: &[u8]) -> std::io::Result<()> {
+    // #929 layer B: the workspace trust record is Jack's OWN write, so a shell call it lands beside
+    // must not be reported as the model having gone round the operator. The record is rebuilt from
+    // the in-memory set rather than re-read, so what this write was based on is that set's source —
+    // passed as `None`, which makes a whole-file replacement rather than a merge (#929 point 7).
+    jack_config::note_own_write(path, None, body);
     write_atomically_with(path, body, rename_over)
 }
 
