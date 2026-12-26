@@ -3380,6 +3380,11 @@ struct StopDecision {
     /// Structural, set from the reply's final paragraph — never from the reason's prose. It waives
     /// the REFUSAL only: the turn still ends unverified.
     waiting_on_user: bool,
+    /// **#942 (1)**: the operator's stop is in force and it left a row open, so the caller ends the
+    /// turn here and now — past every later arm (A.4's unproved goal, #918's headless question) that
+    /// would otherwise send the lead back for work nobody could have done. The ending reports the
+    /// open count and must not claim done.
+    stopped: bool,
 }
 
 /// Report one stop-gate decision to the observer and the debug trace.
@@ -4095,6 +4100,7 @@ fn rung_four(
                 runs: Vec::new(),
                 repeat: false,
                 waiting_on_user: false,
+                stopped: false,
             });
         }
     }
@@ -4203,6 +4209,7 @@ fn rung_four(
         runs: Vec::new(),
         repeat: false,
         waiting_on_user: false,
+        stopped: false,
     })
 }
 
@@ -11557,6 +11564,45 @@ impl Agent {
             let background_outstanding = self.tasks.running() > 0
                 || report_folded
                 || self.reports.as_ref().is_some_and(|ch| !ch.is_empty());
+            // **#942 (1)**: the operator's stop is in force and left something open, so the turn
+            // ENDS here — ahead of every arm below that would otherwise hand it back, our own
+            // narration hooks included (a listed unverified check, a blocked reply with no plain
+            // ask, a narrated tool-free turn). `stop_verify` carries the same helper one call
+            // further down, so the two halves cannot disagree; this one exists so the arms above it
+            // never fire at all. The stop is why the arms are wrong here: each assumes the lead can
+            // go on working, and while the key holds, nothing it starts survives.
+            if let Some(reason) = self.stopped_end_reason() {
+                // The same frame the check emits, so a trace of either path reads alike and the
+                // tally records one stop-gate verdict whichever arm got there first.
+                emit_stop_verdict(
+                    observer,
+                    Some(&self.stop_gate),
+                    crate::verify::AXIS_VERIFICATION,
+                    "stopped",
+                    None,
+                    &reason,
+                );
+                // The operator-facing line, worded identically by the same helper one call further
+                // down. This arm returns before `stop_verify` is ever asked, so without it the
+                // sentence the operator reads would depend on which guard happened to get there.
+                if let Some(obs) = observer {
+                    obs.notice(&reason);
+                }
+                return Ok(RunResult {
+                    messages,
+                    outcome: TurnOutcome::Waiting {
+                        runs: Vec::new(),
+                        on: crate::stop::WaitingOn::Operator,
+                    },
+                    turns,
+                    // Not done: the open rows are exactly the work nobody finished.
+                    verified: false,
+                    verified_reason: None,
+                    last_turn,
+                    nudge_error: None,
+                    usage,
+                });
+            }
             // #738: the operator's 0.2.4859 report. A tool-free reply ended on a "Left unverified: …"
             // list naming two checks the agent could have run itself, and the footer then had to
             // explain the gap in stop-gate words. Ordered AHEAD of the narration arms so the
@@ -11833,6 +11879,30 @@ impl Agent {
                 &mut code_unjudged,
                 observer,
             ) {
+                // **#942 (1)**: the operator's stop is in force with a row left open, so the turn
+                // ENDS here — ahead of every continuation arm below (the capped evidence budget, the
+                // judge allowance, A.4's unproved goal, #918's headless question). Handing any of
+                // them back would send the lead to work nobody could have done while it is stopped.
+                // The end is a report, not a completion claim: it says what is open and that a
+                // write is what starts things again.
+                if decision.stopped {
+                    if let Some(obs) = observer {
+                        obs.notice(&decision.reason);
+                    }
+                    return Ok(RunResult {
+                        messages,
+                        outcome: TurnOutcome::Waiting {
+                            runs: Vec::new(),
+                            on: crate::stop::WaitingOn::Operator,
+                        },
+                        turns,
+                        verified: false,
+                        verified_reason: None,
+                        last_turn,
+                        nudge_error: None,
+                        usage,
+                    });
+                }
                 // #600: an execution-evidence refusal is a FACT about the call log, not a judge
                 // opinion, so it gets its own bounded budget of
                 // EXECUTION_EVIDENCE_MAX_REJECTIONS continuations instead of the judge's refusal
@@ -14352,9 +14422,15 @@ impl Agent {
         planner.plan(&graph, &frontier)
     }
 
-    /// #932: the subtasks a stop left `Open`, as their summaries — what the harness line in the turn
-    /// after a stop names for the model. Read off the JOURNAL, not a running pool, because a stopped
-    /// pool is not running. Capped and sorted: the line is a nudge, not a listing.
+    /// #932/#942: the subtasks a stop left UNDONE, as their summaries — what the harness line names
+    /// for the model, and what `stopped_end_reason` counts. Read off the JOURNAL, not a running pool,
+    /// because a stopped pool is not running. Capped and sorted: the line is a nudge, not a listing.
+    ///
+    /// `Running` counts beside `Open`, and that is load-bearing rather than tidy: the key cancels the
+    /// child but does NOT move its row out of `Running` (`workers::stop_pool` only records the
+    /// sequence), so a count of `Open` alone read 0 against the real log and the stop rule never
+    /// fired. `Open` is what a row the stop kept from starting looks like; `Running` is what a row it
+    /// killed mid-flight looks like. Both are the operator's undone work.
     fn open_row_titles(&self) -> Vec<String> {
         const MAX: usize = 8;
         let Some(graph) = self
@@ -14371,7 +14447,7 @@ impl Agent {
             .filter(|node| {
                 matches!(
                     graph.state(&node.id),
-                    None | Some(jack_graph::NodeState::Open)
+                    None | Some(jack_graph::NodeState::Open | jack_graph::NodeState::Running)
                 )
             })
             .map(|node| {
@@ -14388,6 +14464,39 @@ impl Agent {
         titles.sort();
         titles.truncate(MAX);
         titles
+    }
+
+    /// #932/#942 (1): the operator's stop is in force and something of it is still open, so the turn
+    /// ENDS instead of being handed back. `Some(reason)` is the line the operator gets; `None` means
+    /// the stop does not cover this turn.
+    ///
+    /// Asked in ONE place and used by BOTH readers — the loop, ahead of every continuation arm of our
+    /// own (a listed unverified check, a blocked reply with no plain ask, a narrated tool-free turn),
+    /// and the completion check itself. An earlier round put it only in the latter, so a reply that
+    /// listed a check it could run still reopened the run (`stop-gate-refusal … the reply listed
+    /// checks it can run itself — continuing the run`), and the operator had to stop it a second time.
+    ///
+    /// The ruling is POSITIONAL, never a string match on the reply: the stopped row read `… report
+    /// DONE: python3 -c 'import time; time.sleep(601)'` and the criterion `The todo list contains
+    /// both items with the same text as before: running sleep(601) and running sleep(602)` — neither
+    /// contains the other, so no containment test joins them.
+    ///
+    /// Two limits, both deliberate. Nothing open ⇒ the check works exactly as it always did, because
+    /// the stop then excuses nothing. A stop the lead has already been released from (it read a
+    /// newer operator message) is lifted and this is inert.
+    fn stopped_end_reason(&self) -> Option<String> {
+        if !jack_graph::workers::pool_is_stopped() || jack_graph::workers::pool_may_lift_stop() {
+            return None;
+        }
+        let open = self.open_row_titles();
+        if open.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "Stopped by you: {} {} open. Write to go on.",
+            open.len(),
+            if open.len() == 1 { "item" } else { "items" }
+        ))
     }
 
     fn spend_decomposition(
@@ -18615,6 +18724,45 @@ impl Agent {
                     reason,
                 );
             };
+        // **#942 (1)**: while the operator's stop holds and it left a row open, the check never
+        // sends the lead back — whichever arm would have. Nobody could have finished a row the key
+        // stopped, and a refusal sent the lead off starting fresh helpers instead of ending
+        // (`stop-gate-refusal … Cannot mark done — The todo list contains both items with the same
+        // text as before`, 7 s after the key, nothing new read).
+        //
+        // Asked ONCE here rather than in each arm, and by no word of the reply: a model's phrasing
+        // is not something a string can match — the row read `… report DONE: python3 -c 'import
+        // time; time.sleep(601)'` and the criterion `The todo list contains both items with the
+        // same text as before: running sleep(601) and running sleep(602)`, so neither contains the
+        // other. So the ruling is positional: stop in force ⇒ end, except where there is nothing of
+        // the stop's left open to hand back — no open row at all still refuses as it always did,
+        // and a lifted stop (a newer operator message was read) leaves this inert.
+        //
+        // The ending must not claim the task is done, so the decision carries `stopped` and the
+        // caller ends the turn reporting the open count rather than the model's claim.
+        if let Some(reason) = self.stopped_end_reason() {
+            emit(crate::verify::AXIS_VERIFICATION, "stopped", None, &reason);
+            return Some(StopDecision {
+                axis: crate::verify::AXIS_VERIFICATION,
+                reason,
+                score: None,
+                decision: "confirmed",
+                // Not an evidence refusal: the caller must not hand it back, nor spend the cap.
+                evidence_refusal: false,
+                judge_unreachable: false,
+                cites_check: true,
+                waiting: false,
+                runs: Vec::new(),
+                repeat: false,
+                // Ends a WAITING turn naming the operator, which is whose move it is.
+                waiting_on_user: true,
+                stopped: true,
+            });
+        }
+        // The hand-off skip sits AFTER the stop guard, not before it: a hand-off turn makes no claim
+        // about the task, which is an argument for not judging it — not for handing it back while
+        // the operator's own stop holds a row open (#942). Every arm below is reached only once the
+        // guard has passed, so this is the one skip it stands in front of.
         if crate::verify::is_handoff_turn(used) {
             emit("-", "skipped", None, "hand-off turn");
             return None;
@@ -18674,6 +18822,7 @@ impl Agent {
                     runs: Vec::new(),
                     repeat: false,
                     waiting_on_user: false,
+                    stopped: false,
                 });
             }
         }
@@ -18727,6 +18876,7 @@ impl Agent {
                     runs: Vec::new(),
                     repeat: false,
                     waiting_on_user: false,
+                    stopped: false,
                 });
             }
         }
@@ -18976,6 +19126,7 @@ impl Agent {
                     // HERE too or a reply that handed the operator the next move still gets a
                     // correction round spent on it. Same string, same predicate as the later sites.
                     waiting_on_user: awaits_operator(),
+                    stopped: false,
                 });
             }
         }
@@ -19039,6 +19190,7 @@ impl Agent {
                     repeat: false,
                     // #906: same exit-of-its-own reason as the execution pre-check above.
                     waiting_on_user: awaits_operator(),
+                    stopped: false,
                 });
             }
         }
@@ -19232,6 +19384,7 @@ impl Agent {
                     // this block with `waiting_end` on — hence the `is_some_and` rather than a
                     // second read.
                     waiting_on_user: awaits_operator(),
+                    stopped: false,
                 });
             }
             // #768 telemetry: the passing half of the per-round pair. Two lines with the same
@@ -19281,6 +19434,7 @@ impl Agent {
                     runs: Vec::new(),
                     repeat: false,
                     waiting_on_user: false,
+                    stopped: false,
                 });
             }
         }
@@ -19492,6 +19646,7 @@ impl Agent {
             runs: Vec::new(),
             repeat: false,
             waiting_on_user: false,
+            stopped: false,
         };
         // #680 lever 2 (1): an evidence-free refusal is a no-op. This is the one block that cites
         // no failing check — the judge's verdict is an opinion, and its `reason` is prose that
@@ -26368,6 +26523,359 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- #942: the stop must also reach the COMPLETION CHECK and the lead's own `Agent` calls ---
+
+    /// A deriver that returns one fixed list, so a row chooses exactly what the check grades.
+    struct FixedDeriver(Vec<crate::verify::DerivedCriterion>);
+
+    impl crate::verify::CriteriaDeriver for FixedDeriver {
+        fn derive(
+            &self,
+            _request: &str,
+            _task: &crate::verify::TaskStatement,
+            _calls: &[crate::verify::ToolCall],
+        ) -> Option<Vec<crate::verify::DerivedCriterion>> {
+            Some(self.0.clone())
+        }
+    }
+
+    fn user_msg(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+        }
+    }
+
+    /// An agent whose done-check is armed over `criteria`, with a scripted reply that claims done
+    /// while citing nothing — so every criterion it does not drop is a refusal.
+    fn stop_check_agent(
+        reply: &str,
+        criteria: Vec<crate::verify::DerivedCriterion>,
+        journal: jack_graph::Journal,
+        claims_dir: &std::path::Path,
+    ) -> Agent {
+        // Several copies: a wrong refusal buys extra rounds and a dry script would mask the count.
+        let mut stub = StubProvider::new(Quirks::VANILLA);
+        for _ in 0..4 {
+            stub = stub.with_script(end_turn_script(reply));
+        }
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            |_id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
+                crate::graph_workers::SubtaskRun::done("ran", 1)
+            },
+        );
+        Agent::new(
+            Box::new(SharedStub::new(stub)),
+            AgentConfig {
+                model: "stub-model".into(),
+                verify: crate::verify::VerificationSettings {
+                    gate: true,
+                    done_check: true,
+                    ..crate::verify::VerificationSettings::default()
+                },
+                // The refusal count is the assertion, so a turn cap would mask it.
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, claims_dir)
+        .with_criteria_deriver(Some(
+            Arc::new(FixedDeriver(criteria)) as Arc<dyn crate::verify::CriteriaDeriver>
+        ))
+    }
+
+    /// An open (`None`-state) subtask, as the key leaves it behind.
+    fn open_row(journal: &jack_graph::Journal, id: &str, title: &str) {
+        journal
+            .append(&jack_graph::GraphEvent::Node {
+                id: id.to_string(),
+                kind: jack_graph::NodeKind::Subtask,
+                ts: 3,
+                fields: serde_json::json!({ "summary": title, "write_set": [] }),
+            })
+            .expect("row");
+    }
+
+    /// Retire a row, so it is neither open nor running and the stop excuses nothing for it.
+    fn close_row(journal: &jack_graph::Journal, id: &str) {
+        journal
+            .append(&jack_graph::GraphEvent::State {
+                id: id.to_string(),
+                state: jack_graph::NodeState::Done,
+                ts: 4,
+            })
+            .expect("state");
+    }
+
+    /// #942 (1), through the real turn loop, on the wording that broke the string match: the row and
+    /// the criterion share no substring (`… time.sleep(601)'` against `The todo list contains both
+    /// items with the same text as before: running sleep(601) and running sleep(602)`), so the rule
+    /// cannot be a string containment and has to be positional. While the stop holds with a row left
+    /// open the check must not send the lead back, whichever arm would have fired.
+    #[tokio::test]
+    async fn a_stop_lets_the_turn_end_on_wording_no_string_match_can_join() {
+        const ROW: &str = "Run this one Bash command and report DONE: python3 -c 'import time; \
+                           time.sleep(601)'";
+        const CRITERION: &str = "The todo list contains both items with the same text as before: \
+                                 running sleep(601) and running sleep(602)";
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("stopholds");
+        open_row(&journal, "r1", ROW);
+        open_row(&journal, "r2", "running sleep(602)");
+        let agent = stop_check_agent(
+            "DONE — both are started.",
+            vec![crate::verify::DerivedCriterion::citing(CRITERION, None)],
+            journal,
+            &claims_dir,
+        );
+        let observer = NoticeObserver(std::sync::Mutex::new(Vec::new()));
+        jack_graph::workers::stop_pool(queued_seq_now());
+
+        let result = agent
+            .run_with(
+                vec![user_msg("run sleep(601) and sleep(602)")],
+                Some(&observer),
+            )
+            .await
+            .expect("the bounded run completes");
+
+        assert_eq!(
+            agent.stop_gate_tally().refusals(),
+            0,
+            "a row left open by the key must not buy a correction round (outcome {:?})",
+            result.outcome
+        );
+        // The end is a REPORT, not a completion claim: it says what is open and how to resume —
+        // and it says it ONCE. Three sites can emit it (this loop arm, `stop_verify`'s decision and
+        // the caller's `decision.stopped` arm) and two of them fired, so the count is the assertion.
+        //
+        // THREE open, not the two rows opened above: `pool_fixture` already seeds one `Running`
+        // subtask through `journal_with_readers(1, …)`, and `open_row_titles` counts `Running` beside
+        // `Open` because a row the key killed mid-flight is the operator's undone work too — the very
+        // rule that made this gate fire. Counting only `r1`/`r2` and hardcoding 2 here read as an
+        // off-by-one in the emitter when the emitter was right.
+        let notices = observer.0.lock_ok().clone();
+        let line = "Stopped by you: 3 items open. Write to go on.";
+        assert_eq!(
+            notices.iter().filter(|notice| *notice == line).count(),
+            1,
+            "the harness tells the operator what was left open, exactly once: {notices:?}"
+        );
+        assert!(
+            jack_graph::workers::pool_is_stopped(),
+            "and the stop is still in force: ending the turn lifts nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #942 row: the rule is about WHERE the decision is taken, not only the judge's arms — an
+    /// evidence refusal (a claim no call backs) is one of the reasons it must not send the lead back
+    /// either, so this ends while a stopped row is open.
+    #[tokio::test]
+    async fn an_evidence_refusal_ends_while_a_stop_holds_a_row_open() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("stopevidence");
+        open_row(&journal, "r1", "sleep(601)");
+        // Cites a command the run never ran, so the claim arm has a gap to refuse on.
+        let agent = stop_check_agent(
+            "Done — `cargo test` passes and sleep(601) is running.",
+            vec![crate::verify::DerivedCriterion::citing(
+                "sleep(601) is running",
+                None,
+            )],
+            journal,
+            &claims_dir,
+        );
+        jack_graph::workers::stop_pool(queued_seq_now());
+
+        let result = agent
+            .run(vec![user_msg("run sleep(601)")])
+            .await
+            .expect("the bounded run completes");
+
+        assert_eq!(
+            agent.stop_gate_tally().refusals(),
+            0,
+            "an evidence refusal is not handed back while a stopped row is open (outcome {:?})",
+            result.outcome
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #942 row: the REAL state ctrl+k leaves. The key cancels the child but does not move its row
+    /// out of `Running` (`workers::stop_pool` only records the sequence), so a count that saw only
+    /// `Open` read 0 on the true path and the rule never fired. Here the only row is the fixture's,
+    /// still `Running`, and the same evidence refusal must still end.
+    #[tokio::test]
+    async fn an_evidence_refusal_ends_while_the_row_the_key_stopped_is_running() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("stopevidencekilled");
+        // No `open_row` and no `close_row`: `s0` is exactly as ctrl+k leaves it.
+        let agent = stop_check_agent(
+            "Done — `cargo test` passes and sleep(601) is running.",
+            vec![crate::verify::DerivedCriterion::citing(
+                "sleep(601) is running",
+                None,
+            )],
+            journal,
+            &claims_dir,
+        );
+        jack_graph::workers::stop_pool(queued_seq_now());
+
+        let result = agent
+            .run(vec![user_msg("run sleep(601)")])
+            .await
+            .expect("the bounded run completes");
+
+        assert_eq!(
+            agent.stop_gate_tally().refusals(),
+            0,
+            "a Running row is one the key stopped and must count (outcome {:?})",
+            result.outcome
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #942 row: the SAME evidence refusal with no open row still refuses exactly as today — the
+    /// stop excuses only work the key actually left undone.
+    #[tokio::test]
+    async fn the_same_evidence_refusal_still_refuses_with_no_open_row() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("stopevidencenorows");
+        // `pool_fixture`'s own row is Running, and a Running row IS one the key stopped mid-flight —
+        // so it has to be closed for "nothing open" to mean anything. That is what ctrl+k leaves
+        // behind: rows still `Running`, which is why the count has to see that state at all.
+        close_row(&journal, "s0");
+        let agent = stop_check_agent(
+            "Done — `cargo test` passes and sleep(601) is running.",
+            vec![crate::verify::DerivedCriterion::citing(
+                "sleep(601) is running",
+                None,
+            )],
+            journal,
+            &claims_dir,
+        );
+        jack_graph::workers::stop_pool(queued_seq_now());
+
+        let result = agent
+            .run(vec![user_msg("run sleep(601)")])
+            .await
+            .expect("the bounded run completes");
+
+        assert!(
+            agent.stop_gate_tally().refusals() > 0,
+            "with nothing open the stop excuses nothing (outcome {:?})",
+            result.outcome
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #942 row: a NEWER operator message, once read, is the operator speaking again — the stop no
+    /// longer covers the turn and the check refuses as it always did, even with a row open.
+    #[tokio::test]
+    async fn a_read_newer_message_puts_the_refusal_back() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("stopread");
+        open_row(&journal, "r1", "sleep(601)");
+        let agent = stop_check_agent(
+            "Done — `cargo test` passes and sleep(601) is running.",
+            vec![crate::verify::DerivedCriterion::citing(
+                "sleep(601) is running",
+                None,
+            )],
+            journal,
+            &claims_dir,
+        );
+        jack_graph::workers::stop_pool(queued_seq_now());
+        // The lead reads a message issued after the key (#932's watermark), so the stop may be
+        // lifted and the check is no longer covered by it.
+        jack_graph::workers::note_pool_read(jack_graph::workers::pool_stopped_at() + 1);
+
+        let result = agent
+            .run(vec![user_msg("run sleep(601)")])
+            .await
+            .expect("the bounded run completes");
+
+        assert!(
+            agent.stop_gate_tally().refusals() > 0,
+            "a read newer message puts the ordinary refusal back (outcome {:?})",
+            result.outcome
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A spawner that only counts, for the `Agent` gate.
+    struct StopSpawner(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::agents::SubagentSpawner for StopSpawner {
+        async fn spawn(&self, _spec: crate::agents::SubagentSpec) -> ToolOutput {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolOutput {
+                harness_authored: false,
+                floor_refused: false,
+                guard_refused: false,
+                content: "spawned".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #942 (2): while the stop holds, the lead's OWN `Agent` calls start nothing, and the refusal
+    /// says why. A newer operator message, once read, releases it — the same one #932 state, so
+    /// this is not a second flag.
+    #[tokio::test]
+    async fn a_stopped_lead_starts_no_helper_until_a_newer_message_is_read() {
+        let _cell = pool_hold_cell();
+        let spawner = std::sync::Arc::new(StopSpawner(std::sync::atomic::AtomicUsize::new(0)));
+        let runner = crate::agents::AgentToolRunner::only(spawner.clone());
+        let input = serde_json::json!({
+            "description": "look at the peer config",
+            "prompt": "how does the peer config work",
+            "subagent_type": "Explore",
+        });
+        jack_graph::workers::stop_pool(queued_seq_now());
+
+        let refused = runner
+            .run("c1", crate::agents::AGENT_TOOL_NAME, &input)
+            .await;
+        assert!(
+            refused.is_error,
+            "a stopped lead must not start a helper: {}",
+            refused.content
+        );
+        assert!(
+            refused.content.contains("ctrl+k"),
+            "the refusal says what stopped it: {}",
+            refused.content
+        );
+        assert_eq!(
+            spawner.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "and nothing was started"
+        );
+
+        // The operator's newer message, READ by the lead (#932's watermark), is the release.
+        jack_graph::workers::note_pool_read(jack_graph::workers::pool_stopped_at() + 1);
+        let passed = runner
+            .run("c2", crate::agents::AGENT_TOOL_NAME, &input)
+            .await;
+        assert!(
+            !passed.is_error,
+            "a read newer message releases the helper gate: {}",
+            passed.content
+        );
+        assert_eq!(spawner.0.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// #932 review (1): the stop line is its own `is_meta` message, so a path in a row TITLE does not
