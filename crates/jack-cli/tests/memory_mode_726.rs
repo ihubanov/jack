@@ -426,6 +426,51 @@ fn a_turn_runs_with_no_engine_at_all_when_memory_is_off() {
     );
 }
 
+/// **#923** — the numeric spelling `JACK_MEMORY=0` is the same arm as `off`, on the real binary.
+///
+/// The parser row (`jack_config::resolve_memory_mode`) pins the value, but the operator's report is
+/// about PROCESSES that outlived their session, not about a resolved enum. `0` used to land in the
+/// unreadable arm, which is `Managed`: every `off` guard in `sage_node` was bypassed, the node and
+/// its orphan watchdog were spawned, and both kept running after the session exited. So the witness
+/// has to be the same engine ledger the `off` row uses — an empty ledger is the whole acceptance.
+///
+/// The trap is identical to the `off` row on purpose: if `0` ever regressed to `Managed` again, the
+/// node stand-in is started and the ledger is non-empty, and this row fails where the `off` row
+/// (which only ever exercises the word) would still pass.
+#[test]
+fn the_numeric_zero_spelling_also_starts_no_engine() {
+    let home = scratch("zero");
+    let bin_dir = home.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("bin dir");
+    let ledger = home.join("engines.log");
+    for engine in ENGINES {
+        trap_engine(&bin_dir, engine, &ledger);
+    }
+    let base_url = serve_model_and_embedder("MEMORY-ZERO-TURN-923");
+    record_trust(&home, &bin_dir);
+
+    let mut cmd = jack_command(
+        &home,
+        &bin_dir,
+        &base_url,
+        &[
+            (MEMORY_KEY, "0"),
+            ("JACK_EMBED_URL", base_url.as_str()),
+            ("JACK_EMBED_MODEL", "stub-embed-923"),
+            ("JACK_SAGE_BIN", bin_dir.join("sage-gui").to_str().unwrap()),
+        ],
+    );
+    let out = run(&mut cmd);
+    assert_turn_ran(&out, "JACK_MEMORY=0", "MEMORY-ZERO-TURN-923");
+
+    let engines = ledger_lines(&ledger);
+    assert!(
+        engines.is_empty(),
+        "JACK_MEMORY=0 started an engine, so `0` was not read as OFF and the node outlives the \
+         session (#923): {engines:?}"
+    );
+}
+
 /// **#726 acceptance (1.2)** — `jack vitals` on the same session says memory is OFF by request.
 ///
 /// The switch has to be legible from the tool an operator reaches for, or an absent tier reads as a
