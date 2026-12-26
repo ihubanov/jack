@@ -1414,12 +1414,9 @@ impl ChildAgentFactory for ChildFactory {
         // spawned in such a session would start clean and could read the path the memory file
         // named. The ambient untrusted scope, when there IS one, keeps its own origin (the
         // stronger channel) and merely gains the memory file's named paths.
-        // #915: an operator folder grant leaves the latch's NAMED set empty — the subtraction clears
-        // the name INTO the grant set — so an emptiness test alone dropped the operator's own
-        // clearance and seeded the child clean, where my outside clamp then refused the very folder
-        // the operator allowed. A latch carrying a grant is worth seeding whatever its name count.
-        // #915: a latch carrying a grant is worth seeding whatever its name count, because the
-        // subtraction clears a name the brief names INTO the grant set.
+        // #915: a latch carrying a grant is worth seeding whatever its name count — the subtraction
+        // clears a name the brief names INTO the grant set, so an emptiness test alone would drop
+        // the operator's own clearance and seed the child clean.
         let ambient = inherited_text.filter(|text| !text.is_empty() || text.carries_grant());
         // An untrusted turn keeps its own origin (the stronger channel); an `Operator` turn whose
         // latch still holds named paths inherits the strongest channel they carry (#756 NEW-1).
@@ -6384,9 +6381,11 @@ mod tests {
 
     /// The control: the child's prompt naming a FOLDER the operator never named authorises nothing on
     /// its own — `has_grant` would containment-allow the unlisted sibling.
-    /// #915 without the latch clamp: the outside rule no longer rides the latch, so a path the tool
-    /// result never named is ALLOWED (see the grandchild row below). The result therefore names the
-    /// sibling TOO, so it stays latched by name and the named-path rule is what refuses it.
+    /// #915, with no mark and no latch clamp: the prompt clears only an EXACT name
+    /// (`without_paths_named_exactly_by`), and the folder `u` is not itself a latched name, so
+    /// clearing by it touches neither listed file. The outside rule no longer rides the latch, so
+    /// the result has to list the sibling for anything to refuse it; it then stays in `named` and the
+    /// named-path rule is what refuses it.
     #[tokio::test]
     async fn a_folder_named_only_in_the_spawn_prompt_does_not_containment_grant_the_child() {
         use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
@@ -6438,6 +6437,46 @@ mod tests {
         assert!(
             inherited.contains("SIBLING_915_PROMPT"),
             "the exact file the prompt named and the latch held must stay authorised: {inherited:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The one row that pins the width the dropped latch clamp buys: the child starts with a
+    /// NON-EMPTY latch (a tool output listed a file inside the workspace, so the seed filter keeps
+    /// it) and reads a path outside the workspace that NOTHING named — not the latch, not the prompt.
+    /// `denies_outside_workspace` is `UntrustedPeer` only, so this must be ALLOWED. Bringing the
+    /// outside clamp back turns this row red while both refuse rows above stay green, which is why
+    /// no other row covers it.
+    #[tokio::test]
+    async fn a_child_on_a_latch_reads_an_outside_file_that_nothing_named() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+
+        let (dir, workspace, u) = spawn_prompt_fixture("outside-nothing-named");
+        let sibling = u.join("sibling.txt");
+        let local = workspace.join("local.txt");
+        std::fs::write(&local, "LOCAL_915_PROMPT\n").expect("write local");
+        let listed = UntrustedText::from_tool_output(&format!("{}\n", local.display()));
+        // Both halves are what let the row fail: an empty latch would be dropped by the seed and read
+        // as clean, and a granted sibling would pass without the outside rule mattering at all.
+        assert!(
+            !listed.is_empty(),
+            "the latch must be non-empty or the seed drops it"
+        );
+        assert!(
+            !listed.has_grant(&sibling),
+            "the sibling must carry no grant, or this row proves nothing"
+        );
+        let command = format!("cat {}", sibling.display());
+        let prompt = "carry on, no paths from me".to_string();
+
+        let child = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, listed);
+            spawn_prompt_child(&prompt, &command, Some("general-purpose"), None, &workspace)
+        };
+        let inherited = spawn_prompt_run(child, &[&prompt]).await;
+        assert!(
+            inherited.contains("SIBLING_915_PROMPT"),
+            "an outside path NOTHING named must be allowed on a latched child, got {inherited:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6505,21 +6544,23 @@ mod tests {
     }
 
     /// **#915 laundering, the GRANDCHILD hop.** The folder's words came from the parent MODEL, in the
-    /// child's spawn prompt; the operator never named it. After that hop the child's latch is marked
-    /// and EMPTY (the name was cleared into an exact grant) — and the seed filter used to keep a
-    /// latch only when it was non-empty or carried a grant, so exactly this shape was dropped and the
-    /// child of a child started clean. The label has to ride the TEXT, not the position "first user
-    /// message", so the mark is what carries it and the second hop must inherit it.
+    /// child's spawn prompt; the operator never named it. So no containment grant may be recorded and
+    /// the folder must still not be readable one hop down.
+    /// The label travels with the TEXT and the text is inherited; what the seed filter keeps is a
+    /// latch that is non-empty or carries a grant (`!text.is_empty() || text.carries_grant()`). The
+    /// prompt cleared only an EXACT name, so the latch kept the listed sibling, is non-empty, and is
+    /// seeded on that — there is no mark and no latch clamp, and the outside rule does not ride the
+    /// latch, so the sibling has to stay in `named` for the named-path rule to refuse it here.
     #[tokio::test]
     async fn a_grandchild_does_not_keep_a_folder_the_operator_never_named() {
         use jack_perm::peer_origin::{enter, BriefSource, TurnOrigin, UntrustedText};
 
         let (dir, workspace, u) = spawn_prompt_fixture("grandchild-folder");
         let sibling = u.join("sibling.txt");
-        // #915 without the latch clamp: the outside rule no longer rides the latch, so a path the
-        // tool result never named is ALLOWED (see the row below). The result therefore names the
-        // sibling TOO: both files are latched, the prompt clears only the README it names, and the
-        // named-path rule is what has to refuse the sibling across the hop.
+        // #915, no clamp: the outside rule does not ride the latch, so a path the tool result never
+        // named would be ALLOWED and this row could not fail. The result therefore names the sibling
+        // TOO: both files are latched, the prompt clears only the README it names, and the named-path
+        // rule is what refuses the sibling across the hop.
         let listed = UntrustedText::from_tool_output(&format!(
             "{}\n{}\n",
             u.join("README").display(),
@@ -6605,9 +6646,9 @@ mod tests {
     /// **#915 laundering, the TODO-ROW hop.** A model-written `TodoWrite` row becomes a graph
     /// subtask's text (`subtask_prompt` opens with it), so the folder can arrive in the row rather
     /// than in a hand-written prompt. Same rule: model words, so no containment grant.
-    /// #915 without the latch clamp: with the outside rule no longer riding the latch the sibling
-    /// has to stay latched by name, or nothing refuses it and the row proves nothing — so the tool
-    /// output lists both files and the row clears only the one it names.
+    /// #915, no clamp: the outside rule does not ride the latch, so the sibling has to stay latched
+    /// by name or nothing refuses it and the row proves nothing — so the tool output lists both files
+    /// and the row (an EXACT clear) removes only the one it names.
     #[tokio::test]
     async fn a_todo_row_naming_a_folder_the_operator_never_named_is_refused() {
         use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
