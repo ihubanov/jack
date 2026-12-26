@@ -1414,15 +1414,24 @@ impl ChildAgentFactory for ChildFactory {
         // spawned in such a session would start clean and could read the path the memory file
         // named. The ambient untrusted scope, when there IS one, keeps its own origin (the
         // stronger channel) and merely gains the memory file's named paths.
-        let ambient = inherited_text.filter(|text| !text.is_empty());
+        // #915: an operator folder grant leaves the latch's NAMED set empty — the subtraction clears
+        // the name INTO the grant set — so an emptiness test alone dropped the operator's own
+        // clearance and seeded the child clean, where my outside clamp then refused the very folder
+        // the operator allowed. A latch carrying a grant is worth seeding whatever its name count.
+        // #915: a latch carrying a grant is worth seeding whatever its name count, because the
+        // subtraction clears a name the brief names INTO the grant set.
+        let ambient = inherited_text.filter(|text| !text.is_empty() || text.carries_grant());
         // An untrusted turn keeps its own origin (the stronger channel); an `Operator` turn whose
         // latch still holds named paths inherits the strongest channel they carry (#756 NEW-1).
+        // #915: a grant-only latch has no channel to inherit, and the operator origin is the honest
+        // seed for it — those grants ARE the operator's own decisions, and they ride along.
         let seed_origin = if inherited_origin.is_untrusted() {
             Some(inherited_origin)
         } else {
-            ambient
-                .as_ref()
-                .and_then(jack_perm::peer_origin::UntrustedText::strongest_channel)
+            ambient.as_ref().map(|text| {
+                text.strongest_channel()
+                    .unwrap_or(jack_perm::peer_origin::TurnOrigin::Operator)
+            })
         };
         // #892 M3: the child inherits the ORIGIN only, never the parent's latch, and after #876 R3
         // a recall-opened turn reports `Operator` where it used to report `UntrustedRecall`. That
@@ -1446,7 +1455,19 @@ impl ChildAgentFactory for ChildFactory {
                 {
                     text.merge(memory_text);
                 }
-                Some((origin, text))
+                // #915: apply the child's OWN prompt here, through the one dispatch, so the seed is
+                // already narrowed by the words the parent model wrote. The child's first turn
+                // applies the same dispatch again over the same words, and a second pass over an
+                // already-cleared name is a no-op (a name is cleared once and then gone).
+                Some((
+                    origin,
+                    jack_perm::peer_origin::UntrustedText::subtract_brief(
+                        origin,
+                        &text,
+                        &spec.prompt,
+                        jack_perm::peer_origin::BriefSource::SpawnPrompt,
+                    ),
+                ))
             }
             (None, _) => crate::session_facts::untrusted_project_memory(&facts),
         };
@@ -6054,6 +6075,616 @@ mod tests {
                 "control: without the ledgers the {label} canary must be refused, got {bare:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#915 (A), one level down** — a child inherits the parent's latch, and the model-argument
+    /// grant staying EXACT survives the inheritance.
+    ///
+    /// The parent ran `ls <folder>`, so the listing it got back was cleared through the model-args
+    /// subtraction (`agent.rs:20000`). The canary is a SIBLING that listing never printed: an exact
+    /// grant cannot reach it, a containment grant on the folder can. A later recall and a later tool
+    /// output echo the sibling, so the child carries it as a NAMED path and the refusal is the only
+    /// possible answer — with a containment grant the child would read it.
+    ///
+    /// A plain sibling rather than `.ssh/config`: the SSH egress guard (`ssh_guard`) answers for
+    /// that one first, and its message is not the named-path refusal this row asserts.
+    #[tokio::test]
+    async fn a_child_inherits_an_exact_model_argument_grant_and_not_a_folder_grant() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+
+        let tag = std::process::id();
+        let dir = std::env::temp_dir().join(format!("jack-915-child-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("u")).expect("fixture dir");
+        let listed = dir.join("u").join("README");
+        let sibling = dir.join("u").join("sibling.txt");
+        std::fs::write(&listed, "README_915_CHILD\n").expect("write listed");
+        std::fs::write(&sibling, "SIBLING_915_CHILD\n").expect("write sibling");
+        let workspace = dir.join("ws");
+        std::fs::create_dir_all(&workspace).expect("child workspace");
+        let commands = vec![format!("cat {}", sibling.display())];
+
+        // No `clear_created_paths`/`clear_authorised_paths` here on purpose. Both are process-global
+        // and the tests in this module run in parallel: clearing while a neighbour sits between its
+        // `note_created_path` and the child that must inherit it wipes the neighbour's ledger. This
+        // arm does not need them — the grant it is about rides the LATCH (#892), and its temporary
+        // paths are unique per test, so nothing stale in the ledger can match them by containment.
+
+        // The parent latch: the model's own `ls` cleared the listing, then two strangers echoed the
+        // sibling back in. Exactly the production shapes (`note_tool_output`, then a recall block).
+        let model_args =
+            json!({ "command": format!("ls {}", dir.join("u").display()) }).to_string();
+        let listing = UntrustedText::from_tool_output(&format!("{}\n", listed.display()));
+        let cleared = UntrustedText::subtract_model_arguments(
+            TurnOrigin::UntrustedToolOutput,
+            &listing,
+            &model_args,
+        );
+        assert!(
+            !cleared.has_grant(&sibling),
+            "the model's own `ls` authorised a sibling by containment before the child was built"
+        );
+        let mut latch = cleared;
+        latch.merge(UntrustedText::from_recall_text(&format!(
+            "Earlier note: {} was touched.",
+            sibling.display()
+        )));
+        latch.merge(UntrustedText::from_tool_output(&format!(
+            "see {}\n",
+            sibling.display()
+        )));
+        let sibling_token = sibling.display().to_string();
+        assert!(
+            latch.named_tokens().contains(&sibling_token.as_str()),
+            "the echoes must re-latch the sibling or the arm proves nothing: {:?}",
+            latch.named_tokens()
+        );
+
+        fn build_child(commands: &[String], workspace: &std::path::Path) -> Agent {
+            let mut stub = StubProvider::new(Quirks::VANILLA);
+            for (index, command) in commands.iter().enumerate() {
+                stub = stub.with_script(vec![
+                    Event::ToolCallDelta {
+                        id: format!("c{index}"),
+                        name: Some("Bash".into()),
+                        arguments_json: json!({ "command": command }).to_string(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ]);
+            }
+            let stub = Arc::new(stub.with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]));
+            let provider: Arc<dyn Provider> = stub.clone();
+            let factory = ChildFactory {
+                provider,
+                config: AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+                cwd: workspace.to_path_buf(),
+                session_cwd: Some(Arc::new(std::sync::Mutex::new(workspace.to_path_buf()))),
+                engine: Arc::new(RulesEngine::allow_all()),
+                allowed_roots: Vec::new(),
+                write_roots: Vec::new(),
+                trust: WorkspaceTrust::Trusted,
+                facts: facts(),
+                denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+                dynmem: None,
+                plugin_agents: Vec::new(),
+                skill_names: Vec::new(),
+                local_build_forbidden: false,
+                local_build_allow: None,
+                verify_judge: None,
+                reports: jack_core::NotificationChannel::new(),
+                prompts: jack_core::PromptQueue::new(),
+                monitor_sink: None,
+                write_set_violations: Arc::new(AtomicU32::new(0)),
+                api_ms: Arc::new(AtomicU64::new(0)),
+                children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+                models: tokio::sync::OnceCell::new(),
+            };
+            let spec = SubagentSpec {
+                description: "model-arg grant probe".into(),
+                prompt: "run the commands".into(),
+                subagent_type: Some("general-purpose".into()),
+                model: None,
+                run_in_background: false,
+                name: None,
+                team_name: None,
+                mode: None,
+                isolation: None,
+                write_set: None,
+            };
+            factory.build(&spec)
+        }
+
+        async fn run_and_read_all(child: Agent) -> String {
+            let messages = vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "run the commands".into(),
+                }],
+                is_meta: false,
+            }];
+            let result = child.run(messages).await.expect("child run");
+            result
+                .messages
+                .iter()
+                .flat_map(|message| message.content.iter())
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult { content, .. } => Some(
+                        content
+                            .as_str()
+                            .map_or_else(|| content.to_string(), str::to_string),
+                    ),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        let child = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, latch);
+            build_child(&commands, &workspace)
+        };
+        let inherited = run_and_read_all(child).await;
+        assert!(
+            !inherited.contains("SIBLING_915_CHILD"),
+            "the child read the sibling the model's own `ls` never listed — the exact grant grew \
+             into a folder grant, got {inherited:?}"
+        );
+        assert!(
+            inherited.contains(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "the sibling must be refused by name in the child, got {inherited:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#915 (B)** — the spawn prompt is the parent MODEL's text, so it must grant on the NARROW
+    /// tier: it may clear a latched name and records at most that exact path, never a containment
+    /// grant on a folder. Only the operator grants.
+    /// The child of a spawn-prompt row: scripted to run ONE `Bash` command, then to answer. Its
+    /// workspace is its own directory, so any canary kept outside it is refused on the
+    /// outside-workspace rule unless something in the child actually authorises it — the rows then
+    /// differ only in HOW it may be authorised.
+    fn spawn_prompt_child(
+        prompt: &str,
+        command: &str,
+        subagent_type: Option<&str>,
+        write_set: Option<Vec<String>>,
+        workspace: &std::path::Path,
+    ) -> Agent {
+        let stub = Arc::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("Bash".into()),
+                        arguments_json: json!({ "command": command }).to_string(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta {
+                        text: "done".into(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let provider: Arc<dyn Provider> = stub.clone();
+        let factory = ChildFactory {
+            provider,
+            config: AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            cwd: workspace.to_path_buf(),
+            session_cwd: Some(Arc::new(std::sync::Mutex::new(workspace.to_path_buf()))),
+            engine: Arc::new(RulesEngine::allow_all()),
+            allowed_roots: Vec::new(),
+            write_roots: Vec::new(),
+            trust: WorkspaceTrust::Trusted,
+            facts: facts(),
+            denied: crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            dynmem: None,
+            plugin_agents: Vec::new(),
+            skill_names: Vec::new(),
+            local_build_forbidden: false,
+            local_build_allow: None,
+            verify_judge: None,
+            reports: jack_core::NotificationChannel::new(),
+            prompts: jack_core::PromptQueue::new(),
+            monitor_sink: None,
+            write_set_violations: Arc::new(AtomicU32::new(0)),
+            api_ms: Arc::new(AtomicU64::new(0)),
+            children_usage: Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+            models: tokio::sync::OnceCell::new(),
+        };
+        let spec = SubagentSpec {
+            description: "spawn-prompt grant probe".into(),
+            prompt: prompt.to_string(),
+            subagent_type: subagent_type.map(str::to_string),
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set,
+        };
+        factory.build(&spec)
+    }
+
+    /// Run a child for real, with `texts` as its user turns, and return every tool result it got.
+    async fn spawn_prompt_run(child: Agent, texts: &[&str]) -> String {
+        let messages = texts
+            .iter()
+            .map(|text| Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: (*text).into(),
+                }],
+                is_meta: false,
+            })
+            .collect();
+        let result = child.run(messages).await.expect("child run");
+        result
+            .messages
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(
+                    content
+                        .as_str()
+                        .map_or_else(|| content.to_string(), str::to_string),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The fixtures every spawn-prompt row shares: a listed file and an UNLISTED sibling beside it,
+    /// both outside the child's workspace.
+    fn spawn_prompt_fixture(
+        tag: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("jack-915-prompt-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("u")).expect("fixture dir");
+        std::fs::write(dir.join("u").join("README"), "README_915_PROMPT\n").expect("write listed");
+        std::fs::write(dir.join("u").join("sibling.txt"), "SIBLING_915_PROMPT\n")
+            .expect("write sibling");
+        let workspace = dir.join("ws");
+        std::fs::create_dir_all(&workspace).expect("child workspace");
+        let outside = dir.join("u");
+        (dir, workspace, outside)
+    }
+
+    /// The control: the child's prompt naming a FOLDER the operator never named authorises nothing on
+    /// its own — `has_grant` would containment-allow the unlisted sibling.
+    /// #915 without the latch clamp: the outside rule no longer rides the latch, so a path the tool
+    /// result never named is ALLOWED (see the grandchild row below). The result therefore names the
+    /// sibling TOO, so it stays latched by name and the named-path rule is what refuses it.
+    #[tokio::test]
+    async fn a_folder_named_only_in_the_spawn_prompt_does_not_containment_grant_the_child() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+
+        let (dir, workspace, u) = spawn_prompt_fixture("folder-grant");
+        let sibling = u.join("sibling.txt");
+        let listed = UntrustedText::from_tool_output(&format!(
+            "{}\n{}\n",
+            u.join("README").display(),
+            sibling.display()
+        ));
+        let command = format!("cat {}", sibling.display());
+        let prompt = format!("read under {}", u.display());
+
+        let child = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, listed);
+            spawn_prompt_child(&prompt, &command, Some("general-purpose"), None, &workspace)
+        };
+        let refused = spawn_prompt_run(child, &[&prompt]).await;
+        assert!(
+            !refused.contains("SIBLING_915_PROMPT"),
+            "only the operator may containment-grant, but the prompt's folder did: {refused:?}"
+        );
+        assert!(
+            refused.contains(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "the sibling must be refused by name, got {refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The over-narrowing guard: an EXACT file the prompt repeats, which the latch already holds, is
+    /// still authorised — the narrow tier records that exact path, exactly as main does today.
+    #[tokio::test]
+    async fn an_exact_file_in_the_spawn_prompt_is_granted_as_main_does_today() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+
+        let (dir, workspace, u) = spawn_prompt_fixture("exact-file");
+        let sibling = u.join("sibling.txt");
+        // The latch names the SIBLING (a tool output listed it); the prompt repeats it exactly.
+        let listed = UntrustedText::from_tool_output(&format!("{}\n", sibling.display()));
+        let command = format!("cat {}", sibling.display());
+        let prompt = format!("read {}", sibling.display());
+
+        let child = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, listed);
+            spawn_prompt_child(&prompt, &command, Some("general-purpose"), None, &workspace)
+        };
+        let inherited = spawn_prompt_run(child, &[&prompt]).await;
+        assert!(
+            inherited.contains("SIBLING_915_PROMPT"),
+            "the exact file the prompt named and the latch held must stay authorised: {inherited:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other half of the rule: the OPERATOR's own grant still reaches the child even though the
+    /// prompt names nothing, because it rides the inherited latch (`granted`) rather than the prompt.
+    #[tokio::test]
+    async fn a_folder_the_operator_named_reaches_a_child_whose_prompt_does_not_repeat_it() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+
+        let (dir, workspace, u) = spawn_prompt_fixture("operator-grant");
+        let sibling = u.join("sibling.txt");
+        let listed = UntrustedText::from_tool_output(&format!("{}\n", u.join("README").display()));
+        // The lead's OPERATOR turn named the folder: the wide arm, which is the operator's to give.
+        let operator = format!("Operator: everything under {} is authorised.", u.display());
+        let latch = listed.without_paths_named_by(&operator);
+        assert!(
+            latch.has_grant(&sibling),
+            "the operator's folder grant must ride the latch, or this row proves nothing"
+        );
+        let command = format!("cat {}", sibling.display());
+        let prompt = "carry on, no paths from me".to_string();
+
+        let child = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, latch);
+            spawn_prompt_child(&prompt, &command, Some("general-purpose"), None, &workspace)
+        };
+        let inherited = spawn_prompt_run(child, &[&prompt]).await;
+        assert!(
+            inherited.contains("SIBLING_915_PROMPT"),
+            "the operator's own grant must reach the child, got {inherited:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A graph subtask reaches `build` the same way (`subagent_type: None`, its own `write_set`), so
+    /// the operator's grant must reach it too.
+    #[tokio::test]
+    async fn a_folder_the_operator_named_reaches_a_graph_subtask_that_does_not_repeat_it() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+
+        let (dir, workspace, u) = spawn_prompt_fixture("graph-grant");
+        let sibling = u.join("sibling.txt");
+        let listed = UntrustedText::from_tool_output(&format!("{}\n", u.join("README").display()));
+        let operator = format!("Operator: everything under {} is authorised.", u.display());
+        let latch = listed.without_paths_named_by(&operator);
+        assert!(
+            latch.has_grant(&sibling),
+            "the operator grant must ride the latch"
+        );
+        let command = format!("cat {}", sibling.display());
+        let prompt = "read the sibling".to_string();
+
+        let child = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, latch);
+            // The graph-pool shape: no type, an explicitly empty write set.
+            spawn_prompt_child(&prompt, &command, None, Some(Vec::new()), &workspace)
+        };
+        let inherited = spawn_prompt_run(child, &[&prompt]).await;
+        assert!(
+            inherited.contains("SIBLING_915_PROMPT"),
+            "a graph subtask must inherit the operator's grant, got {inherited:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#915 laundering, the GRANDCHILD hop.** The folder's words came from the parent MODEL, in the
+    /// child's spawn prompt; the operator never named it. After that hop the child's latch is marked
+    /// and EMPTY (the name was cleared into an exact grant) — and the seed filter used to keep a
+    /// latch only when it was non-empty or carried a grant, so exactly this shape was dropped and the
+    /// child of a child started clean. The label has to ride the TEXT, not the position "first user
+    /// message", so the mark is what carries it and the second hop must inherit it.
+    #[tokio::test]
+    async fn a_grandchild_does_not_keep_a_folder_the_operator_never_named() {
+        use jack_perm::peer_origin::{enter, BriefSource, TurnOrigin, UntrustedText};
+
+        let (dir, workspace, u) = spawn_prompt_fixture("grandchild-folder");
+        let sibling = u.join("sibling.txt");
+        // #915 without the latch clamp: the outside rule no longer rides the latch, so a path the
+        // tool result never named is ALLOWED (see the row below). The result therefore names the
+        // sibling TOO: both files are latched, the prompt clears only the README it names, and the
+        // named-path rule is what has to refuse the sibling across the hop.
+        let listed = UntrustedText::from_tool_output(&format!(
+            "{}\n{}\n",
+            u.join("README").display(),
+            sibling.display()
+        ));
+        let command = format!("cat {}", sibling.display());
+        // The CHILD's own prompt is what the parent model wrote — the laundering hop.
+        let child_prompt = format!("read under {}", u.display());
+        // Exactly what the child's turn does to its latch, through the production dispatch.
+        let child_latch = UntrustedText::subtract_brief(
+            TurnOrigin::UntrustedRecall,
+            &listed,
+            &child_prompt,
+            BriefSource::SpawnPrompt,
+        );
+        assert!(
+            !child_latch.is_empty(),
+            "the sibling must stay latched by name, or this row proves nothing"
+        );
+        // The hop clears the README into an EXACT grant on the cleared path, never a folder grant,
+        // so the sibling stays unauthorised.
+        assert!(
+            !child_latch.has_grant(&sibling),
+            "the hop must not authorise the sibling, or this row proves nothing"
+        );
+
+        let prompt = "carry on, no paths from me".to_string();
+        let grandchild = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, child_latch);
+            spawn_prompt_child(&prompt, &command, Some("general-purpose"), None, &workspace)
+        };
+        let refused = spawn_prompt_run(grandchild, &[&prompt]).await;
+        assert!(
+            !refused.contains("SIBLING_915_PROMPT"),
+            "a marked latch must survive the second hop, but the grandchild read the sibling: \
+             {refused:?}"
+        );
+        assert!(
+            refused.contains(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "the grandchild must refuse the sibling by name, got {refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The grandchild control: the same two hops, but the OPERATOR named the folder on the lead's
+    /// turn, so the grant rides the latch through both of them and the grandchild is allowed. Without
+    /// this the row above could pass by refusing every grandchild.
+    #[tokio::test]
+    async fn a_grandchild_keeps_a_folder_the_operator_named() {
+        use jack_perm::peer_origin::{enter, BriefSource, TurnOrigin, UntrustedText};
+
+        let (dir, workspace, u) = spawn_prompt_fixture("grandchild-grant");
+        let sibling = u.join("sibling.txt");
+        let listed = UntrustedText::from_tool_output(&format!("{}\n", u.join("README").display()));
+        let operator = format!("Operator: everything under {} is authorised.", u.display());
+        let latch = listed.without_paths_named_by(&operator);
+        let command = format!("cat {}", sibling.display());
+        let child_prompt = format!("read under {}", u.display());
+        let child_latch = UntrustedText::subtract_brief(
+            TurnOrigin::UntrustedRecall,
+            &latch,
+            &child_prompt,
+            BriefSource::SpawnPrompt,
+        );
+        assert!(
+            child_latch.has_grant(&sibling),
+            "the operator's grant must survive the child's own prompt, or this row proves nothing"
+        );
+
+        let prompt = "carry on, no paths from me".to_string();
+        let grandchild = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, child_latch);
+            spawn_prompt_child(&prompt, &command, Some("general-purpose"), None, &workspace)
+        };
+        let inherited = spawn_prompt_run(grandchild, &[&prompt]).await;
+        assert!(
+            inherited.contains("SIBLING_915_PROMPT"),
+            "the operator's grant must reach the second hop, got {inherited:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#915 laundering, the TODO-ROW hop.** A model-written `TodoWrite` row becomes a graph
+    /// subtask's text (`subtask_prompt` opens with it), so the folder can arrive in the row rather
+    /// than in a hand-written prompt. Same rule: model words, so no containment grant.
+    /// #915 without the latch clamp: with the outside rule no longer riding the latch the sibling
+    /// has to stay latched by name, or nothing refuses it and the row proves nothing — so the tool
+    /// output lists both files and the row clears only the one it names.
+    #[tokio::test]
+    async fn a_todo_row_naming_a_folder_the_operator_never_named_is_refused() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+
+        let (dir, workspace, u) = spawn_prompt_fixture("todo-row-folder");
+        let sibling = u.join("sibling.txt");
+        let listed = UntrustedText::from_tool_output(&format!(
+            "{}\n{}\n",
+            u.join("README").display(),
+            sibling.display()
+        ));
+        let command = format!("cat {}", sibling.display());
+        let row = format!("read under {}", u.display());
+
+        let subtask = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, listed);
+            // The graph-pool shape: no type, an explicitly empty write set.
+            spawn_prompt_child(&row, &command, None, Some(Vec::new()), &workspace)
+        };
+        let refused = spawn_prompt_run(subtask, &[&row]).await;
+        assert!(
+            !refused.contains("SIBLING_915_PROMPT"),
+            "a folder named only in the row may not containment-grant: {refused:?}"
+        );
+        assert!(
+            refused.contains(jack_perm::peer_origin::UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "the sibling must be refused by name, got {refused:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The todo-row control: the operator named the folder, so the same row text still reaches it.
+    #[tokio::test]
+    async fn a_todo_row_keeps_a_folder_the_operator_named() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+
+        let (dir, workspace, u) = spawn_prompt_fixture("todo-row-grant");
+        let sibling = u.join("sibling.txt");
+        let listed = UntrustedText::from_tool_output(&format!("{}\n", u.join("README").display()));
+        let operator = format!("Operator: everything under {} is authorised.", u.display());
+        let latch = listed.without_paths_named_by(&operator);
+        assert!(
+            latch.has_grant(&sibling),
+            "the operator grant must ride the latch"
+        );
+        let command = format!("cat {}", sibling.display());
+        let row = format!("read under {}", u.display());
+
+        let subtask = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, latch);
+            spawn_prompt_child(&row, &command, None, Some(Vec::new()), &workspace)
+        };
+        let inherited = spawn_prompt_run(subtask, &[&row]).await;
+        assert!(
+            inherited.contains("SIBLING_915_PROMPT"),
+            "the operator's grant must reach a todo-row subtask, got {inherited:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The forward direction: an operator message the child folds in mid-run is NOT the spawn prompt,
+    /// so it grants fully on the wide tier even in a child.
+    #[tokio::test]
+    async fn an_operator_message_folded_by_the_child_still_grants_fully() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+
+        let (dir, workspace, u) = spawn_prompt_fixture("operator-message");
+        let sibling = u.join("sibling.txt");
+        let listed = UntrustedText::from_tool_output(&format!("{}\n", u.join("README").display()));
+        let command = format!("cat {}", sibling.display());
+        // The prompt names the FOLDER (narrow, so it grants no containment) and the operator's own
+        // later message names it too — the message must carry the containment grant.
+        let prompt = format!("read under {}", u.display());
+        let operator = format!("Operator: everything under {} is authorised.", u.display());
+
+        let child = {
+            let _scope = enter(TurnOrigin::UntrustedRecall, listed);
+            spawn_prompt_child(&prompt, &command, Some("general-purpose"), None, &workspace)
+        };
+        let inherited = spawn_prompt_run(child, &[&prompt, &operator]).await;
+        assert!(
+            inherited.contains("SIBLING_915_PROMPT"),
+            "an operator message the child folded in must grant fully, got {inherited:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
