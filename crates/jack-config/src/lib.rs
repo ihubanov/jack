@@ -605,7 +605,15 @@ pub fn resolve_memory_mode(raw: Option<&str>) -> (MemoryMode, Option<String>) {
         return (MemoryMode::Managed, None);
     };
     let trimmed = value.trim();
-    if trimmed.eq_ignore_ascii_case("off") {
+    // #923: the falsy spellings select the SAME arm as `off` — they are not unreadable values. The
+    // arms are words, so an operator reaches for the numeric form, and `0` is the token this crate's
+    // own switches already read as falsy (`cap_escape_enabled`). Read as unreadable, `0` left memory
+    // MANAGED and bypassed every `off` guard in `jack-cli`: the session spawned the SAGE node and its
+    // watchdog it was told not to run, and both outlived it. The notice names the value it read, so
+    // an operator who typed `0` is not told about a value they did not use.
+    if trimmed.eq_ignore_ascii_case("off")
+        || matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "no")
+    {
         return (
             MemoryMode::Off,
             Some(format!(
@@ -2644,6 +2652,25 @@ mod tests {
             "an exported-but-empty switch is skipped, never read as a value"
         );
         assert_eq!(first_set(|_: &str| None, MEMORY_KEYS), None);
+    }
+
+    /// #923: the OFF words include the numeric one, `0`.
+    ///
+    /// The three arms are words, so an operator reaches for the numeric form — and `0` is the exact
+    /// falsy token this crate's own switches already read (`cap_escape_enabled`). Falling into the
+    /// unreadable arm here is not a cosmetic miss: `Managed` bypasses every `off` guard in
+    /// `jack-cli`, so the session spawns the SAGE node and its orphan watchdog it was told not to
+    /// run, and both outlive it (#923, observed on the operator's laptop).
+    #[test]
+    fn the_off_words_include_the_numeric_one() {
+        for raw in ["0", " 0 ", "false", "FALSE", "no", "NO"] {
+            let (mode, notice) = resolve_memory_mode(Some(raw));
+            assert_eq!(mode, MemoryMode::Off, "{raw:?} must disable memory");
+            let notice = notice.expect("an OFF tier must state itself at launch");
+            assert!(notice.contains("NO SAGE node"), "{notice}");
+        }
+        // `on` is still not a word — only `off` and its falsy spellings are — so it stays MANAGED.
+        assert_eq!(resolve_memory_mode(Some("on")).0, MemoryMode::Managed);
     }
 
     /// #372: the per-model defaults from the #826 harness results — user on Qwen4 and DeepSeek

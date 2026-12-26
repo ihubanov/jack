@@ -1201,20 +1201,65 @@ fn proc_starttime(pid: u64) -> Option<u64> {
 /// `judge_single_instance` arm into a three-times-retried stall.
 ///
 /// `systemctl --user stop` takes the whole cgroup down at once and the `--collect` on the start
-/// then unloads the freed unit. Bounded and best-effort: a host without a user manager, or a unit
-/// already gone, must not fail a teardown that has nothing else to do.
+/// then unloads the freed unit. Best-effort: a host without a user manager, or a unit already gone,
+/// must not fail a teardown that has nothing else to do.
+///
+/// **Bounded (#923).** This used to be `.status()`, which waits for as long as the user manager
+/// takes. On a busy host the stop sat in this call for minutes while seven jobs queued behind it
+/// (#922 lead), and the whole teardown inherits the stall because it is called by both
+/// `stop_orphan` and the start path. A wedged manager is not a reason to hang a teardown, so
+/// the wait is capped and the SIGKILL follows: the caller's job is that the unit is going away, and
+/// a manager that has not finished by then holds a scope with nothing useful left in it.
 #[cfg(unix)]
 fn stop_scope_unit(unit: &str) {
     let Some(systemctl) = find_on_path("systemctl") else {
         return;
     };
-    let _ = std::process::Command::new(systemctl)
+    let spawned = std::process::Command::new(systemctl)
         .args(["--user", "stop", unit])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
+        .spawn();
+    let Ok(mut child) = spawned else {
+        return;
+    };
+    wait_or_kill(&mut child, STOP_SCOPE_TIMEOUT);
 }
+
+/// Wait for `child` to exit, but no longer than `timeout`; SIGKILL and reap it if it outstays that
+/// (#923).
+///
+/// Split out from [`stop_scope_unit`] so the bound is a unit test and not a claim in a comment: the
+/// only thing that can be asserted about a wedged `systemctl` without a real user manager is that
+/// the wait stops and the child is taken down. Returns whether it exited by itself, which is the
+/// answer the row keys on. A wait the OS will not let us probe counts as "not exited": the caller's
+/// job is that the unit is going away.
+#[cfg(unix)]
+fn wait_or_kill(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => std::thread::sleep(STOP_SCOPE_TICK),
+            Err(_) => break,
+        }
+    }
+    // Out of time: take it down and reap, so no child of ours is left behind either.
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+/// How long a scope stop may take before the SIGKILL (#923).
+///
+/// Seconds, not minutes: `systemctl stop` on a live user manager answers well inside this, and the
+/// observed hang was minutes. Long enough that a busy manager is not cut short.
+#[cfg(unix)]
+const STOP_SCOPE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Poll gap while waiting out [`STOP_SCOPE_TIMEOUT`] (#923).
+#[cfg(unix)]
+const STOP_SCOPE_TICK: Duration = Duration::from_millis(50);
 
 /// Windows: no cgroups, so nothing to stop. Present anyway so `spawn_and_wait`'s retry arms need no
 /// `cfg` of their own (they always compile, `scope_unit` is simply always `None` there).
@@ -1332,6 +1377,328 @@ fn process_matches(pid: u64, starttime: Option<u64>) -> bool {
         Some(st) => proc_starttime(pid) == Some(st),
         None => true,
     }
+}
+
+/// A `sage-gui serve` whose `SAGE_HOME` is gone: the shape `jack gc` reclaims (#923 item 4).
+///
+/// The pid alone is not identity — pids are reused — so `starttime` travels with it and
+/// [`stop_leftover`] re-checks it before any signal.
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub(crate) struct Leftover {
+    pub pid: u64,
+    pub starttime: Option<u64>,
+    pub home: PathBuf,
+}
+
+/// One scan's result: what may be stopped, and what was looked at and spared — with the reason,
+/// so a `--verbose` run can name it (#923 item 4).
+#[cfg(unix)]
+#[derive(Debug, Default)]
+pub(crate) struct Scan {
+    pub candidates: Vec<Leftover>,
+    pub spared: Vec<(u64, String)>,
+}
+
+/// Every live `sage-gui serve` whose `SAGE_HOME` directory no longer exists (#923 item 4).
+///
+/// Leftovers come from builds older than the watchdog: a node started with a temporary home and
+/// re-parented to the user's service manager outlives the home it serves. The watchdog
+/// ([`watch`]) reaps a gone home at once, but only for a node started by a build that HAS it —
+/// so the operator needs a way to clear the ones already stranded.
+///
+/// The home-gone test is also the whole of "no client is connected": the sentinel that lists the
+/// attachers lives inside the home, so a deleted home has no attacher list left to read. That is
+/// the same rule the watchdog applies — a home that is gone reaps with no grace.
+///
+/// `None` when `/proc` cannot be read at all, so a caller spares rather than reporting an empty
+/// machine. Anything the scan cannot PROVE is spared rather than stopped, with the reason
+/// recorded: an unprovable check is not a licence to stop a running service.
+#[cfg(unix)]
+pub(crate) fn leftover_nodes() -> Option<Scan> {
+    let me = u64::from(std::process::id());
+    let entries = std::fs::read_dir("/proc").ok()?;
+    let mut scan = Scan::default();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name.parse::<u64>() else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        match classify(pid) {
+            Classified::Candidate(home) => scan.candidates.push(Leftover {
+                pid,
+                starttime: proc_starttime(pid),
+                home,
+            }),
+            Classified::Spared(reason) => scan.spared.push((pid, reason)),
+            Classified::Silent => {}
+        }
+    }
+    Some(scan)
+}
+
+/// What one pid turned out to be: a candidate, a spared process with its reason, or a process the
+/// report does not mention at all.
+#[cfg(unix)]
+#[derive(Debug)]
+enum Classified {
+    Candidate(PathBuf),
+    Spared(String),
+    /// A process that is not a node, or whose argv cannot be read. Not reported.
+    Silent,
+}
+
+/// The whole candidate rule for one pid: its home, why it is spared, or silence.
+///
+/// `/proc` lists every process on the machine, so a spare reason for all of them buries the
+/// handful that matter under hundreds of `not a node` and `another uid` lines. The argv test
+/// therefore comes FIRST and answers silence; only a process that has proved to be a node earns a
+/// reason. A node spared by any check below is the interesting case, because it looks like a
+/// leftover and the operator needs to know why it was walked past.
+///
+/// After the argv test, five checks, each one a way the naive "the home is missing" rule would stop
+/// a healthy service:
+///
+/// 1. **Another uid.** `/proc` lists every process on the machine. Stopping another user's node is
+///    a refusal by the kernel, not a cleanup, so their nodes are not ours to reap.
+/// 2. **Another mount namespace.** A node inside a container is visible here with our uid and its
+///    `SAGE_HOME` (`/data/…`) does not exist out here — it looks exactly like a leftover. The
+///    namespace is compared, not guessed; unreadable is treated as not ours.
+/// 3. **It names a `SAGE_HOME` at all.** Unreadable environ (an older node, or another user's) is
+///    a spare.
+/// 4. **A relative home is resolved through the process's own cwd**, because that is what it was
+///    started against; an unreadable cwd is a spare.
+/// 5. **The home is provably gone** ([`gone`]).
+#[cfg(unix)]
+fn classify(pid: u64) -> Classified {
+    let Some(argv) = proc_argv(pid) else {
+        return Classified::Silent;
+    };
+    if !looks_like_a_node(&argv) {
+        return Classified::Silent;
+    }
+    if !same_uid(pid) {
+        return Classified::Spared("another uid".to_string());
+    }
+    if !same_mount_namespace(pid) {
+        return Classified::Spared("another mount namespace".to_string());
+    }
+    let Some(home) = sage_home_of(pid) else {
+        return Classified::Spared("no SAGE_HOME".to_string());
+    };
+    let home = if home.is_absolute() {
+        home
+    } else {
+        // Relative to THAT process's cwd, not ours.
+        let Ok(cwd) = std::fs::read_link(format!("/proc/{pid}/cwd")) else {
+            return Classified::Spared("relative SAGE_HOME and no cwd".to_string());
+        };
+        cwd.join(home)
+    };
+    match gone(&home) {
+        Ok(()) => Classified::Candidate(home),
+        Err(reason) => Classified::Spared(reason),
+    }
+}
+
+/// Whether `pid` runs as our uid (the `/proc/<pid>` directory is owned by its real uid).
+///
+/// An unreadable owner is a spare: we cannot signal what we cannot identify.
+#[cfg(unix)]
+fn same_uid(pid: u64) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(them), Ok(us)) = (
+        std::fs::metadata(format!("/proc/{pid}")),
+        std::fs::metadata("/proc/self"),
+    ) else {
+        return false;
+    };
+    them.uid() == us.uid()
+}
+
+/// Whether `pid` shares our mount namespace, so that a path we check is the path it sees.
+///
+/// Symlinks are compared rather than inode-checked: the question is "the same namespace", and the
+/// kernel names each one uniquely. Unreadable is `false` — a namespace we cannot prove is not ours.
+#[cfg(unix)]
+fn same_mount_namespace(pid: u64) -> bool {
+    let (Ok(them), Ok(us)) = (
+        std::fs::read_link(format!("/proc/{pid}/ns/mnt")),
+        std::fs::read_link("/proc/self/ns/mnt"),
+    ) else {
+        return false;
+    };
+    them == us
+}
+
+/// Is `home` provably gone — not merely "the last check failed"?
+///
+/// [`Path::exists`] answers `false` for a permission error and for a disk that is not mounted,
+/// and stopping a node whose home is only unreachable loses a working store. So the answer must be
+/// `try_exists() == Ok(false)`, and the direct parent must exist as well.
+///
+/// **What the parent rule covers.** A home deleted out from under a running node: the directory is
+/// removed, its parent is left standing, and the node is a leftover. The parent existing is the
+/// proof that we are reading the same tree the node was started in, not a hole where a disk should
+/// be.
+///
+/// **What it does not cover.** An unmounted disk. That normally leaves its empty mount point
+/// standing, so the parent still exists and the home — a direct child of that mount point — reads
+/// as `Ok(false)` and is spared as "parent missing" only when the mount point itself has gone. So a
+/// home directly below a mount point whose disk is merely unmounted is NOT swept, while one below a
+/// deleted directory is. Sparse filesystems and autofs add the same shape.
+///
+/// The parent rule is deliberately the *direct* parent rather than a walk to the nearest existing
+/// ancestor: a walk always ends at `/`, so it proves only that something exists, and the short
+/// rule spares in exactly the case that matters.
+#[cfg(unix)]
+fn gone(home: &Path) -> Result<(), String> {
+    match home.try_exists() {
+        Ok(false) => {}
+        Ok(true) => return Err("SAGE_HOME exists".to_string()),
+        Err(err) => return Err(format!("SAGE_HOME unreadable: {err}")),
+    }
+    match home.parent() {
+        Some(parent) if parent.try_exists().unwrap_or(false) => Ok(()),
+        Some(parent) => Err(format!("parent {} is missing", parent.display())),
+        None => Err("SAGE_HOME has no parent".to_string()),
+    }
+}
+
+/// Whether one process's argv is a node: the binary is `sage-gui` and its subcommand is `serve`.
+///
+/// **argv[0] must BE the binary** (#943 F1). Searching the whole argv for the words anywhere made
+/// every program that merely names the binary a candidate — so `vim …/sage-gui serve`, and every
+/// other viewer an operator pointed at it, was SIGTERM'd when its inherited `SAGE_HOME` had gone.
+/// Exactly two shapes are a node:
+///
+/// 1. `argv[0]`'s file name is `sage-gui` and `argv[1]` is `serve` — what `execve` really produces.
+/// 2. `argv[0]` is the WHOLE string `<path>sage-gui serve`, two words in one element — the
+///    `exec -a 'sage-gui serve'` stand-in the rows spawn.
+///
+/// A shell wrapper (`sh -c 'sage-gui serve'`) is deliberately NOT a node: its argv[0]'s file name is
+/// `sh`, and stopping the wrapper leaves the node it started. That is the price of the rule and it
+/// is why the two shapes above are the only ones accepted.
+#[cfg(unix)]
+fn looks_like_a_node(argv: &[String]) -> bool {
+    let Some(first) = argv.first() else {
+        return false;
+    };
+    let words: Vec<&str> = first.split_whitespace().collect();
+    let named_the_binary =
+        |word: &str| Path::new(word).file_name().is_some_and(|n| n == "sage-gui");
+    match words[..] {
+        // The `exec -a` stand-in: both words in argv[0], and nothing else in it.
+        [binary, "serve"] => named_the_binary(binary),
+        // The real shape: the binary alone in argv[0], `serve` in argv[1].
+        [binary] => named_the_binary(binary) && argv.get(1).is_some_and(|arg| arg == "serve"),
+        // Three or more words in argv[0] means a program that NAMES the binary (`vim … sage-gui
+        // serve`); that is covered above only when it is exactly the two-word form.
+        _ => false,
+    }
+}
+
+/// One process's argv from `/proc/<pid>/cmdline`, or `None` if it is gone or unreadable.
+#[cfg(unix)]
+fn proc_argv(pid: u64) -> Option<Vec<String>> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let argv: Vec<String> = raw
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    if argv.is_empty() {
+        return None;
+    }
+    Some(argv)
+}
+
+/// The `SAGE_HOME` this process was started with, from its environment.
+#[cfg(unix)]
+fn sage_home_of(pid: u64) -> Option<PathBuf> {
+    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    raw.split(|byte| *byte == 0)
+        .find_map(|entry| entry.strip_prefix(b"SAGE_HOME="))
+        .map(|value| PathBuf::from(String::from_utf8_lossy(value).into_owned()))
+}
+
+/// Stop one leftover, and say whether a signal actually reached it (#923 item 4).
+///
+/// The identity is re-checked before every signal: between the listing and this call the pid may
+/// have been recycled onto an unrelated process, and stopping that would be a stray kill. `false`
+/// means the node was already gone or is no longer the process that was listed, and the caller
+/// spares it.
+///
+/// **The home is asked again before the SIGTERM** (#943 F2). The candidate rule IS "the home is
+/// gone", and it was proved at scan time — but the scan and the signal are not the same instant, and
+/// a home recreated in between (an operator's `mkdir` back, or a restart racing the sweep) makes the
+/// node no longer a leftover by the very rule that selected it. Without the second look the sweep
+/// stops a node whose store is intact. `gone` is the same proof, so this is the same rule re-asked,
+/// not a new one.
+///
+/// **A leftover without a `starttime` is spared.** [`process_matches`] falls back to bare liveness
+/// when none was recorded, so any process that has since taken the pid would read as the node. The
+/// scan always records one, so the only way to get here without it is a shape we could not read —
+/// and an identity we cannot check is not one to SIGKILL.
+///
+/// `SIGTERM` first, so the node can shut down its own store, then the SIGKILL after the same
+/// bounded wait a scope stop uses — a node that ignores the polite signal is not a reason to hang
+/// the sweep. The wait is ten seconds, so the identity is re-checked again before the SIGKILL for
+/// the same reason it was checked before the SIGTERM.
+#[cfg(unix)]
+pub(crate) fn stop_leftover(pid: u64, starttime: Option<u64>, home: &Path) -> bool {
+    let Some(starttime) = starttime else {
+        return false;
+    };
+    if !process_matches(pid, Some(starttime)) {
+        return false;
+    }
+    if gone(home).is_err() {
+        // The home came back after the scan, so it is not a leftover any more.
+        return false;
+    }
+    terminate_gracefully(pid);
+    let deadline = std::time::Instant::now() + STOP_SCOPE_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if !is_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(STOP_SCOPE_TICK);
+    }
+    if is_alive(pid) {
+        // The pid may have been recycled during the wait; SIGKILL to a stranger would be silent.
+        if !process_matches(pid, Some(starttime)) {
+            return false;
+        }
+        terminate_forcefully(pid);
+    }
+    true
+}
+
+/// Windows has no procfs to scan for another process's argv and environment.
+#[cfg(not(unix))]
+#[derive(Debug, Clone)]
+pub(crate) struct Leftover {
+    pub pid: u64,
+    pub starttime: Option<u64>,
+    pub home: PathBuf,
+}
+
+#[cfg(not(unix))]
+pub(crate) fn leftover_nodes() -> Option<Scan> {
+    None
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stop_leftover(_pid: u64, _starttime: Option<u64>, _home: &Path) -> bool {
+    false
 }
 
 /// The `comm` field (2) of `/proc/<pid>/stat` — the process's own short name, the string `top` and
@@ -10108,6 +10475,88 @@ mod tests {
         assert_eq!(JACK_NODE_ADDR, "127.0.0.1:8097");
     }
 
+    /// A literal argv, as `/proc/<pid>/cmdline` would render it.
+    #[cfg(unix)]
+    fn argv_of(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_string()).collect()
+    }
+
+    /// A program that merely NAMES the binary is not a node, so it is never stopped (#943 F1).
+    ///
+    /// The matcher used to accept `sage-gui serve` anywhere in argv, so `vim …/sage-gui serve` —
+    /// and every other viewer an operator pointed at the binary — read as a candidate. A candidate
+    /// whose inherited `SAGE_HOME` has gone is then SIGTERM'd, which for an editor means the
+    /// buffer: the worse half of the same mistake.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_only_names_the_binary_is_not_a_node() {
+        for shape in [
+            &["vim", "/home/u/.local/opt/jack/bin/sage-gui", "serve"][..],
+            &["less", "/home/u/.local/opt/jack/bin/sage-gui", "serve"][..],
+            &["tail", "-f", "/tmp/jack.log", "sage-gui", "serve"][..],
+        ] {
+            assert!(
+                !looks_like_a_node(&argv_of(shape)),
+                "{shape:?} only names the binary, so it is not a node"
+            );
+        }
+    }
+
+    /// A shell wrapper is not the node either: stopping `sh -c` leaves the node it started.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_wrapper_around_the_node_is_not_a_node() {
+        assert!(
+            !looks_like_a_node(&argv_of(&["sh", "-c", "sage-gui serve"])),
+            "the wrapper is not the node"
+        );
+        assert!(
+            !looks_like_a_node(&argv_of(&["/bin/sh", "-c", "/opt/jack/bin/sage-gui serve"])),
+            "the wrapper is not the node, whatever path it names inside"
+        );
+    }
+
+    /// Both real node argv shapes are still a node, unchanged.
+    ///
+    /// The first is what `execve` really produces; the second is the `exec -a 'sage-gui serve'`
+    /// stand-in the gc rows spawn, where both words live inside argv[0].
+    #[cfg(unix)]
+    #[test]
+    fn the_real_node_shapes_are_still_a_node() {
+        assert!(
+            looks_like_a_node(&argv_of(&["/home/u/.local/opt/jack/bin/sage-gui", "serve"])),
+            "the real argv shape must still read as a node"
+        );
+        assert!(
+            looks_like_a_node(&argv_of(&["sage-gui", "serve", "--port", "39411"])),
+            "a bare name followed by serve is still a node"
+        );
+        assert!(
+            looks_like_a_node(&argv_of(&["sage-gui serve"])),
+            "the exec -a stand-in puts both words in argv[0] and must still read as a node"
+        );
+        assert!(
+            looks_like_a_node(&argv_of(&["/opt/jack/bin/sage-gui serve"])),
+            "the absolute exec -a stand-in must still read as a node"
+        );
+    }
+
+    /// `serve` is required: the bare binary, another subcommand, an empty argv are not nodes.
+    #[cfg(unix)]
+    #[test]
+    fn the_binary_alone_or_another_subcommand_is_not_a_node() {
+        assert!(!looks_like_a_node(&argv_of(&["/opt/jack/bin/sage-gui"])));
+        assert!(!looks_like_a_node(&argv_of(&[
+            "/opt/jack/bin/sage-gui",
+            "daemon"
+        ])));
+        assert!(!looks_like_a_node(&argv_of(&["sage-gui"])));
+        assert!(
+            !looks_like_a_node(&argv_of(&[])),
+            "an empty argv is not a node"
+        );
+    }
+
     /// #386 runtime half, shape A: the sentinel record carries the tier's REPORT, so a remote
     /// fallback records why the local tiers lost rather than a bare `tier: remote`.
     #[test]
@@ -13454,6 +13903,64 @@ mod tests {
         assert_eq!(
             into_object(serde_json::json!({ "pid": 7 })).get("pid"),
             Some(&serde_json::json!(7))
+        );
+    }
+
+    /// #923: a stop that never returns is cut off and the child is taken down with it.
+    ///
+    /// The teardown is the wrong place to hang: [`stop_scope_unit`] is reached from every stop
+    /// path, so a wedged user manager stalls whatever was stopping, and on a busy host that was a
+    /// stop sitting for minutes while seven jobs queued behind it. A `sleep` stands in
+    /// for a `systemctl --user stop` that never answers — the bound is what is under test, not the
+    /// manager, so the timeout here is milliseconds rather than the production second count.
+    ///
+    /// Arm 2 is the other half and the reason this is not simply "kill it": a manager that answers
+    /// promptly must be left alone and must not be signalled, or every ordinary stop gets a stray
+    /// SIGKILL against a process that already finished.
+    #[cfg(unix)]
+    #[test]
+    fn a_stop_that_never_returns_is_killed_and_a_fast_one_is_not() {
+        // Arm 1 — wedged past the bound: killed, reaped, reported as not-exited-by-itself.
+        // Its own shorter stand-in rather than `stand_in_process`, so this row costs seconds if it
+        // is ever run against the unbounded shape: `sleep 20` outlasts the 300 ms bound by enough
+        // that the cut-off is unambiguous, and a version that waited for ever would take 20 s here
+        // instead of the 300 s the shared helper sleeps.
+        let mut wedged = Command::new("sleep")
+            .arg("20")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a stand-in that outlives the bound");
+        let started = Instant::now();
+        let exited = wait_or_kill(&mut wedged, Duration::from_millis(300));
+        let took = started.elapsed();
+        assert!(
+            !exited,
+            "a child that outstayed the bound must be reported as killed, not as an exit"
+        );
+        assert!(
+            took < Duration::from_secs(5),
+            "the wait must return close to the bound rather than hanging on it (took {took:?})"
+        );
+        assert!(
+            wedged
+                .try_wait()
+                .expect("probe the killed stand-in")
+                .is_some(),
+            "the child must be REAPED, or the killed systemctl is left as our zombie (#923)"
+        );
+
+        // Arm 2 — answers well inside the bound: returns at once, uninterrupted.
+        let mut prompt = Command::new("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a prompt child");
+        assert!(
+            wait_or_kill(&mut prompt, Duration::from_secs(5)),
+            "a child that exited by itself must be reported as an exit"
         );
     }
 
