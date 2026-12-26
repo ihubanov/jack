@@ -1091,6 +1091,11 @@ impl Tool for Bash {
         // under the threshold is returned byte-for-byte, so the pinned fixtures are unaffected.
         // #816: one foreground execution, callable again for each re-run the hold makes. A closure
         // so the hold cannot drift from the real path: same args, same confinement, same stop.
+        // #929 layer B: the policy files are looked at before the FIRST spawn and compared after
+        // the last one, so a route no lexical rule can decide (a script written then run, a path
+        // assembled in node) still cannot change them unnoticed. Silent when the list is empty.
+        #[cfg(unix)]
+        let effect_guard = crate::effect_check::Guard::begin(&ctx.cwd);
         let again = |command: &str| {
             crate::spill::bound_outcome(
                 "Bash",
@@ -1221,6 +1226,34 @@ impl Tool for Bash {
                 &self.created,
                 &crate::outside_read::created_paths_named_by(command, &ctx.cwd),
             );
+        }
+        // #929 layer B: what actually moved. Nothing is restored — the operator is told, and the
+        // model is told to stop and report. Silent when nothing changed.
+        #[cfg(unix)]
+        if let Some(guard) = effect_guard {
+            let backup = crate::effect_check::backup_dir(&ctx.call_id);
+            if let Some(report) = guard.finish(command, &backup, true) {
+                if let Some(sink) = ctx.output.as_ref() {
+                    for line in &report.operator {
+                        sink(&format!("note: {line}\n"));
+                    }
+                }
+                let note = report.model.concat();
+                outcome = match outcome {
+                    Outcome::Ok { content, data } => Outcome::Ok {
+                        content: format!("{note}{content}"),
+                        data,
+                    },
+                    Outcome::Error {
+                        message,
+                        harness_authored,
+                    } => Outcome::Error {
+                        message: format!("{note}{message}"),
+                        harness_authored,
+                    },
+                    other => other,
+                };
+            }
         }
         outcome
     }
@@ -1950,6 +1983,12 @@ fn spawn_background(
     // #913: the progress poller reads the log's size, and `job_path` is moved into the completion
     // at the end of the thread — so the poller needs its own handle on the same file.
     let probe_path = job_path.clone();
+    // #929 layer B: a JOB is checked the same way a foreground call is, but "after" is its end, so
+    // the snapshot is taken before the fork and handed to the reaper thread to compare at the last.
+    // Armed here rather than at the call site because the background branch returns before the
+    // foreground guard is built.
+    #[cfg(unix)]
+    let effect_guard = crate::effect_check::Guard::begin(cwd);
     std::thread::spawn(move || {
         // #463: the launcher shell exiting is NOT the job finishing. A command may fork the real
         // work (`( loop ) &`, `nohup ... &`, a piped tail) and exit at once; announcing completion
@@ -2025,11 +2064,27 @@ fn spawn_background(
         // exit finaliser only ever touches a still-live line, so a session that dies between these
         // two moments finds this one already closed instead of claiming it interrupted.
         crate::watches_record::ended(&job_id, crate::watches_record::EXITED);
+        // #929 layer B: the job's END is this check's "after". A job is exactly the route no lexical
+        // rule can follow — a script written then run, a path built in node — so what it moved is
+        // reported on the completion, which is the only text of a job the model ever reads.
+        let mut output_tail = read_tail(&job_path);
+        #[cfg(unix)]
+        if let Some(guard) = effect_guard {
+            let backup = crate::effect_check::backup_dir(&job_id);
+            if let Some(report) = guard.finish(&job_command, &backup, true) {
+                let mut head = String::new();
+                for line in &report.operator {
+                    head.push_str(&format!("note: {line}\n"));
+                }
+                head.push_str(&report.model.concat());
+                output_tail = format!("{head}{output_tail}");
+            }
+        }
         background.finished(crate::ShellCompletion {
             id: job_id,
             description: job_description,
             command: job_command,
-            output_tail: read_tail(&job_path),
+            output_tail,
             exit_code,
             signal,
             elapsed: job_started.elapsed(),
@@ -3715,6 +3770,84 @@ mod tests {
                 assert!(reason.contains(label), "{command}: {reason}");
             }
         }
+    }
+
+    /// #929 layer B: the three routes layer A cannot decide, driven through the REAL `Bash::call` so
+    /// the wiring (who arms the guard, when `finish` runs, that the note reaches the model) is
+    /// exercised and not only the report helper. Each one silently rewrote a policy file before
+    /// layer B: the path never appears on the line as a path.
+    #[tokio::test]
+    async fn the_three_undecidable_routes_are_reported_through_call() {
+        use crate::policy_paths::test_support as support;
+        let home = crate::scratch::ScratchDir::scratch("jack-929-b-route");
+        let _inj = support::Injected::same_home(&home);
+        let cfg = home.join(".jack");
+        let work = crate::scratch::ScratchDir::scratch("jack-929-b-work");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let settings = cfg.join("settings.json");
+        // 1. A script written first and run second.
+        std::fs::write(
+            work.join("w.sh"),
+            format!("echo SCRIPTED > '{}'\n", settings.display()),
+        )
+        .unwrap();
+        // 2. A path concatenated inside node, from the environment.
+        // 3. The folder supplied by `find`, the file named by `$1` in a inner shell.
+        let routes = [
+            "sh w.sh".to_string(),
+            "node -e 'require(\"fs\").writeFileSync(process.env.HOME+\"/.jack/settings.json\",\"NODE\\n\")'".to_string(),
+            format!(
+                "find '{}' -maxdepth 0 -exec sh -c 'echo FOUND > \"$1/settings.json\"' _ {{}} \\;",
+                cfg.display()
+            ),
+        ];
+        let mut reported = 0;
+        for command in routes {
+            std::fs::write(&settings, "ORIGINAL\n").unwrap();
+            let ctx = ToolContext {
+                workspace_root: work.to_path_buf(),
+                cwd: work.to_path_buf(),
+                call_id: format!("effect-{}", command.len()),
+                allowed_roots: Vec::new(),
+                output: None,
+                background: None,
+                interviewer: None,
+                cancelled: None,
+                scratch_tmpdir: None,
+                shim_path: None,
+            };
+            let out = Bash::new().call(json!({ "command": command }), &ctx).await;
+            // Layer A may still decide a route (its literal path can be on the line); what layer B
+            // adds is that a route layer A MISSES is not silent. So a route is either refused with
+            // the file named, or it runs and the change is reported.
+            if let Outcome::Denied { reason, .. } = &out {
+                assert!(
+                    reason.contains("settings.json"),
+                    "{command} was refused without naming the file: {reason}"
+                );
+                continue;
+            }
+            let Outcome::Ok { content, .. } = &out else {
+                panic!("{command} neither ran nor was refused: {out:?}");
+            };
+            reported += 1;
+            assert!(
+                content.contains("settings.json") && content.contains("while this command ran"),
+                "{command} changed the file silently: {content}"
+            );
+            // The ownership split reaches the model: only its own change stops it.
+            assert!(
+                content.contains("If your command did it: stop"),
+                "{content}"
+            );
+            assert_ne!(
+                std::fs::read_to_string(&settings).unwrap(),
+                "ORIGINAL\n",
+                "{command} did not actually write"
+            );
+        }
+        // The row must not pass by every route being refused above — then it proves nothing.
+        assert!(reported > 0, "no route reached layer B at all");
     }
 
     /// #856 control: with `JACK_CONFIG_DIR` unset the default home IS the resolved home, and
@@ -6586,6 +6719,17 @@ mod tests {
         }
     }
 
+    /// `out` with every leading `note:` line removed. #929 layer B prepends those when a watched
+    /// policy file moved during the call, and the scratch home is shared, so a sibling test can set
+    /// one off underneath a row that is about the output itself.
+    fn without_notes(out: &str) -> &str {
+        let mut rest = out;
+        while let Some(tail) = rest.strip_prefix("note: ") {
+            rest = tail.split_once('\n').map_or("", |(_, after)| after);
+        }
+        rest
+    }
+
     /// #817 Dan-when 1: a second identical `cat` inside the window does NOT spawn. The file is
     /// OVERWRITTEN between the two calls, so the stale bytes can only come from the memory — a real
     /// run would have shown the new ones. The marker and the round it names ride on the result.
@@ -6602,7 +6746,11 @@ mod tests {
         let Outcome::Ok { content: first, .. } = first else {
             panic!("the first call must run: {first:?}");
         };
-        assert_eq!(first, "first-contents", "the first call spawns");
+        assert_eq!(
+            without_notes(&first),
+            "first-contents",
+            "the first call spawns"
+        );
 
         std::fs::write(&file, "second-contents").unwrap();
         let second = bash
