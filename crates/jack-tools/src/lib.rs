@@ -747,8 +747,6 @@ mod notebook_edit;
 // Nothing here pattern-matches; code enforces the observer's choice, it never makes one.
 pub mod observe;
 mod outside_read;
-#[cfg(test)]
-mod probe_929;
 mod read;
 mod request_restart;
 mod runtime;
