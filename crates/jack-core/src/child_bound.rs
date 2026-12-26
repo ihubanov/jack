@@ -597,6 +597,18 @@ pub(crate) mod test_env {
         HOLDER.with(|slot| slot.set(false));
     }
 
+    /// Whether THIS thread holds an open window — read before a run moves to another thread, so the
+    /// window can be reinstalled there (#921: a run no longer runs on the lead's thread).
+    pub(crate) fn held() -> bool {
+        HOLDER.with(Cell::get)
+    }
+
+    /// Reinstall a window captured with [`held`] on the thread the run moved to.
+    pub(crate) fn mark_held() -> bool {
+        HOLDER.with(|slot| slot.set(true));
+        true
+    }
+
     /// Read the environment, unless another thread holds a window — in which case its override is
     /// not ours to honour and the shipped defaults stand.
     pub(crate) fn read(read_env: fn() -> Caps) -> Caps {

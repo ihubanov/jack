@@ -3834,6 +3834,11 @@ pub struct SubagentRunner<F: ChildAgentFactory> {
     /// override applies. A test pins short budgets here instead of writing process-wide variables,
     /// which would race every other test's children.
     promote_thresholds: Option<crate::promotion::Thresholds>,
+    /// #797: the session's queued-prompt channel. `None` (the default, and every test built without
+    /// it) preempts on the promote budget alone — the pre-#797 behaviour exactly. The shipped
+    /// session arms it with [`Self::with_queued_prompts`], because only the operator's own words,
+    /// which land in this queue, may tear the lead out of a wait it chose to sit in.
+    prompts: Option<crate::agent::PromptQueue>,
 }
 
 impl<F: ChildAgentFactory> SubagentRunner<F> {
@@ -3852,6 +3857,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             ceiling: None,
             auto_background: false,
             promote_thresholds: None,
+            prompts: None,
         }
     }
 
@@ -3879,6 +3885,18 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
     #[must_use]
     pub fn with_promote_thresholds(mut self, thresholds: crate::promotion::Thresholds) -> Self {
         self.promote_thresholds = Some(thresholds);
+        self
+    }
+
+    /// #797: arm the session's queued-prompt channel.
+    ///
+    /// With this armed, an operator prompt that arrives while a foreground spawn is waiting
+    /// **preempts** the wait: the run is detached to the background where it stands and the lead
+    /// gets its turn back at once, so the operator's next message reaches the model in the turn it
+    /// was typed for. Without it the wait is bounded by the promote budget alone.
+    #[must_use]
+    pub fn with_queued_prompts(mut self, prompts: crate::agent::PromptQueue) -> Self {
+        self.prompts = Some(prompts);
         self
     }
 
@@ -4150,8 +4168,17 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
         // child is still suspended on its provider, so the run never returns to log its end.
         let mut end_log =
             SubagentEndLogGuard::arm(child.config().agent_id.as_deref(), &spec.description);
-        let run_fut =
-            run_child_for_report_owned(child, spec.description.clone(), messages, observer.clone());
+        // #921: the token is handed to the worker as well, so a drop (Esc, ctrl+k, a torn-down
+        // turn) stops the child where it stands instead of leaving a worker polling it.
+        let run_fut = crate::promotion::off_thread(
+            Box::pin(run_child_for_report_owned(
+                child,
+                spec.description.clone(),
+                messages,
+                observer.clone(),
+            )),
+            cancel.clone(),
+        );
         // #576 (§11.3): a foreground run that outlives the budget **detaches** instead of ending.
         // It needs all three of a dispatcher, a channel to report on, and the switch; without them
         // there is nowhere to hand the run and it is awaited exactly as it always was.
@@ -4175,12 +4202,28 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     }
                 }
             };
-            match crate::promotion::race_with_hint(run_fut, thresholds, hint).await {
+            // #797: the operator's own queue joins the budget as a detachment trigger, so a
+            // message typed during this call detaches the helper NOW instead of waiting 120 s for a
+            // hand-off the lead would only see after that. `None` is the budget-only wait.
+            let watch = self
+                .prompts
+                .clone()
+                .map(crate::promotion::OperatorWatch::new);
+            match crate::promotion::race_preempted_with_hint(
+                run_fut,
+                thresholds,
+                watch.as_ref(),
+                hint,
+            )
+            .await
+            {
                 // Finished inside the budget: nothing changed for the lead.
                 Ok(pair) => pair,
-                // The budget expired with the run still suspended. Hand the run itself over —
-                // never a fresh dispatch, which would redo every tool call it has already made.
-                Err(suspended) => {
+                // The budget expired — or the operator spoke — with the run still suspended. Hand
+                // the run itself over, never a fresh dispatch, which would redo every tool call it
+                // has already made. Both arms are the same arm on purpose: an operator preemption
+                // IS a promotion, just decided earlier.
+                Err((suspended, _why)) => {
                     let adopted = dispatcher.adopt(AdoptedJob {
                         handle: SpawnHandle::new(agent_id.clone(), spec.description.clone()),
                         run: suspended,
@@ -4410,11 +4453,31 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             }
             Err(err) => {
                 self.finish_task(&agent_id, crate::tasks::TaskStatus::Failed);
+                let text = subagent_error(&err);
+                // #921: a child that **panicked** is the one failure whose report can go missing.
+                // It now unwinds on the worker thread, not on the lead's stack, so no frame above
+                // this one sees it. The tool result still carries the text, but the channel is what
+                // a detached run reports on — reporting here is what makes a panic reach the lead
+                // exactly once instead of silently ending a helper. Narrowed to `Panicked` on
+                // purpose: every other failure already reports through the tool result alone, and a
+                // second copy of those would be a duplicate, not a rescue.
+                if matches!(err, ProviderError::Panicked(_)) {
+                    if let Some(channel) = &self.channel {
+                        channel.notify(crate::agent::CompletionNotification {
+                            handle: SpawnHandle::new(agent_id.clone(), spec.description.clone()),
+                            report: text.clone(),
+                            bound_note: None,
+                            brief: None,
+                            is_error: true,
+                            terminal: true,
+                        });
+                    }
+                }
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
-                    content: subagent_error(&err),
+                    content: text,
                     blocks: None,
                     transcript: None,
                     is_error: true,
@@ -4915,7 +4978,22 @@ async fn run_child_for_report_owned(
     messages: Vec<Message>,
     observer: Option<Arc<dyn TurnObserver>>,
 ) -> (Agent, Result<RunResult, ProviderError>) {
-    let result = run_child_for_report(&child, &label, messages, observer.as_deref()).await;
+    // #921: the panic is caught INSIDE the pairing, so the child is still handed back to the caller
+    // that owns it (a named spawn is recorded from it, and the detach path gives it to the
+    // dispatcher). Catching one frame up would have returned the panic where the `Agent` is gone.
+    // `catch_panics` returns the run's own `Result` wrapped, so the outer error is flattened into
+    // the one the caller already expects.
+    let result = match crate::promotion::catch_panics(run_child_for_report(
+        &child,
+        &label,
+        messages,
+        observer.as_deref(),
+    ))
+    .await
+    {
+        Ok(result) => result,
+        Err(err) => Err(err),
+    };
     (child, result)
 }
 
@@ -7587,6 +7665,70 @@ mod tests {
         assert_eq!(tasks.running(), 0);
     }
 
+    /// #921 review (1): [`crate::promotion::Abandon`]'s drop also runs on the way out of a NORMAL
+    /// finish — the returned future is dropped *after* it has gone `Ready`, so `token.cancel()`
+    /// fires anyway. The runner reads `is_cancelled()` only after that drop, so:
+    ///
+    ///  * a child that finished all its work is recorded `Cancelled`, not `Completed`, and
+    ///  * a child kept for `continue_named` carries a token that is already cancelled, so its
+    ///    continuation dies before its first round.
+    ///
+    /// Both are asserted: the row finishes a child that does real work, then continues it.
+    #[tokio::test]
+    async fn a_normally_finished_child_is_completed_and_still_continuable() {
+        let tasks = crate::TaskRegistry::shared();
+        let spawned = Arc::new(SpawnedAgents::new());
+        // A fresh provider per call: the first script is the child's own run, the second is only
+        // reached if the continuation really works.
+        let factory = move |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(
+                    StubProvider::new(Quirks::VANILLA)
+                        .with_script(text_turn("found it in the parser"))
+                        .with_script(text_turn("fixed line 12")),
+                ),
+                crate::AgentConfig::default(),
+            )
+        };
+        let runner = AgentToolRunner::only(
+            SubagentRunner::new(factory)
+                .with_task_registry(tasks.clone())
+                .with_spawned(Arc::clone(&spawned)),
+        );
+
+        let out = runner
+            .run(
+                "call-1",
+                AGENT_TOOL_NAME,
+                &serde_json::json!({
+                    "description": "probe",
+                    "prompt": "find the bug",
+                    "name": "scout",
+                }),
+            )
+            .await;
+        assert!(!out.is_error, "the child finished: {}", out.content);
+
+        let recorded = tasks.snapshot();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].status,
+            crate::TaskStatus::Completed,
+            "a child that finished its work is Completed — the abandon guard must be disarmed the \
+             moment the output is taken, or the normal exit's own drop cancels the token"
+        );
+
+        let again = spawned
+            .continue_named("scout", "now fix it")
+            .await
+            .expect("the recorded name is continuable");
+        assert!(
+            again.content.contains("fixed line 12"),
+            "the continuation must do real work rather than stop on an already-cancelled token: {}",
+            again.content
+        );
+    }
+
     /// A tool that announces it STARTED and then blocks. With a `release` token it runs to
     /// completion; without one it never finishes on its own — the "blocks until cancelled" stub.
     struct BlockingWrite {
@@ -8339,6 +8481,1221 @@ mod tests {
             !again.content.contains("already continuing"),
             "the detached run put the child back: {}",
             again.content
+        );
+    }
+
+    /// #797: a child provider that counts how many times its stream was **opened**, so a
+    /// restarted run is visible as a second call. It waits on the same [`Gate`] as `GatedProvider`,
+    /// so a test still decides exactly when the run finishes.
+    struct CountingProvider {
+        gate: Arc<Gate>,
+        text: String,
+        opens: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Provider for CountingProvider {
+        fn name(&self) -> &str {
+            "counting"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = Arc::clone(&self.gate);
+            let text = self.text.clone();
+            let inner = futures_util::stream::once(async move {
+                gate.wait().await;
+                futures_util::stream::iter(vec![
+                    Ok(Event::TextDelta { text }),
+                    Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    }),
+                ])
+            });
+            Ok(Box::pin(futures_util::StreamExt::flatten(inner)))
+        }
+    }
+
+    /// #797: the real [`ThreadDispatcher`] with counters, so a test can tell an **adoption** (the
+    /// same run handed over) from a **re-dispatch** (a second, restarted run).
+    struct CountingDispatcher {
+        inner: ThreadDispatcher,
+        adopts: std::sync::atomic::AtomicUsize,
+        dispatches: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BackgroundDispatcher for CountingDispatcher {
+        fn dispatch(&self, job: BackgroundJob) -> Result<(), DispatchError> {
+            self.dispatches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.dispatch(job)
+        }
+
+        fn adopt(&self, job: AdoptedJob) -> Result<(), DispatchError> {
+            self.adopts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.adopt(job)
+        }
+    }
+
+    /// #797 — THE acceptance: an operator message typed during a foreground `Agent` call detaches
+    /// that helper to the background and hands the lead its turn back.
+    ///
+    /// The 2026-12-22 wedge: one foreground spawn held the lead for 2 h 23 min and a stop request
+    /// typed at 10:40 sat "queued" the whole time, because the wait polled work and the clock but
+    /// never the prompt queue. Driven by explicit polls, so the operator arm is proved to fire
+    /// **before** any budget could have.
+    #[tokio::test]
+    async fn an_operator_prompt_preempts_a_foreground_spawn() {
+        let gate = Gate::closed();
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(CountingDispatcher {
+            inner: ThreadDispatcher {
+                done: Arc::new(std::sync::Mutex::new(done_tx)),
+            },
+            adopts: std::sync::atomic::AtomicUsize::new(0),
+            dispatches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        // Budgets far beyond the test, so ONLY the operator arm can end this wait.
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher.clone(), channel.clone())
+            .with_auto_background(true)
+            .with_queued_prompts(queue.clone())
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(600),
+                hint: None,
+            });
+        let spec = SubagentSpec {
+            description: "find the bug".into(),
+            prompt: "look at src/".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(runner.spawn(spec));
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
+            "the child suspends on its gate before any prompt exists"
+        );
+
+        // The operator types into the busy session.
+        queue.enqueue(crate::QueuedPrompt::operator(
+            "stop the helper, it is on the wrong lane",
+        ));
+
+        let out = match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => {
+                panic!("the queued operator prompt did not detach the foreground spawn")
+            }
+        };
+        assert!(
+            !out.is_error,
+            "a preempted spawn is not an error: {}",
+            out.content
+        );
+        assert!(
+            out.content.contains(crate::promotion::PROMOTED_MARKER),
+            "the lead must be told the helper moved to the background: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("child report"),
+            "the report cannot be in hand yet: {}",
+            out.content
+        );
+        assert!(
+            channel.is_empty(),
+            "nothing is reported until the child actually finishes"
+        );
+        assert_eq!(
+            dispatcher.adopts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the run is adopted, not dispatched afresh"
+        );
+        assert_eq!(
+            dispatcher
+                .dispatches
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a preemption must not re-dispatch and redo the work"
+        );
+    }
+
+    /// #921: a child provider whose stream **blocks the thread** on its first poll.
+    ///
+    /// This is the production shape and the whole of the bug: `live.rs` reads the response body
+    /// with a std `recv()` inside `ChannelReader::fill_buf`, and `Bash` waits in `try_wait`. The
+    /// old tests all parked on an async [`Gate`], so they yielded at a real await point and the
+    /// race could look at its timer; a blocked poll never reaches that point. `race_boxed` polls
+    /// the run FIRST, so the budget and the operator's queue were only read at await points the
+    /// production child rarely reaches.
+    struct BlockingHoldProvider {
+        hold: std::time::Duration,
+        text: String,
+    }
+
+    impl Provider for BlockingHoldProvider {
+        fn name(&self) -> &str {
+            "blocking"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+            let hold = self.hold;
+            let text = self.text.clone();
+            let mut step = 0u8;
+            Ok(Box::pin(futures_util::stream::poll_fn(move |_cx| {
+                // The blocking read: one slice of the wait, exactly as the wire delivers it.
+                if step == 0 {
+                    std::thread::sleep(hold);
+                }
+                let event = match step {
+                    0 => Some(Ok(Event::TextDelta { text: text.clone() })),
+                    1 => Some(Ok(Event::MessageStop {
+                        stop_reason: StopReason::EndTurn,
+                    })),
+                    _ => None,
+                };
+                step += 1;
+                std::task::Poll::Ready(event)
+            })))
+        }
+    }
+
+    /// A runner for the #921 rows: the real dispatcher/channel, so a detach is observable, with
+    /// budgets short enough to fire inside a test.
+    fn blocking_runner(
+        hold: std::time::Duration,
+        budget: std::time::Duration,
+        queue: crate::PromptQueue,
+        dispatcher: Arc<CountingDispatcher>,
+        channel: NotificationChannel,
+    ) -> SubagentRunner<impl Fn(&SubagentSpec) -> Agent> {
+        let factory = move |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(BlockingHoldProvider {
+                    hold,
+                    text: "child report: found it".into(),
+                }),
+                crate::AgentConfig::default(),
+            )
+        };
+        SubagentRunner::new(factory)
+            .with_background(dispatcher, channel)
+            .with_auto_background(true)
+            .with_queued_prompts(queue)
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: budget,
+                hint: None,
+            })
+    }
+
+    fn counting_dispatcher() -> Arc<CountingDispatcher> {
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        Arc::new(CountingDispatcher {
+            inner: ThreadDispatcher {
+                done: Arc::new(std::sync::Mutex::new(done_tx)),
+            },
+            adopts: std::sync::atomic::AtomicUsize::new(0),
+            dispatches: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn foreground_spec() -> SubagentSpec {
+        SubagentSpec {
+            description: "find the bug".into(),
+            prompt: "look at src/".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        }
+    }
+
+    /// #921 — THE row for the reported wedge: the child's poll **blocks the thread**, past the
+    /// whole budget, and the lead's very first poll must still come back at once instead of
+    /// sitting inside the child's read.
+    ///
+    /// The hand-off then arrives on the budget, as it is supposed to. At 23400efd7 both halves
+    /// fail: the first poll returns only after the child's 400 ms read finished, and because the
+    /// run had completed by then the call is reported `Finished` — no promotion, no adoption.
+    #[tokio::test]
+    async fn a_blocked_child_poll_still_hands_back_at_the_budget() {
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let dispatcher = counting_dispatcher();
+        let runner = blocking_runner(
+            std::time::Duration::from_millis(400),
+            std::time::Duration::from_millis(100),
+            queue,
+            Arc::clone(&dispatcher),
+            channel.clone(),
+        );
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(runner.spawn(foreground_spec()));
+
+        let started = std::time::Instant::now();
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
+            "the lead keeps its turn while the child is still reading"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(350),
+            "the lead must not wait out the child's blocking read: {:?}",
+            started.elapsed()
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let out = match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => {
+                panic!("the budget expired but the blocked run did not hand over")
+            }
+        };
+        assert!(
+            out.content.contains(crate::promotion::PROMOTED_MARKER),
+            "the helper is moved to the background on the budget: {}",
+            out.content
+        );
+        assert_eq!(
+            dispatcher.adopts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the live run is adopted, not restarted"
+        );
+        assert!(
+            channel.is_empty(),
+            "nothing is reported while the child is still running"
+        );
+    }
+
+    /// #921 — the second production shape: the block is a **tool**, not the wire. `Bash` waits in
+    /// a std `try_wait` loop inside its own `run`, so the child's poll never returns while a
+    /// command is out. The operator's message must still detach within a second.
+    struct BlockingTool {
+        hold: std::time::Duration,
+        ran: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ToolRunner for BlockingTool {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            // The std wait a real blocking tool does — no yield point anywhere inside it.
+            std::thread::sleep(self.hold);
+            self.ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ToolOutput {
+                harness_authored: false,
+                floor_refused: false,
+                guard_refused: false,
+                content: "command finished".into(),
+                blocks: None,
+                transcript: None,
+                is_error: false,
+                outcome: None,
+            }
+        }
+    }
+
+    /// #921 — a message typed while the child sits inside a blocking **tool** must detach within
+    /// about a second, not after the command returns.
+    #[tokio::test]
+    async fn an_operator_prompt_detaches_while_a_child_tool_blocks_the_thread() {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory = {
+            let ran = Arc::clone(&ran);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(
+                        StubProvider::new(Quirks::VANILLA)
+                            .with_script(write_call_turn())
+                            .with_script(text_turn("done")),
+                    ),
+                    crate::AgentConfig::default(),
+                )
+                .with_tools(
+                    Vec::new(),
+                    Box::new(BlockingTool {
+                        hold: std::time::Duration::from_millis(900),
+                        ran: Arc::clone(&ran),
+                    }),
+                )
+            }
+        };
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let dispatcher = counting_dispatcher();
+        // Budget far beyond the test, so ONLY the operator arm can end this wait.
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher.clone(), channel)
+            .with_auto_background(true)
+            .with_queued_prompts(queue.clone())
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(600),
+                hint: None,
+            });
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(runner.spawn(foreground_spec()));
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
+            "the child sits inside the blocking tool"
+        );
+        assert_eq!(
+            ran.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the command has not returned yet"
+        );
+
+        queue.enqueue(crate::QueuedPrompt::operator("stop the helper, wrong lane"));
+        let started = std::time::Instant::now();
+        let out = match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => {
+                panic!("the operator's message did not detach a blocked tool")
+            }
+        };
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "a typed message detaches within a second: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            out.content.contains(crate::promotion::PROMOTED_MARKER),
+            "a preempted spawn reports the hand-off: {}",
+            out.content
+        );
+        assert_eq!(
+            dispatcher.adopts.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    /// #921 — a child moved off the lead's task must keep the **thread-local scopes** its spawn
+    /// reads, or it silently loses the #419 latch and security's guarantee with it.
+    ///
+    /// The untrusted-origin scope is installed on the lead's thread around the call; the child's
+    /// tool reads it back. A run that starts on a fresh thread without carrying it sees `Operator`
+    /// and would authorise a tool nothing should have authorised.
+    #[tokio::test]
+    async fn a_child_tool_still_sees_the_untrusted_origin_scope() {
+        #[derive(Debug)]
+        struct OriginProbe(Arc<std::sync::Mutex<Option<jack_perm::peer_origin::TurnOrigin>>>);
+
+        #[async_trait]
+        impl ToolRunner for OriginProbe {
+            async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                *self.0.lock_ok() = Some(jack_perm::peer_origin::current_origin());
+                ToolOutput {
+                    harness_authored: false,
+                    floor_refused: false,
+                    guard_refused: false,
+                    content: "probed".into(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+        }
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let factory = {
+            let seen = Arc::clone(&seen);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(
+                        StubProvider::new(Quirks::VANILLA)
+                            .with_script(write_call_turn())
+                            .with_script(text_turn("done")),
+                    ),
+                    crate::AgentConfig::default(),
+                )
+                .with_tools(Vec::new(), Box::new(OriginProbe(Arc::clone(&seen))))
+            }
+        };
+        let queue = crate::PromptQueue::new();
+        let runner = SubagentRunner::new(factory)
+            .with_background(counting_dispatcher(), NotificationChannel::new())
+            .with_auto_background(true)
+            .with_queued_prompts(queue)
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(600),
+                hint: None,
+            });
+
+        // The lead's turn was prompted by an untrusted tool output.
+        let scope = jack_perm::peer_origin::enter(
+            jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput,
+            jack_perm::peer_origin::UntrustedText::default(),
+        );
+        let out = runner.spawn(foreground_spec()).await;
+        drop(scope);
+
+        assert!(!out.is_error, "the child ran: {}", out.content);
+        let seen = *seen.lock_ok();
+        assert_eq!(
+            seen,
+            Some(jack_perm::peer_origin::TurnOrigin::UntrustedToolOutput),
+            "the child's tool must see the lead's untrusted scope, not a default"
+        );
+    }
+
+    /// #921 review (5): an ordinary operator turn with NO latch keeps the operator origin.
+    ///
+    /// [`jack_perm::peer_origin::capture`] answers `None` for "no scope on this thread", and
+    /// [`jack_perm::peer_origin::enter_captured`] reads `None` as `UntrustedPeer` — the strictest
+    /// origin, which refuses everything outside the workspace. That is right for a pool worker but
+    /// wrong for a live turn, and a plain operator turn holds no scope until something untrusted
+    /// latches. Read without a fallback, EVERY helper of a clean operator turn was refused a file
+    /// outside the workspace. This spawns with no scope installed at all and asks the child's tool
+    /// what it sees, plus the rule that would have refused it.
+    #[tokio::test]
+    async fn a_child_of_an_unlatched_operator_turn_keeps_the_operator_origin() {
+        #[derive(Debug)]
+        struct OriginProbe(Arc<std::sync::Mutex<Option<jack_perm::peer_origin::TurnOrigin>>>);
+
+        #[async_trait]
+        impl ToolRunner for OriginProbe {
+            async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                *self.0.lock_ok() = Some(jack_perm::peer_origin::current_origin());
+                ToolOutput {
+                    harness_authored: false,
+                    floor_refused: false,
+                    guard_refused: false,
+                    content: "probed".into(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+        }
+
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let factory = {
+            let seen = Arc::clone(&seen);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(
+                        StubProvider::new(Quirks::VANILLA)
+                            .with_script(write_call_turn())
+                            .with_script(text_turn("done")),
+                    ),
+                    crate::AgentConfig::default(),
+                )
+                .with_tools(Vec::new(), Box::new(OriginProbe(Arc::clone(&seen))))
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(counting_dispatcher(), NotificationChannel::new())
+            .with_auto_background(true);
+
+        // No scope is installed on this thread: the turn is a clean operator one.
+        assert!(
+            jack_perm::peer_origin::current_origin_opt().is_none(),
+            "the row is only meaningful from an unlatched thread"
+        );
+        let out = runner.spawn(foreground_spec()).await;
+
+        assert!(!out.is_error, "the child ran: {}", out.content);
+        let seen = *seen.lock_ok();
+        assert_eq!(
+            seen,
+            Some(jack_perm::peer_origin::TurnOrigin::Operator),
+            "an unlatched operator turn's helper must not be demoted to the strictest origin"
+        );
+        let seen = seen.expect("the probe ran");
+        assert!(
+            !jack_perm::peer_origin::denies_outside_workspace(seen),
+            "and concretely: the helper may read a file outside the workspace"
+        );
+    }
+
+    /// #921 — a child that panics is reported **once**, as a failure the lead can read, and the
+    /// lead's own turn survives it.
+    #[tokio::test]
+    async fn a_panicking_child_on_another_thread_is_reported_once() {
+        struct Boom;
+        impl Provider for Boom {
+            fn name(&self) -> &str {
+                "boom"
+            }
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+            fn stream(&self, _request: Request) -> Result<EventStream, ProviderError> {
+                panic!("child blew up");
+            }
+        }
+        let channel = NotificationChannel::new();
+        let runner = SubagentRunner::new(|_spec: &SubagentSpec| {
+            Agent::new(Box::new(Boom), crate::AgentConfig::default())
+        })
+        .with_background(counting_dispatcher(), channel.clone())
+        .with_auto_background(true)
+        .with_promote_thresholds(crate::promotion::Thresholds {
+            promote: std::time::Duration::from_secs(600),
+            hint: None,
+        });
+
+        let out = runner.spawn(foreground_spec()).await;
+        assert!(out.is_error, "a panic is a failed child: {}", out.content);
+        assert!(
+            out.content.contains("child blew up"),
+            "the report carries the panic: {}",
+            out.content
+        );
+        let reported = channel.drain();
+        assert_eq!(reported.len(), 1, "a panic is reported exactly once");
+    }
+
+    /// #797: with nothing typed, the wait is still **bounded** — it detaches on the budget alone,
+    /// which is what turns "forever" into at most one promote window.
+    #[tokio::test]
+    async fn with_no_prompt_the_spawn_detaches_on_the_budget_alone() {
+        let gate = Gate::closed();
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(CountingDispatcher {
+            inner: ThreadDispatcher {
+                done: Arc::new(std::sync::Mutex::new(done_tx)),
+            },
+            adopts: std::sync::atomic::AtomicUsize::new(0),
+            dispatches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        // A ZERO promote fires on the first poll: `after` returns at once for a zero delay and
+        // spawns no thread, so nothing here depends on a throttled runner's clock.
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher.clone(), channel)
+            .with_auto_background(true)
+            .with_queued_prompts(queue.clone())
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::ZERO,
+                hint: None,
+            });
+        let spec = SubagentSpec {
+            description: "find the bug".into(),
+            prompt: "look at src/".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+
+        let out = runner.spawn(spec).await;
+        assert!(!out.is_error, "detaching is not a failure: {}", out.content);
+        assert!(
+            out.content.contains(crate::promotion::PROMOTED_MARKER),
+            "the budget alone must detach: {}",
+            out.content
+        );
+        assert_eq!(
+            dispatcher.adopts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the expired run is handed over where it stands"
+        );
+    }
+
+    /// #797: a detached run is **not restarted**, and its report still arrives exactly once.
+    ///
+    /// The counter is the witness: a re-dispatch (a fresh child from the initial prompt) would open
+    /// the provider a second time. Releasing the gate must produce one report and no second run.
+    #[tokio::test]
+    async fn a_preempted_run_is_not_restarted_and_reports_exactly_once() {
+        let gate = Gate::closed();
+        let opens = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(CountingDispatcher {
+            inner: ThreadDispatcher {
+                done: Arc::new(std::sync::Mutex::new(done_tx)),
+            },
+            adopts: std::sync::atomic::AtomicUsize::new(0),
+            dispatches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let factory = {
+            let gate = Arc::clone(&gate);
+            let opens = Arc::clone(&opens);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(CountingProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: fixed line 12".into(),
+                        opens: Arc::clone(&opens),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher.clone(), channel.clone())
+            .with_auto_background(true)
+            .with_queued_prompts(queue.clone())
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(600),
+                hint: None,
+            });
+        let spec = SubagentSpec {
+            description: "fix line 12".into(),
+            prompt: "fix it".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(runner.spawn(spec));
+        assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+        queue.enqueue(crate::QueuedPrompt::operator("now stop"));
+        let out = match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("the prompt did not detach the spawn"),
+        };
+        assert!(out.content.contains(crate::promotion::PROMOTED_MARKER));
+        assert_eq!(
+            opens.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the run was opened exactly once before the hand-off"
+        );
+
+        // Release: the SAME run finishes on the dispatcher's thread and reports.
+        gate.open();
+        let report = done_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the released run finishes on the adopting thread");
+        assert!(
+            report.contains("child report: fixed line 12"),
+            "report: {report}"
+        );
+        assert_eq!(
+            opens.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "resuming continued the same run — no re-dispatch opened the provider again"
+        );
+        assert_eq!(
+            dispatcher
+                .dispatches
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a detached run is never re-dispatched"
+        );
+        let notifications = channel.drain();
+        assert_eq!(notifications.len(), 1, "exactly one terminal report");
+        assert!(notifications[0].terminal);
+        assert!(
+            notifications[0].report.contains("fixed line 12"),
+            "the one report is the child's: {}",
+            notifications[0].report
+        );
+    }
+
+    /// #797: only the OPERATOR preempts. A peer (team inbox) and a schedule are speaking on their
+    /// own account, and neither may tear the lead out of a wait it chose to sit in.
+    #[tokio::test]
+    async fn a_team_or_schedule_prompt_does_not_preempt() {
+        let gate = Gate::closed();
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(CountingDispatcher {
+            inner: ThreadDispatcher {
+                done: Arc::new(std::sync::Mutex::new(done_tx)),
+            },
+            adopts: std::sync::atomic::AtomicUsize::new(0),
+            dispatches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher.clone(), channel.clone())
+            .with_auto_background(true)
+            .with_queued_prompts(queue.clone())
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(600),
+                hint: None,
+            });
+        let spec = SubagentSpec {
+            description: "find the bug".into(),
+            prompt: "look at src/".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(runner.spawn(spec));
+        assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+
+        queue.enqueue(crate::QueuedPrompt::team_inbox("peer: the lexer moved"));
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
+            "a team-inbox prompt must not detach the spawn"
+        );
+        queue.enqueue(crate::QueuedPrompt::schedule("scheduled: re-read the log"));
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
+            "a schedule prompt must not detach the spawn"
+        );
+        assert_eq!(
+            dispatcher.adopts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no detach without an operator prompt"
+        );
+
+        // And the control: an OPERATOR prompt on the same queue does detach, so the two arms above
+        // are not a queue that simply never fires.
+        queue.enqueue(crate::QueuedPrompt::operator("stop now"));
+        let out = match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(out) => out,
+            std::task::Poll::Pending => panic!("an operator prompt still detaches"),
+        };
+        assert!(out.content.contains(crate::promotion::PROMOTED_MARKER));
+    }
+
+    /// Counts its own wakes, so a test can prove WHICH wait a prompt woke.
+    struct CountingWaker(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl CountingWaker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(std::sync::atomic::AtomicUsize::new(0)))
+        }
+        fn count(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn waker(self: &Arc<Self>) -> std::task::Waker {
+            std::task::Waker::from(Arc::clone(self))
+        }
+    }
+
+    /// #797 review: a prompt typed while the model was still PRODUCING the `Agent` call is already
+    /// in the queue when the spawn starts. The fold marks on delivery, not on enqueue, so it is
+    /// undelivered and must preempt at once — the exact case a baseline snapshot missed.
+    #[tokio::test]
+    async fn an_operator_prompt_queued_before_the_spawn_still_preempts() {
+        let gate = Gate::closed();
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(CountingDispatcher {
+            inner: ThreadDispatcher {
+                done: Arc::new(std::sync::Mutex::new(done_tx)),
+            },
+            adopts: std::sync::atomic::AtomicUsize::new(0),
+            dispatches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher.clone(), channel)
+            .with_auto_background(true)
+            .with_queued_prompts(queue.clone())
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(600),
+                hint: None,
+            });
+        let spec = SubagentSpec {
+            description: "find the bug".into(),
+            prompt: "look at src/".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+
+        // The operator typed BEFORE the spawn existed, and nothing folded it yet.
+        queue.enqueue(crate::QueuedPrompt::operator("stop before you start"));
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(runner.spawn(spec));
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(out) => {
+                assert!(out.content.contains(crate::promotion::PROMOTED_MARKER));
+            }
+            std::task::Poll::Pending => {
+                panic!("a prompt queued before the spawn must detach it")
+            }
+        }
+    }
+
+    /// #797 review: a prompt the turn had already FOLDED is marked delivered and stays queued until
+    /// the turn settles. It must not detach a spawn that was never going to see it.
+    #[tokio::test]
+    async fn an_operator_prompt_already_folded_does_not_preempt() {
+        let gate = Gate::closed();
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(CountingDispatcher {
+            inner: ThreadDispatcher {
+                done: Arc::new(std::sync::Mutex::new(done_tx)),
+            },
+            adopts: std::sync::atomic::AtomicUsize::new(0),
+            dispatches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher.clone(), channel)
+            .with_auto_background(true)
+            .with_queued_prompts(queue.clone())
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(600),
+                hint: None,
+            });
+        let spec = SubagentSpec {
+            description: "find the bug".into(),
+            prompt: "look at src/".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+
+        // The round folded it into the model's context before the spawn.
+        queue.enqueue(crate::QueuedPrompt::operator("already given to the model"));
+        queue.mark_delivered("already given to the model");
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(runner.spawn(spec));
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
+            "a prompt already delivered must not detach the spawn"
+        );
+        assert_eq!(
+            dispatcher.adopts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing was preempted"
+        );
+    }
+
+    /// #921: an operator prompt the **child** already folded still detaches.
+    ///
+    /// The watch is polled AFTER the child runs, so a child that reached a tool round has already
+    /// taken the words and marked them -- with its OWN id. The arm used to ask "no agent has
+    /// delivered it", which that mark satisfies, so the lead went on sitting in the `Agent` call
+    /// with the operator's message in front of a model that had already seen it. The question is
+    /// whether the LEAD is done waiting, so another owner's mark must not relieve it.
+    #[tokio::test]
+    async fn an_operator_prompt_a_child_folded_still_preempts() {
+        let gate = Gate::closed();
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(CountingDispatcher {
+            inner: ThreadDispatcher {
+                done: Arc::new(std::sync::Mutex::new(done_tx)),
+            },
+            adopts: std::sync::atomic::AtomicUsize::new(0),
+            dispatches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher.clone(), channel)
+            .with_auto_background(true)
+            .with_queued_prompts(queue.clone())
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(600),
+                hint: None,
+            });
+        let spec = SubagentSpec {
+            description: "find the bug".into(),
+            prompt: "look at src/".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+
+        // The child reached a tool round and folded it, marking it under its own id -- NOT the
+        // lead's. The lead itself still has not seen it.
+        queue.enqueue(crate::QueuedPrompt::operator(
+            "stop and report what you have",
+        ));
+        queue.mark_delivered_by("child-7", "stop and report what you have");
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(runner.spawn(spec));
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut cx).is_ready(),
+            "a prompt a CHILD folded must still detach: the lead is the one waiting"
+        );
+    }
+
+    /// #797 review: a queued SLASH COMMAND is skipped by the fold and waits unmarked for its own
+    /// turn, so its absence of a mark must not detach every later spawn.
+    #[tokio::test]
+    async fn a_queued_slash_command_does_not_preempt() {
+        let gate = Gate::closed();
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(CountingDispatcher {
+            inner: ThreadDispatcher {
+                done: Arc::new(std::sync::Mutex::new(done_tx)),
+            },
+            adopts: std::sync::atomic::AtomicUsize::new(0),
+            dispatches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let factory = {
+            let gate = Arc::clone(&gate);
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(GatedProvider {
+                        gate: Arc::clone(&gate),
+                        text: "child report: found it".into(),
+                    }),
+                    crate::AgentConfig::default(),
+                )
+            }
+        };
+        let runner = SubagentRunner::new(factory)
+            .with_background(dispatcher.clone(), channel)
+            .with_auto_background(true)
+            .with_queued_prompts(queue.clone())
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(600),
+                hint: None,
+            });
+        let spec = SubagentSpec {
+            description: "find the bug".into(),
+            prompt: "look at src/".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(runner.spawn(spec));
+        assert!(std::future::Future::poll(fut.as_mut(), &mut cx).is_pending());
+
+        queue.enqueue(crate::QueuedPrompt::command("/model opus"));
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut cx).is_pending(),
+            "a queued slash command must not detach the spawn"
+        );
+
+        // Control: real operator words on the same queue do detach.
+        queue.enqueue(crate::QueuedPrompt::operator("actually, stop"));
+        assert!(
+            std::future::Future::poll(fut.as_mut(), &mut cx).is_ready(),
+            "an operator prompt still detaches"
+        );
+    }
+
+    /// #797 review: one queue carries every armed wait — the lead's graph-pool yield and each
+    /// foreground spawn's preempt — polled from different tasks. `PromptQueue.waker` used to be ONE
+    /// slot, so only the last registration woke and the other wait slept on. The two wakers here are
+    /// distinct on purpose: `Waker::noop()` is one value and `will_wake` would dedupe it to one.
+    #[tokio::test]
+    async fn one_operator_prompt_wakes_every_armed_wait() {
+        let gate = Gate::closed();
+        let queue = crate::PromptQueue::new();
+        let channel = NotificationChannel::new();
+        let (done_tx, _done_rx) = std::sync::mpsc::channel();
+        let dispatcher = Arc::new(CountingDispatcher {
+            inner: ThreadDispatcher {
+                done: Arc::new(std::sync::Mutex::new(done_tx)),
+            },
+            adopts: std::sync::atomic::AtomicUsize::new(0),
+            dispatches: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let runner = Arc::new(
+            SubagentRunner::new({
+                let gate = Arc::clone(&gate);
+                move |_spec: &SubagentSpec| {
+                    Agent::new(
+                        Box::new(GatedProvider {
+                            gate: Arc::clone(&gate),
+                            text: "child report: found it".into(),
+                        }),
+                        crate::AgentConfig::default(),
+                    )
+                }
+            })
+            .with_background(dispatcher.clone(), channel)
+            .with_auto_background(true)
+            .with_queued_prompts(queue.clone())
+            .with_promote_thresholds(crate::promotion::Thresholds {
+                promote: std::time::Duration::from_secs(600),
+                hint: None,
+            }),
+        );
+        let spec = || SubagentSpec {
+            description: "find the bug".into(),
+            prompt: "look at src/".into(),
+            subagent_type: None,
+            model: None,
+            run_in_background: false,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            write_set: None,
+        };
+
+        // Two armed waits, each registering its OWN waker.
+        let first = CountingWaker::new();
+        let second = CountingWaker::new();
+        let waker_first = first.waker();
+        let waker_second = second.waker();
+        let mut cx_first = std::task::Context::from_waker(&waker_first);
+        let mut cx_second = std::task::Context::from_waker(&waker_second);
+        let mut one = std::pin::pin!(runner.spawn(spec()));
+        let mut two = std::pin::pin!(runner.spawn(spec()));
+        assert!(std::future::Future::poll(one.as_mut(), &mut cx_first).is_pending());
+        assert!(std::future::Future::poll(two.as_mut(), &mut cx_second).is_pending());
+
+        queue.enqueue(crate::QueuedPrompt::operator("stop both"));
+
+        assert_eq!(
+            first.count(),
+            1,
+            "the EARLIER armed wait must be woken, not only the latest registration"
+        );
+        assert_eq!(second.count(), 1, "the later armed wait is woken too");
+        assert!(
+            std::future::Future::poll(one.as_mut(), &mut cx_first).is_ready(),
+            "the first spawn detaches"
+        );
+        assert!(
+            std::future::Future::poll(two.as_mut(), &mut cx_second).is_ready(),
+            "the second spawn detaches on the SAME prompt"
         );
     }
 

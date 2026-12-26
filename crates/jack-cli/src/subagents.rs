@@ -2093,7 +2093,8 @@ pub fn agent_tool_runner(
         // `SendMessage` reaches the lead through the one relay the session already runs.
         reports: channel.clone(),
         // #797: the session's queued-prompt channel, armed on every child (see the field docs).
-        prompts,
+        // Cloned, not moved: the runner below takes it again for the preempt watch.
+        prompts: prompts.clone(),
         // #674: unprimed — the catalogue is fetched at the first spawn that names a model.
         models: tokio::sync::OnceCell::new(),
     };
@@ -2105,7 +2106,13 @@ pub fn agent_tool_runner(
         // background channel like any `run_in_background` child, so the lead's turn continues. On
         // here and only here: the runner's default stays off, so an embedder or a test is never
         // silently handed a child it did not ask to lose.
-        .with_auto_background(true);
+        .with_auto_background(true)
+        // #797: the session's queued-prompt channel, so an operator message typed during this call
+        // PREEMPTS the wait instead of sitting queued behind a 2 h foreground helper. Detach and
+        // report are already wired above; this only adds the second trigger. A peer, team or
+        // schedule prompt does not count — only the operator's own words — so the queue is filtered
+        // by origin at the race, not here.
+        .with_queued_prompts(prompts.clone());
     if let Some(spawned) = spawned {
         spawner = spawner.with_spawned(spawned);
     }

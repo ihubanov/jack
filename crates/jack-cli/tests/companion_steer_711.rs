@@ -131,7 +131,12 @@ const NOTE_MARK: &str = "[companion] ";
 const ANSWER: &str = "ANSWER-711-S3: the calibrate step is done.";
 
 /// How long any single `jack` run may take before the test fails loudly.
-const RUN_DEADLINE: Duration = Duration::from_secs(180);
+///
+/// #921: raised from 180 s. The S4 arms genuinely sleep now that `# jack:allow-shell` gets the
+/// commands past the #868 redirect guard: the child's third probe runs 150 s and the lead's
+/// hand-over lands at 120 s, so a 180 s deadline left under 30 s for the rest of the turn and
+/// would have cut the control arm rather than measured it.
+const RUN_DEADLINE: Duration = Duration::from_secs(300);
 
 // --------------------------------------------------------------------------------------------
 // The scripted model gateway
@@ -393,12 +398,51 @@ impl Script {
             },
             // Identical, with one `Bash` request between the child finishing and the answer, so the
             // queued interrupt has a successor request to ride.
+            //
+            // #921: that request must still be IN FLIGHT when the child's third failure lands. The
+            // failure is at ~150 s, past the 120 s hand-over, so a 60 s call issued at the hand-over
+            // is still running when it arrives. With the old instant `echo ok` the lead had already
+            // answered by then — that is the FENCE condition, not the control's.
             Self::ChildGoingNowherePastTheFence => match i {
                 0 => spawn_child("toolu-s4-kidpast-0"),
                 1 => tool_use_turn(
                     "toolu-s4-kidpast-1",
                     "Bash",
-                    &serde_json::json!({ "command": PLAIN_OK, "description": "check the rig" }),
+                    &serde_json::json!({
+                        // `# jack:allow-shell` is load-bearing: without it #868's redirect guard
+                        // refuses the minute-long foreground sleep, converts the call to a watcher
+                        // and ends the turn under `--print` — so nothing is in flight and the
+                        // control never reaches its answer (measured: 0.96 s, empty stdout).
+                        //
+                        // `timeout` is load-bearing for a different reason: an UNNAMED-timeout call
+                        // takes #916's 15 s foreground wait budget and is handed to the background
+                        // shells there (bash.rs `timeout_at_default`), so the call was over at 15 s
+                        // while the child's third failure does not land until 150 s — nothing was
+                        // ever in flight (measured: `duration_ms=15026`, interrupts=0). Naming a
+                        // timeout is production's own way of saying this command is slow, and it
+                        // leaves the call in the foreground for its whole length.
+                        "command": "sleep 60; echo ok  # jack:allow-shell",
+                        "timeout": 200_000,
+                        "description": "check the rig",
+                    }),
+                ),
+                // The request that REMAINS — the whole difference from the fence arm. The
+                // escalation is judged on the tool result, and a request is assembled from that
+                // same round BEFORE the judgement lands (`SteerDesk::roll_back_interrupt`), so an
+                // interrupt judged at the last tool result is queued after its own request is
+                // already built and the answer fence takes it back. One further call is that
+                // request: the interrupt rides the assembly it replaces, the reply is a tool call,
+                // so the take commits instead of being retracted (measured: without it the arm
+                // reads `interrupts=0 suppressed=1 rolled_back reason=the_final_answer`).
+                2 => tool_use_turn(
+                    "toolu-s4-kidpast-2",
+                    "Bash",
+                    &serde_json::json!({
+                        // A SUCCESS, so nothing new fires here: T1/T4 already fired on the child's
+                        // third failure and this call must not re-open them.
+                        "command": "echo ok",
+                        "description": "confirm the rig",
+                    }),
                 ),
                 _ => text_turn(ANSWER),
             },
@@ -466,13 +510,45 @@ impl Script {
     /// other arm's. The distinct descriptions keep the calls visibly different while the command —
     /// the failing one — stays identical.
     fn child_turn(self, i: usize) -> String {
+        // #921: both child arms fail FAST, then the THIRD failure comes only AFTER the hand-over
+        // budget.
+        //
+        // Three things are load-bearing here and none is cosmetic.
+        //
+        // 1. Each failure carries a DISTINCT command. Three byte-identical `Bash` calls are each
+        //    held 60 s by the tool's own unchanged-output poll (#816), so with a shared command the
+        //    child's third failure landed at 120.4 s — a tenth of a second AFTER the 120 s hand-over
+        //    — and both arms then measured that coincidence instead of the seam they name.
+        // 2. Failures 1 and 2 are quick, so they are judged while the child is still FOREGROUND.
+        //    That is the "before" half of (b): the companion sees a child on the lead's own stack.
+        // 3. The THIRD failure is itself the long call (`sleep 128` then exit 1), so it crosses the
+        //    budget and reports AFTER the run has been handed over and is polling on its own thread
+        //    — the "after" half of (b). It must FAIL, not succeed: a success resets T4's streak, so
+        //    a plain `sleep` would leave the child at two failures and never fire at all. The child
+        //    is also still live at the budget, so a real adoption happens instead of the run merely
+        //    finishing in the foreground.
         match i {
-            0..=2 => tool_use_turn(
+            0 | 1 => tool_use_turn(
                 &format!("toolu-s4-kid-c{i}"),
                 "Bash",
                 &serde_json::json!({
-                    "command": ALWAYS_FAIL,
+                    "command": format!("echo 'probe {} found nothing' >&2; exit 1", i + 1),
                     "description": format!("probe attempt {}", i + 1),
+                }),
+            ),
+            2 => tool_use_turn(
+                "toolu-s4-kid-c2",
+                "Bash",
+                &serde_json::json!({
+                    // 150 s, past the 120 s hand-over. `timeout_ms` is explicit because the tool's
+                    // default bound is 120 s: without it the call would be killed at exactly the
+                    // budget and the margin to the fence would be two seconds, not thirty.
+                    // `# jack:allow-shell` for the same reason as the lead's call below: #868
+                    // otherwise refuses it and the probe returns instantly, so nothing is carried
+                    // past the hand-over at all.
+                    "command": "sleep 150; echo 'probe 3 found nothing' >&2; exit 1  # jack:allow-shell",
+                    "description": "probe attempt 3, after the rig comes up",
+                    "timeout": 200_000,
                 }),
             ),
             _ => text_turn(CHILD_ANSWER),
@@ -675,6 +751,8 @@ fn session_id_for(label: &str) -> &'static str {
         "s4_kidpast" => "71153016-0000-4000-8000-000000000016",
         "t2_reread" => "71153017-0000-4000-8000-000000000017",
         "t2_after_write" => "71153018-0000-4000-8000-000000000018",
+        "s4_kidreport" => "71153019-0000-4000-8000-000000000019",
+        "s4_kidboth" => "71153020-0000-4000-8000-000000000020",
         other => panic!("arm {other} has no session id"),
     }
 }
@@ -1713,6 +1791,7 @@ fn s4_the_child_condition_interrupts_when_a_request_remains() {
         Some("1"),
     );
     report("S4 child past fence", ran.counts);
+    eprintln!("--- S4 LOG ---\n{}", ran.log);
 
     assert!(
         ran.stdout.contains(ANSWER),
@@ -1752,4 +1831,143 @@ fn s4_arms_without_s3_and_still_escalates() {
     report("S4 int-only", ran.counts);
 
     assert_escalated("s4_int_only", &ran);
+}
+
+#[test]
+fn s4_a_handed_over_childs_report_reaches_the_lead() {
+    // Brief question (a), and the one that is a product behaviour rather than a fence rule.
+    //
+    // `-p` has no later user turn: the process either waits for the child it adopted, or it leaves
+    // and the child's work is lost with nothing to relay it. Before the hand-off existed the lead
+    // waited in place by accident, so a report could never be dropped. Now that the hand-off really
+    // fires (the child is adopted while its third probe is still running), whether the report comes
+    // BACK has to be its own claim rather than a side effect.
+    //
+    // The observable is the wire, not the trace: the fold puts the child's report into a message,
+    // so its text in ANY request body means a turn was assembled after the report arrived. A run
+    // that parks and then exits carries zero.
+    let ran = run_arm_s4(
+        "s4_kidreport",
+        Script::ChildGoingNowhere,
+        Some("1"),
+        Some("1"),
+    );
+    report("S4 child report", ran.counts);
+    eprintln!("--- S4 LOG ---\n{}", ran.log);
+
+    // The child finished and went nowhere — the precondition that makes it worth reporting.
+    assert!(
+        child_failures(&ran.log) >= 3,
+        "the child never failed three times, so there was no report to lose.\ncounts: {}\n\
+         companion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+    // It really left the lead's turn, so this is the handed-over case and not a foreground finish.
+    assert!(
+        ran.log.contains(" adopted"),
+        "the child was never adopted, so nothing was handed over and the delivery below is the \
+         ordinary foreground path.\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
+    // The claim: the report reached the lead. `-p` must not leave without it.
+    let carried = ran
+        .bodies
+        .iter()
+        .filter(|b| b.contains(CHILD_ANSWER))
+        .count();
+    assert!(
+        carried >= 1,
+        "the adopted child's report never reached a request. With `-p` there is no later user turn, \
+         so the run parked, the report deposited and the process exited: the child's work is lost.\n\
+         bodies: {}\ncompanion log:\n{}",
+        ran.bodies.len(),
+        companion_tail(&ran.log)
+    );
+    // ...and the lead's own answer is still the one the user gets.
+    assert!(
+        ran.stdout.contains(ANSWER),
+        "the run ended without the lead's answer.\ncounts: {}\nstdout:\n{}",
+        ran.counts,
+        ran.stdout
+    );
+}
+
+#[test]
+fn s4_the_companion_judges_a_child_both_before_and_after_adoption() {
+    // Brief question (b), asked as its own row because it is a property of the STAGE and not of
+    // either fence arm: a child that moves to its own thread must stay visible to the companion.
+    //
+    // Before #921 a child shared the lead's stack, so "visible" was free — the tap saw every call
+    // because there was nowhere else for them to be. Now the child polls off that thread, and the
+    // question is whether the tap still reaches it on both sides of the hand-over. A tap wired to
+    // the lead's own poll would go blind at the seam and the child would fail silently: exactly the
+    // failure that makes a hand-off worse than waiting.
+    //
+    // Measured by splitting the child's failures at the `adopted` line itself. The first two land
+    // while it is still foreground, the third only after it has left the lead's turn, so a tap that
+    // survives the seam shows BOTH halves.
+    //
+    // The script is the *past-the-fence* one on purpose: this row is about the stage working, not
+    // about the fence, and there the lead has already answered by the time the third failure lands —
+    // so the interrupt is taken and then correctly rolled back, and `interrupts` stays 0 for a
+    // reason of its own. Only with a request still in flight does the post-seam action COUNT, which
+    // is what "the companion can still interrupt it" has to be measured by.
+    let ran = run_arm_s4(
+        "s4_kidboth",
+        Script::ChildGoingNowherePastTheFence,
+        Some("1"),
+        Some("1"),
+    );
+    report("S4 child before+after", ran.counts);
+    eprintln!("--- S4 LOG ---\n{}", ran.log);
+
+    let seam = ran
+        .log
+        .lines()
+        .position(|l| l.contains(" adopted"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the child was never adopted, so there is no seam to judge either side of.\n\
+                 companion log:\n{}",
+                companion_tail(&ran.log)
+            )
+        });
+    let is_failure = |l: &str| l.contains("event=tool_result") && l.contains("is_error=true");
+    let before = ran.log.lines().take(seam).filter(|l| is_failure(l)).count();
+    let after = ran
+        .log
+        .lines()
+        .skip(seam + 1)
+        .filter(|l| is_failure(l))
+        .count();
+
+    // The "before" half: the companion saw the child while it still shared the lead's stack.
+    assert!(
+        before >= 2,
+        "the companion saw only {before} of the child's first two failures before the hand-over, \
+         so the tap was already blind while the child was on the lead's own stack.\n\
+         companion log:\n{}",
+        companion_tail(&ran.log)
+    );
+    // The "after" half — the real claim: the tap survived the child moving to its own thread.
+    assert!(
+        after >= 1,
+        "the companion saw nothing of the child AFTER adoption, so the tap is bound to the lead's \
+         own poll and goes blind at the seam — a child handed over would then die unobserved.\n\
+         companion log:\n{}",
+        companion_tail(&ran.log)
+    );
+    // Seen is not enough: the sightings still have to ACT. The third post-adoption failure is the
+    // one that completes a three-failure streak, so the interrupt firing proves the post-adoption
+    // side both judged and acted rather than merely logging.
+    assert_eq!(
+        ran.counts.interrupts,
+        1,
+        "the child was judged after adoption but the interrupt never fired, so the post-seam \
+         messages were counted and not acted on.\ncounts: {}\ncompanion log:\n{}",
+        ran.counts,
+        companion_tail(&ran.log)
+    );
 }
