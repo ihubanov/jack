@@ -186,9 +186,11 @@ impl Tool for Write {
         // #680: the session made this file, so reading it back is not a boundary crossing.
         crate::ledger::record_created(&self.created, std::slice::from_ref(&path));
 
+        // #939: advisory only, so it is appended AFTER the write has landed and never refuses.
+        let hint = crate::edit::entity_hint(content, &original, &path).unwrap_or_default();
         if existed {
             Outcome::Ok {
-                content: format!("The file {file_path} has been updated successfully."),
+                content: format!("The file {file_path} has been updated successfully.{hint}"),
                 data: Some(json!({
                     "type": "update",
                     "filePath": file_path,

@@ -516,7 +516,7 @@ mod tests {
         ];
         let ledger = summary(&messages).unwrap();
         assert!(
-            ledger.contains("step 1: Bash `python3 - &lt;&lt;'PY' import json print(1) PY` → ok"),
+            ledger.contains("step 1: Bash `python3 - <<'PY' import json print(1) PY` → ok"),
             "{ledger}"
         );
     }
