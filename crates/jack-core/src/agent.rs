@@ -5131,6 +5131,12 @@ pub struct Agent {
     /// gaps every round it looks, so a second refusal would buy the identical verdict; the latch is
     /// what makes it one correction round rather than a loop.
     claims_refused: Mutex<bool>,
+    /// #820: when this run started, so a write claim can be judged against the file's own mtime —
+    /// a file that predates the run was not written by it. `None` until a run begins, and read as
+    /// "cannot say" (the call-log fallback) when it stays `None`.
+    claims_run_start: Mutex<Option<std::time::SystemTime>>,
+    /// #820: the run's working directory, which a relative write claim resolves against.
+    claims_cwd: Mutex<Option<std::path::PathBuf>>,
     /// #805: whether this run tags the figures in its final report — armed by
     /// [`Self::with_evidence_tag`]. `false` on every path that does not opt in, which is what keeps
     /// an unarmed run's accept return byte-identical.
@@ -5564,6 +5570,8 @@ impl Agent {
             last_done_or_continue: Arc::new(Mutex::new(None)),
             deliverables: None,
             claims_refused: Mutex::new(false),
+            claims_run_start: Mutex::new(None),
+            claims_cwd: Mutex::new(None),
             evidence_tag: false,
             untrusted_origin: Mutex::new(None),
             inherited_untrusted_origin: Mutex::new(None),
@@ -7020,6 +7028,13 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
         cancel: Option<CancelToken>,
     ) -> Result<RunResult, ProviderError> {
+        // #820: the claim check reads the disk against WHEN THIS RUN BEGAN, so the stamp and the
+        // session directory are taken here, once, at the only point every path funnels through. The
+        // latch is cleared with them, or a second run in the same session would never be checked.
+        // The cwd is the process's, read once — a claim is spelled the way the shell would see it.
+        *self.claims_run_start.lock_ok() = Some(std::time::SystemTime::now());
+        *self.claims_cwd.lock_ok() = std::env::current_dir().ok();
+        *self.claims_refused.lock_ok() = false;
         let ran = self.run_with_impl(messages, observer, cancel).await;
         // #169 §3.5 / **E6**: one answer clears the silent streak. Done here, on the returned
         // transcript, so a single seam covers every way a turn can conclude well (a text answer, a
@@ -18466,7 +18481,21 @@ impl Agent {
         // settles a claim made at its end, and the wider window is the direction that avoids refusing
         // work that really was done.
         if !*self.claims_refused.lock_ok() {
-            let gaps = crate::claims::gaps(&self.last_assistant_text(messages), used);
+            // The disk settles a write claim when it can be asked, so the check needs WHICH directory
+            // the claim resolves against and WHEN the run began. Both were stamped at the run's
+            // start; a missing stamp falls back to "now" and the process directory, which keeps a
+            // caller that never went through the run seam on the call-log arm rather than silent.
+            let clock = crate::claims::RunClock {
+                cwd: self
+                    .claims_cwd
+                    .lock_ok()
+                    .clone()
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| std::path::PathBuf::from(".")),
+                started: (*self.claims_run_start.lock_ok())
+                    .unwrap_or_else(std::time::SystemTime::now),
+            };
+            let gaps = crate::claims::gaps(&self.last_assistant_text(messages), used, &clock);
             if !gaps.is_empty() {
                 *self.claims_refused.lock_ok() = true;
                 let reason = crate::claims::refusal(&gaps);

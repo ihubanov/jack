@@ -374,6 +374,10 @@
           "path": "crates/jack-tools/src/websearch.rs"
         },
         {
+          "name": "JACK_CLAIMS_DISK_OFF",
+          "path": "crates/jack-core/src/claims.rs"
+        },
+        {
           "name": "JACK_CLIPBOARD_FAIL",
           "path": "crates/jack-tui/src/tui.rs"
         },
