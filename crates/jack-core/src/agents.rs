@@ -4648,6 +4648,31 @@ impl<S: SubagentSpawner> AgentToolRunner<S> {
 impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         if tool == AGENT_TOOL_NAME {
+            // **#942 (2)**: while the operator's stop holds, the lead starts no helper either.
+            // Gating only the pool left the lead free to `Agent` its way around the key — the log
+            // shows two fresh helpers running the very commands that were just stopped. Same one
+            // #932 state as the pool gate: a stop in force, and not yet liftable because no newer
+            // operator message has been read. Reading one releases it, and so does the plan act
+            // (which lifts `stopped_at` outright, making this arm vanish).
+            if jack_graph::workers::pool_is_stopped() && !jack_graph::workers::pool_may_lift_stop()
+            {
+                jack_provider::debug::log("gate942: agent refused, stop in force");
+                return ToolOutput {
+                    harness_authored: false,
+                    floor_refused: false,
+                    guard_refused: false,
+                    content:
+                        "Not started: the operator stopped the helpers with ctrl+k and no newer \
+                         message has been read yet. Say what you would send, and end the turn — a \
+                         new operator message (or a plan act once one is read) lifts the stop. The \
+                         stopped rows are not your responsibility until then."
+                            .to_string(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: true,
+                    outcome: None,
+                };
+            }
             return match SubagentSpec::from_input(input) {
                 Ok(spec) => match read_only_dispatch_refusal(&spec) {
                     // #601: refuse rather than spend minutes producing a plan nobody wanted.
