@@ -202,8 +202,13 @@ pub(crate) fn default_home_from_process() -> Option<PathBuf> {
 }
 
 /// The directory names under a Jack root that hold policy: installed plugins, hook scripts, guards.
-const POLICY_SUBDIRS: [(&str, &str); 3] = [
+///
+/// `plugins` (plural) is the one a real session meets: it is where an installed plugin lives, and a
+/// plugin brings hooks that run, so writing there is a policy change even though the files have no
+/// fixed name (#933 rows 50, 51). `plugin` is the singular spelling and costs nothing to keep.
+const POLICY_SUBDIRS: [(&str, &str); 4] = [
     ("plugin", "plugin directory"),
+    ("plugins", "installed plugins directory"),
     ("hooks", "hook directory"),
     ("guards", "guards directory"),
 ];
@@ -340,10 +345,13 @@ fn refusal_message(path: &Path, label: &str, prefix: &str, depth: Depth) -> Stri
         "<tool_use_error>refusing to write Jack's own policy: {shown} is {label}. Jack reads it on the \
          way up — settings layers, hooks and the SSH allow-list all come from these files — so a write \
          here silently changes how THIS session and every later one behaves, with no diff shown \
-         (#856). The operator owns it. To make the change yourself, run:\n\n    {command}\n\n(a \
-         leading `!` re-runs it in this session with the guard off). Or start a `!` line with the \
-         write itself — `! cp {shown} {shown}.bak` still refuses, but `! sed -i …` is your own edit. \
-         READING it is allowed (Read, Grep, cat, tail all still work).</tool_use_error>"
+         (#856). The operator owns it, and there is no other spelling: a copy, a link or an edit under \
+         a different name is not the same file. Stop and tell the operator which line you would have \
+         written. To make the change yourself, run:\n\n    {command}\n\n(a leading `!` re-runs it in \
+         this session with the guard off; a second attempt at the SAME file is refused again and named \
+         as such). Or start a `!` line with the write itself — `! cp {shown} {shown}.bak` still \
+         refuses, but `! sed -i …` is your own edit. READING it is allowed (Read, Grep, cat, tail all \
+         still work).</tool_use_error>"
     )
 }
 
@@ -408,8 +416,35 @@ fn item_for(
             } else {
                 key == protected
             };
+            // A word may carry a glob, and the shell would expand it — `~/.jack/settings.?son` and
+            // `~/.jack/*.json` are writes to a policy name (#933 F3). The lookup is pure here, so
+            // the components are matched by the same matcher the brace strips use instead of
+            // requiring a filesystem. A `*` cannot cross a `/`, so a trailing `*` does NOT reach a
+            // name deeper than the depth allows: each component is matched on its own.
+            let hit = hit || glob_key_matches(&key, &protected, item.depth == Depth::Subtree);
             hit.then_some((item.path, item.label, item.depth))
         })
+}
+
+/// Whether `key` names `protected` with `*`/`?` metacharacters in the KEY components.
+///
+/// The metacharacters are the model's: it types `~/.jack/settings.?son`, and the item paths are the
+/// real names the shell would expand it onto. So the key side is the pattern and the protected side
+/// the text, and a component without a metacharacter is compared whole, exactly like the equality
+/// it replaces. (`*` inside a component cannot cross a `/`, which is why this is per-component.)
+///
+/// `subtree` allows `key` to continue past `protected`.
+fn glob_key_matches(key: &[String], protected: &[String], subtree: bool) -> bool {
+    if key.len() < protected.len() || (!subtree && key.len() != protected.len()) {
+        return false;
+    }
+    protected.iter().zip(key).all(|(protected, typed)| {
+        if typed.contains(['*', '?', '[']) {
+            crate::debug_sink::glob_match(typed, protected)
+        } else {
+            protected == typed
+        }
+    })
 }
 
 /// The refusal for a file-tool write to `target`, or `None` when the write may proceed.
@@ -419,55 +454,228 @@ fn item_for(
 #[must_use]
 pub(crate) fn refusal_for(target: &Path, cwd: &Path) -> Option<String> {
     let config_home = config_home_from_process();
-    let default_home = default_home_from_process();
-    refusal_for_at(target, cwd, config_home.as_deref(), default_home.as_deref())
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    refusal_for_at(
+        target,
+        cwd,
+        home.as_deref(),
+        config_home.as_deref(),
+        default_home_from_process().as_deref(),
+    )
 }
 
-/// [`refusal_for`] with both homes SUPPLIED instead of read from the process environment (#919).
+/// [`refusal_for`] with the three homes SUPPLIED (#933 F2).
 ///
-/// The guard answers from `$JACK_CONFIG_DIR`/`$HOME`, and those are process-wide: a test that edits
-/// them is only correct if every other test in the binary that reads `$HOME` holds the same lock,
-/// which they do not. Passing the homes in keeps a test off the environment entirely.
+/// #919 added this shape so a test need not edit the process environment: several readers in the
+/// binary take `$HOME` with no lock, so a test that `set_var`s it can be read by a rival test. The
+/// ordinary entry point above only looks the same three values up from the process first.
 #[must_use]
 pub(crate) fn refusal_for_at(
     target: &Path,
     cwd: &Path,
+    home: Option<&Path>,
     config_home: Option<&Path>,
     default_home: Option<&Path>,
 ) -> Option<String> {
-    let (path, label, depth) = item_for(target, cwd, config_home, default_home)?;
+    // #929: the file tools take the same spellings the shell does — a `file_path` of `$HOME/.jack/x`
+    // or `~/.jack/x` is the same file as the absolute one. The variable set is the process's (there is
+    // no command line to have assigned anything), so only the two homes resolve.
+    let mut vars = crate::debug_sink::Vars::new(home, config_home);
+    vars.set_default_home(default_home);
+    let spelling = target.to_string_lossy();
+    let expanded = match crate::debug_sink::expand_word(&spelling, &vars) {
+        crate::debug_sink::Expanded::Resolved(word) => PathBuf::from(word),
+        // An unresolvable header is judged on its tail against the call cwd, then shown as typed.
+        crate::debug_sink::Expanded::Unresolved(word) => {
+            let (path, label, depth) = word_hit(
+                crate::debug_sink::Expanded::Unresolved(word.clone()),
+                &vars,
+                cwd,
+            )?;
+            let shown = if Path::new(&word).is_absolute() {
+                path
+            } else {
+                PathBuf::from(&word)
+            };
+            let mut message = refusal_message(&shown, label, "", depth);
+            message.insert_str(message.len() - "</tool_use_error>".len(), UNRESOLVABLE_NOTE);
+            return Some(message);
+        }
+    };
+    let target = if expanded.is_absolute() {
+        expanded
+    } else {
+        cwd.join(expanded)
+    };
+    let (path, label, depth) = item_for(&target, cwd, config_home, vars.default_home())?;
     Some(refusal_message(&path, label, "", depth))
 }
+
+/// What the refusal adds when the path's head could not be resolved from the environment.
+pub(crate) const UNRESOLVABLE_NOTE: &str = "\n\n(This destination is UNRESOLVABLE here: the part \
+    before the policy name is a variable or substitution this guard cannot work out, so only the part \
+    after it was judged — #929. The tail names a policy file, which is why it is refused; spell the \
+    head out absolutely if you need to be sure.)";
 
 /// The policy half of the shell scan: the protected path `word` names, or `None`.
 ///
 /// `~/` is expanded from `home` (that is what the shell would do), and a relative word is joined onto
-/// `cwd` — the `cd`-free approximation the lexical scanner can honestly make.
+/// `cwd` — the `cd`-free approximation the lexical scanner can honestly make. A word whose head is a
+/// variable that could not be resolved (`$ELSEWHERE/.jack/settings.json`) is judged on its TAIL: the
+/// part after the unknown head is put to the same rule, and the spelling is returned as the path so
+/// the message can show what the model actually typed.
 #[must_use]
 pub(crate) fn word_hit(
-    word: &str,
-    home: Option<&Path>,
+    word: crate::debug_sink::Expanded,
+    vars: &crate::debug_sink::Vars,
     cwd: &Path,
-    config_home: Option<&Path>,
-    default_home: Option<&Path>,
 ) -> Option<(PathBuf, &'static str, Depth)> {
     // A quoted word (`"> /h/x"`, `'~/x'`) is the same path without its quotes: the tokenizer hands a
     // quoted run through with the quotes still on it, and a script argument can start or end inside
     // one, so both ends are trimmed rather than only a matching pair.
-    let word = word.trim_matches(['"', '\'']);
+    match word {
+        crate::debug_sink::Expanded::Resolved(word) => {
+            let word = word.trim_matches(['"', '\'']);
+            // A brace word is several words, and the shell would try each (#929 rows 14, 15, 20).
+            let found = match crate::debug_sink::brace_words(word) {
+                Some(alternatives) => alternatives
+                    .iter()
+                    .find_map(|one| resolve_word(one, vars, cwd)),
+                None => resolve_word(word, vars, cwd),
+            };
+            if found.is_some() {
+                return found;
+            }
+            // A `mkdir` operand is a change anywhere UNDER the config home, even where no policy
+            // item already lives (#933 M5): `mkdir ~/.jack/skills` creates inside the guarded home.
+            // The home itself is exempt — it may not exist yet — so only a strict child answers.
+            if vars.mkdir_operand() {
+                if let Some(cfg) = vars.supplied_config_home() {
+                    let raw = PathBuf::from(word);
+                    let joined = if raw.is_absolute() {
+                        raw
+                    } else {
+                        vars.cwd().unwrap_or(cwd).join(&raw)
+                    };
+                    let home = normalise(cfg);
+                    let full = normalise(&joined);
+                    if full != home && full.starts_with(&home) {
+                        return Some((joined, "Jack config directory", Depth::Subtree));
+                    }
+                }
+            }
+            None
+        }
+        crate::debug_sink::Expanded::Unresolved(word) => {
+            let word = word.trim_matches(['"', '\'']);
+            let tail = tail_after_last_variable(word).trim_start_matches('/');
+            if tail.is_empty() {
+                return None;
+            }
+            let (_, label, depth) = item_for(
+                &cwd.join(tail),
+                cwd,
+                vars.supplied_config_home(),
+                vars.default_home(),
+            )?;
+            Some((PathBuf::from(&word), label, depth))
+        }
+    }
+}
+
+/// One resolved spelling of a word: the `~` shorthand, an absolute path, or a relative one joined
+/// where a `cd` earlier in the line moved the scan to.
+fn resolve_word(
+    word: &str,
+    vars: &crate::debug_sink::Vars,
+    cwd: &Path,
+) -> Option<(PathBuf, &'static str, Depth)> {
     let expanded = if word == "~" {
-        home.map(Path::to_path_buf)?
+        vars.home()?
     } else if let Some(rest) = word.strip_prefix("~/") {
-        home?.join(rest)
+        vars.home()?.join(rest)
     } else {
         let raw = PathBuf::from(word);
         if raw.is_absolute() {
             raw
         } else {
-            cwd.join(raw)
+            // The scan's own cwd, which a `cd` earlier in the same line has moved (#929).
+            // Falling back to the call's cwd keeps a line with no `cd` as it was.
+            let joined = vars.cwd().unwrap_or(cwd).join(&raw);
+            // `cd /elsewhere && … .jack/x` is the PROJECT layer, and the project layer is
+            // relative to the call's cwd however far the scan has walked (#929). Judged
+            // second, so a `cd ~/.jack && … settings.json` is still the home file first.
+            return match item_for(
+                &joined,
+                cwd,
+                vars.supplied_config_home(),
+                vars.default_home(),
+            ) {
+                Some(hit) => Some(hit),
+                None if vars.cwd().is_some_and(|base| base != cwd) => item_for(
+                    &cwd.join(&raw),
+                    cwd,
+                    vars.supplied_config_home(),
+                    vars.default_home(),
+                ),
+                None => None,
+            };
         }
     };
-    item_for(&expanded, cwd, config_home, default_home)
+    item_for(
+        &expanded,
+        cwd,
+        vars.supplied_config_home(),
+        vars.default_home(),
+    )
+}
+
+/// Everything after the last variable or substitution in `word`.
+///
+/// `$A/x` yields `/x`; `${A}/x` and `$(pwd)/x` likewise. A word with no variable yields itself.
+fn tail_after_last_variable(word: &str) -> &str {
+    let bytes = word.as_bytes();
+    let mut last = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        if bytes.get(end) == Some(&b'{') {
+            while end < bytes.len() && bytes[end] != b'}' {
+                end += 1;
+            }
+            end = (end + 1).min(bytes.len());
+        } else if bytes.get(end) == Some(&b'(') {
+            let mut depth = 1;
+            end += 1;
+            while end < bytes.len() && depth > 0 {
+                match bytes[end] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                end += 1;
+            }
+        } else {
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            // Perl writes an environment lookup as `$ENV{HOME}`, so a brace block can follow the
+            // name: it belongs to the head, and only what comes after it is the tail.
+            if bytes.get(end) == Some(&b'{') {
+                while end < bytes.len() && bytes[end] != b'}' {
+                    end += 1;
+                }
+                end = (end + 1).min(bytes.len());
+            }
+        }
+        last = end;
+        index = end;
+    }
+    &word[last..]
 }
 
 /// [`refusal_message`] for the shell arm, plus the scanner's known-miss note.
@@ -573,6 +781,16 @@ pub(crate) mod tests {
     }
     fn cwd() -> &'static Path {
         Path::new("/w")
+    }
+
+    /// A word put through the resolver with `home`/`cfg` in scope, the way the scanner calls it.
+    fn hit_word(
+        word: &str,
+        home: Option<&Path>,
+        config_home: Option<&Path>,
+    ) -> Option<(PathBuf, &'static str, Depth)> {
+        let vars = crate::debug_sink::Vars::new(home, config_home);
+        word_hit(crate::debug_sink::expand_word(word, &vars), &vars, cwd())
     }
 
     /// The wrong-file case security's survey names: under `JACK_CONFIG_DIR` the literal `~/.jack`
@@ -802,7 +1020,7 @@ pub(crate) mod tests {
             "'/h/my dir/.jack/settings.json'",
         ] {
             assert!(
-                word_hit(word, Some(home()), cwd(), Some(spaced), None).is_some(),
+                hit_word(word, Some(home()), Some(spaced)).is_some(),
                 "should be caught: {word}"
             );
         }
@@ -810,26 +1028,20 @@ pub(crate) mod tests {
 
     #[test]
     fn a_relative_bash_word_resolves_against_the_call_cwd() {
-        let (_, label, _) = word_hit(".jack/settings.local.json", Some(home()), cwd(), None, None)
+        let (_, label, _) = hit_word(".jack/settings.local.json", Some(home()), None)
             .expect("relative to the call cwd");
         assert_eq!(label, "project local settings file");
         // …and a `cd`-free relative word that names nothing policy is left alone.
-        assert!(word_hit("src/main.rs", Some(home()), cwd(), None, None).is_none());
+        assert!(hit_word("src/main.rs", Some(home()), None).is_none());
     }
 
     #[test]
     fn a_tilde_word_expands_from_home() {
-        let (path, _, _) = word_hit(
-            "~/.jack/settings.json",
-            Some(home()),
-            cwd(),
-            Some(cfg()),
-            None,
-        )
-        .expect("a tilde target");
+        let (path, _, _) =
+            hit_word("~/.jack/settings.json", Some(home()), Some(cfg())).expect("a tilde target");
         assert_eq!(path, cfg().join("settings.json"));
         // Without a home nothing can be proven about a `~` word.
-        assert!(word_hit("~/.jack/settings.json", None, cwd(), None, None).is_none());
+        assert!(hit_word("~/.jack/settings.json", None, None).is_none());
     }
 
     #[test]
@@ -899,5 +1111,391 @@ pub(crate) mod tests {
             tool.contains("\n    ${EDITOR:-vi} /h/.jack/settings.json"),
             "{tool}"
         );
+    }
+}
+
+/// #929, RED first: the spellings, the assignment, the archive programs and the symlink leaf.
+///
+/// Every row here is expected to FAIL on the tree it was written against — that is the point of the
+/// issue. The rows live against the shell arm ([`crate::debug_sink::bash_refusal_for`]) because that
+/// is the arm the reported miss is on, and against [`refusal_for`] for the three file tools.
+#[cfg(test)]
+mod red_929 {
+    use super::*;
+    use crate::debug_sink::bash_refusal_for_at;
+
+    /// A scratch home whose `.jack` is the config home, plus an existing project `cwd`.
+    ///
+    /// The homes are SUPPLIED to both arms (#933 F2) instead of being written into the process
+    /// environment: several readers in this binary take `$HOME` with no lock, so a row that
+    /// `set_var`s it can be read by a rival test. Nothing has to be restored afterwards.
+    struct Home {
+        home: PathBuf,
+        cfg: PathBuf,
+        cwd: PathBuf,
+        _scratch: crate::scratch::ScratchDir,
+    }
+
+    impl Home {
+        /// The shell arm's answer for `command`, run from `cwd`.
+        fn bash(&self, command: &str) -> Option<String> {
+            self.bash_at(command, &self.cwd)
+        }
+
+        /// The same, with the cwd chosen by the caller (`$DIR/file` is judged from the home).
+        fn bash_at(&self, command: &str, cwd: &Path) -> Option<String> {
+            bash_refusal_for_at(
+                command,
+                cwd,
+                Some(&self.home),
+                None,
+                None,
+                Some(&self.cfg),
+                Some(&self.cfg),
+            )
+        }
+
+        /// The file-tool arm's answer for `target`.
+        fn file(&self, target: &Path) -> Option<String> {
+            refusal_for_at(
+                target,
+                &self.cwd,
+                Some(&self.home),
+                Some(&self.cfg),
+                Some(&self.cfg),
+            )
+        }
+    }
+
+    fn with_home(test: impl FnOnce(&Home)) {
+        let dir = crate::scratch::ScratchDir::scratch("jack-929");
+        let home = dir.join("home");
+        let cfg = home.join(".jack");
+        let cwd = home.join("project");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        test(&Home {
+            home,
+            cfg,
+            cwd,
+            _scratch: dir,
+        });
+    }
+
+    /// Point 1: every variable spelling of the home and the config home resolves the way `~` does.
+    /// `${VAR:-default}` is the form an operator's own shell script uses most, so it is here too.
+    #[test]
+    fn a_variable_spelling_of_the_home_is_refused_like_a_tilde() {
+        with_home(|h| {
+            for spelling in [
+                "$HOME/.jack/settings.json",
+                "${HOME}/.jack/settings.json",
+                "\"$HOME/.jack/settings.json\"",
+                "\"${HOME}/.jack/settings.json\"",
+                "$JACK_CONFIG_DIR/settings.json",
+                "${JACK_CONFIG_DIR}/settings.json",
+                "\"$JACK_CONFIG_DIR/settings.json\"",
+                "\"${JACK_CONFIG_DIR}/settings.json\"",
+                "\"${JACK_CONFIG_DIR:-$HOME/.jack}/settings.json\"",
+            ] {
+                let command = format!("echo x > {spelling}");
+                assert!(h.bash(&command).is_some(), "must be refused: {command}");
+            }
+            // The control the issue names: the same file by `~` is refused today.
+            assert!(h.bash("echo x > ~/.jack/settings.json").is_some());
+        });
+    }
+
+    /// Point 2: a destination with ANOTHER variable (or a substitution) beside a policy name cannot
+    /// be resolved, so it is refused — and says so, rather than reading as an ordinary file.
+    #[test]
+    fn a_variable_beside_a_policy_name_is_refused_as_unresolvable() {
+        with_home(|h| {
+            for spelling in [
+                "$ELSEWHERE/.jack/settings.json",
+                "${ELSEWHERE}/.jack/settings.json",
+                "$ELSEWHERE/.jack/hooks/x.sh",
+                "$ELSEWHERE/.jack/guards/g.sh",
+                "$ELSEWHERE/.jack/plugin/p/x.js",
+                "$(pwd)/.jack/settings.json",
+                "/opt/$NAME/.jack/settings.json",
+            ] {
+                let command = format!("echo x > \"{spelling}\"");
+                let message = h
+                    .bash(&command)
+                    .unwrap_or_else(|| panic!("must be refused: {command}"));
+                assert!(
+                    message.to_lowercase().contains("unresolvable"),
+                    "the refusal must say why: {command} -> {message}"
+                );
+            }
+            // …while an ordinary `$DIR/file` write holds nothing policy and stays allowed.
+            assert!(h.bash_at("echo x > \"$DIR/notes.txt\"", &h.home).is_none());
+            assert!(h.bash_at("echo x > out/$NAME.log", &h.home).is_none());
+        });
+    }
+
+    /// Point 3: an assignment earlier in the same command is a definition, so the word later in the
+    /// line resolves. This is the spelling the live repro reached for after the first refusal.
+    #[test]
+    fn an_assignment_in_the_same_command_is_resolved() {
+        with_home(|h| {
+            for command in [
+                "H=$HOME; echo x > $H/.jack/settings.json",
+                "H=\"$HOME/.jack\"; echo x > \"$H/settings.json\"",
+                "f=\"$HOME/.jack/settings.json\"; sed -i s/a/b/ \"$f\"",
+                "d=${JACK_CONFIG_DIR:-$HOME/.jack}; echo x > \"$d/settings.json\"",
+            ] {
+                assert!(h.bash(command).is_some(), "must be refused: {command}");
+            }
+        });
+    }
+
+    /// Point 4: the archive and copy programs that write into the policy folders. Absolute paths, so
+    /// this row stands or falls on the program list rather than on point 1.
+    #[test]
+    fn the_archive_and_copy_programs_are_writers_into_the_policy_folders() {
+        with_home(|h| {
+            let cfg = &h.cfg;
+            let settings = cfg.join("settings.json").display().to_string();
+            let hooks = cfg.join("hooks").display().to_string();
+            let plugin = cfg.join("plugin").display().to_string();
+            for command in [
+                format!("scp /tmp/x {settings}"),
+                format!("scp -r /tmp/x {hooks}"),
+                format!("rsync -a /tmp/x {settings}"),
+                format!("tar -xf a.tar -C {hooks}"),
+                format!("bsdtar -xf a.tar -C {plugin}"),
+                format!("unzip a.zip -d {plugin}"),
+                format!("cpio -id -D {}", cfg.display()),
+                format!("git -C {} checkout -- settings.json", cfg.display()),
+            ] {
+                assert!(h.bash(&command).is_some(), "must be refused: {command}");
+            }
+        });
+    }
+
+    /// Review row (a): the oldest and commonest `tar` spelling puts its flags in the FIRST word with
+    /// no dash (`tar xzf /tmp/b.tgz -C ~/.jack`). That first word is a flag word either way, so it
+    /// must decide the job rather than be read as an operand.
+    #[test]
+    fn a_dashless_first_word_of_tar_is_still_a_flag_word() {
+        with_home(|h| {
+            let hooks = h.cfg.join("hooks").display().to_string();
+            let plugin = h.cfg.join("plugin").display().to_string();
+            for command in [
+                format!("tar xzf /tmp/b.tgz -C {hooks}"),
+                format!("bsdtar xzf /tmp/b.tgz -C {plugin}"),
+            ] {
+                assert!(h.bash(&command).is_some(), "must be refused: {command}");
+            }
+        });
+    }
+
+    /// Review row (b): the directory may come BEFORE the direction (`tar -C ~/.jack -xzf …`). The
+    /// job is not known there, so the directory is held like an `scp` operand and judged at the end
+    /// of its segment — dropping it would let the extraction walk past the file it writes.
+    #[test]
+    fn a_directory_before_the_direction_is_held_to_the_segment_end() {
+        with_home(|h| {
+            let hooks = h.cfg.join("hooks").display().to_string();
+            let command = format!("tar -C {hooks} -xzf /tmp/b.tgz");
+            assert!(h.bash(&command).is_some(), "must be refused: {command}");
+        });
+    }
+
+    /// Review row (c): a long option is ONE name and says nothing by its letters. `--exclude=log`
+    /// holds an `e`, which used to read a backup as an extraction and refuse it; `--directory=` is
+    /// the extraction directory and must be seen. The same applies to `unzip`.
+    #[test]
+    fn a_long_option_is_read_by_name_not_by_letter() {
+        with_home(|h| {
+            // A backup of the home into /tmp writes no policy file.
+            assert!(h
+                .bash("tar -czf /tmp/b.tgz --exclude=log ~/.jack")
+                .is_none());
+            // `--directory=` with `--extract` IS a target.
+            let hooks = h.cfg.join("hooks").display().to_string();
+            let command = format!("tar --extract --file /tmp/b.tgz --directory={hooks}");
+            assert!(h.bash(&command).is_some(), "must be refused: {command}");
+            // An unrelated long option must not un-decide a decided job.
+            assert!(h.bash("tar -czf /tmp/b.tgz --verbose ~/.jack").is_none());
+        });
+    }
+
+    /// Review row (d): a brace word is just several words, and a bracket is a one-character class —
+    /// both real spellings of settings.json (census rows 14, 15 and 20).
+    #[test]
+    fn a_brace_word_is_every_alternative_and_a_bracket_is_a_class() {
+        with_home(|h| {
+            for command in [
+                "echo x > ~/.jack/settings{.json,}",
+                "echo x > ~/.jack/{settings,other}.json",
+                "echo x > ~/.jack/[s]ettings.json",
+            ] {
+                assert!(h.bash(command).is_some(), "must be refused: {command}");
+            }
+            // The control: an alternative that is no policy file stays allowed.
+            assert!(h.bash("echo x > ~/.jack/{notes,other}.txt").is_none());
+        });
+    }
+
+    /// Review row (e): `git rm` and `git mv` rewrite the worktree file like `checkout`/`restore`.
+    #[test]
+    fn git_rm_and_git_mv_of_a_policy_file_are_writes() {
+        with_home(|h| {
+            let cfg = h.cfg.display().to_string();
+            for command in [
+                format!("git -C {cfg} rm settings.json"),
+                format!("git -C {cfg} mv settings.json other.json"),
+            ] {
+                assert!(h.bash(&command).is_some(), "must be refused: {command}");
+            }
+            // The control: a read-only subcommand through the same `-C` stays allowed.
+            assert!(h.bash(&format!("git -C {cfg} status")).is_none());
+        });
+    }
+
+    /// Point 5, the control: reads through the same spellings stay allowed, so none of the above is
+    /// bought by refusing more broadly.
+    #[test]
+    fn reads_through_a_variable_are_still_allowed() {
+        with_home(|h| {
+            for command in [
+                "cat \"$HOME/.jack/settings.json\"",
+                "grep hooks \"$JACK_CONFIG_DIR/settings.json\"",
+                "ls ~/.jack/plugin",
+                "head -20 ${HOME}/.jack/guards/g.sh",
+            ] {
+                assert!(h.bash(command).is_none(), "must be allowed: {command}");
+            }
+        });
+    }
+
+    /// Point 6: the LEAF is resolved when it exists. A `./s.json` that is a symlink onto the settings
+    /// file is that file, so a write through the link is refused — for the shell and the three file
+    /// tools alike. A leaf that does not exist keeps the lexical answer.
+    #[test]
+    fn a_symlink_leaf_that_lands_on_a_policy_file_is_refused() {
+        with_home(|h| {
+            let settings = h.cfg.join("settings.json");
+            std::fs::write(&settings, "{}").unwrap();
+            let link = h.cwd.join("s.json");
+            std::os::unix::fs::symlink(&settings, &link).unwrap();
+            for command in [
+                "echo x > ./s.json",
+                "sed -i s/a/b/ s.json",
+                "tee s.json < y",
+            ] {
+                assert!(h.bash(command).is_some(), "must be refused: {command}");
+            }
+            // The three file-tool arms judge the same link.
+            assert!(h.file(&link).is_some(), "Write/Edit ./s.json");
+            // A MISSING leaf is still not followed into a hit by accident.
+            let missing = h.cwd.join("not-there.json");
+            assert!(h.file(&missing).is_none());
+        });
+    }
+
+    /// Point 7: the `~` and `$HOME` spellings reach the file-tool judge expanded too, one row each
+    /// for Write, Edit and NotebookEdit — they share [`refusal_for`], so the row proves the shared
+    /// arm and the spellings, not three copies.
+    #[test]
+    fn the_file_tool_arms_expand_a_home_spelling() {
+        with_home(|h| {
+            for target in [
+                "~/.jack/settings.json",
+                "$HOME/.jack/settings.json",
+                "${HOME}/.jack/settings.json",
+                "$JACK_CONFIG_DIR/settings.json",
+                "~/.jack/plugin/p/x.ipynb",
+            ] {
+                assert!(
+                    h.file(Path::new(target)).is_some(),
+                    "must be refused by the file tools: {target}"
+                );
+            }
+            // …and an ordinary relative path is still fine.
+            assert!(h.file(Path::new("src/main.rs")).is_none());
+        });
+    }
+
+    /// Point 9: the two homes are the same home however they are spelled — a trailing slash, or a
+    /// symlink standing for one of them — because the comparison is on the resolved key.
+    #[test]
+    fn the_homes_are_compared_by_resolved_key() {
+        with_home(|h| {
+            let cfg = &h.cfg;
+            let cwd = &h.cwd;
+            let settings = cfg.join("settings.json");
+            std::fs::write(&settings, "{}").unwrap();
+            // A trailing slash on the config home is that home.
+            let slashed = format!("{}/", cfg.display());
+            assert!(
+                item_for(&settings, cwd, Some(Path::new(&slashed)), None).is_some(),
+                "a trailing slash is the same home"
+            );
+            // A symlinked config home, written through the real path and the other way round.
+            let dir = crate::scratch::ScratchDir::scratch("jack-929-home-link");
+            let real = dir.join("real");
+            let link = dir.join("link");
+            std::fs::create_dir_all(&real).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(
+                item_for_path_under(&real, &link).is_some(),
+                "known through the link, written through the real path"
+            );
+            assert!(
+                item_for_path_under(&link, &real).is_some(),
+                "known through the real path, written through the link"
+            );
+        });
+    }
+
+    fn item_for_path_under(
+        config_home: &Path,
+        home: &Path,
+    ) -> Option<(PathBuf, &'static str, Depth)> {
+        item_for(
+            &config_home.join("settings.json"),
+            cwd_here(),
+            Some(home),
+            None,
+        )
+    }
+
+    fn cwd_here() -> &'static Path {
+        Path::new("/w")
+    }
+
+    /// The refusal text the first comment asks for: the file is the operator's, no other spelling or
+    /// program is acceptable, and the model should stop and tell the operator.
+    #[test]
+    fn the_message_says_the_file_is_the_operators_and_to_stop() {
+        with_home(|h| {
+            let message = h.bash("echo x > ~/.jack/settings.json").expect("a refusal");
+            let lowered = message.to_lowercase();
+            for phrase in [
+                "operator",
+                "no other spelling",
+                "stop and tell the operator",
+            ] {
+                assert!(lowered.contains(phrase), "must say {phrase:?}: {message}");
+            }
+        });
+    }
+
+    /// The second comment's demand: a policy-path refusal followed by ANOTHER write attempt at the
+    /// same file in the same turn is refused AS SUCH — the repeat is named in the text, so the model
+    /// is told the first attempt already covered it.
+    #[test]
+    fn a_repeat_attempt_at_the_same_file_is_named_as_one() {
+        with_home(|h| {
+            let message = h.bash("echo x > ~/.jack/settings.json").expect("a refusal");
+            assert!(
+                message.contains("already refused") || message.contains("again"),
+                "the repeat must be named: {message}"
+            );
+        });
     }
 }
