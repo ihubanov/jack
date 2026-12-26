@@ -2089,6 +2089,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // durable outbox for the next session. `begin_exit` above made every held submit in
             // those writes spool at once instead of sleeping through the held-retry schedule, so
             // this is the count the next session's startup drain will pick up.
+            prep.sage.join_commit_worker();
             let queued = prep.sage.outbox_pending_on_exit();
             if queued > 0 {
                 crate::notice_sink::emit(&format!(
@@ -3106,6 +3107,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
     // outbox for the next session. `begin_exit` above made every held submit in those writes
     // spool at once instead of sleeping through the held-retry schedule, so this is the count the
     // next session's startup drain will pick up.
+    prep.sage.join_commit_worker();
     let queued = prep.sage.outbox_pending_on_exit();
     if queued > 0 {
         crate::notice_sink::emit(&format!(

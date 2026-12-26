@@ -9014,6 +9014,7 @@ pub async fn run_interactive(
     // waiting in the durable outbox for the next session. `begin_exit` above made every held submit
     // in those writes spool at once instead of sleeping through the held-retry schedule, so this is
     // the count the next session's startup drain will pick up.
+    sage_surface.join_commit_worker();
     let queued = sage_surface.outbox_pending_on_exit();
     if queued > 0 {
         crate::notice_sink::emit(&format!(

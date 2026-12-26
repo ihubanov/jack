@@ -2092,6 +2092,47 @@ fn is_definite_refusal(status: u16, class: SubmitClass) -> bool {
     (400..500).contains(&status) && status != 408 && status != 429
 }
 
+/// #871: the same submit body with `evidence_id` set to `id`, replacing any id already there.
+///
+/// The body is the JSON `submit_body` produced, so this is a field patch rather than a re-build —
+/// the spooled bytes are what a replay must reproduce, and they are otherwise left alone.
+fn with_evidence_id(body: &[u8], id: &str) -> Vec<u8> {
+    let Ok(mut parsed) = serde_json::from_slice::<Value>(body) else {
+        return body.to_vec();
+    };
+    if let Some(object) = parsed.as_object_mut() {
+        object.insert("evidence_id".into(), json!(id));
+    }
+    serde_json::to_vec(&parsed).unwrap_or_else(|_| body.to_vec())
+}
+
+/// #871: the same submit body with any `evidence_id` removed — the retry of last resort for a
+/// record whose evidence the node will not accept.
+fn without_evidence_id(body: &[u8]) -> Vec<u8> {
+    let Ok(mut parsed) = serde_json::from_slice::<Value>(body) else {
+        return body.to_vec();
+    };
+    if let Some(object) = parsed.as_object_mut() {
+        object.remove("evidence_id");
+    }
+    serde_json::to_vec(&parsed).unwrap_or_else(|_| body.to_vec())
+}
+
+/// #871: whether the node refused a submit because its `evidence_id` is no longer usable.
+///
+/// Those ids are single-use with a 1 h TTL, and a queue can outlive the hour — so the write is
+/// sound and only its provenance link is stale. Matched on the node's own wording, and only on a
+/// 4xx body: a 5xx that happens to mention evidence is the node being unwell, not a stale id.
+fn evidence_is_stale(parsed: &Value) -> bool {
+    let text = parsed.to_string().to_ascii_lowercase();
+    // The node spells it both ways — `Invalid evidence_id …` and `evidence id … expired` — so a
+    // needle of `evidence_id` alone misses the second and the retry silently never fires.
+    (text.contains("evidence_id") || text.contains("evidence id"))
+        && (text.contains("expired")
+            || text.contains("already used")
+            || text.contains("already_used"))
+}
+
 /// #556: the transport error for a node that failed to answer — **slow** is told apart from **gone**.
 ///
 /// The operator's session was told "SAGE node unreachable" while the node was alive and merely slow
@@ -2162,6 +2203,34 @@ impl Drop for RetryLatchGuard {
     fn drop(&mut self) {
         self.0.retrying.store(false, Ordering::SeqCst);
     }
+}
+
+/// What one drain pass achieved (#928). Callers that run off the turn thread report these
+/// numbers later; the turn thread itself can only say what it queued.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DrainTally {
+    /// Records the node took (or that the read-back found already landed).
+    pub delivered: usize,
+    /// Records dead-lettered: the node refused them permanently, or the queue gave up.
+    pub failed: usize,
+    /// Of `delivered`, the ones the read-back saw `proposed` (#928): the node has them, but
+    /// they are not durable knowledge yet, so a report must not count them as stored.
+    pub held: usize,
+}
+
+/// The answer the replay's precondition read (step (a)) gives about the old record (#928).
+///
+/// Three answers, not two: a read that FAILED to answer is not a read that answered "no", and
+/// folding them together let one slow read decide permanently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Precondition {
+    /// The old record is live and in the same domain: challenge it.
+    Replacable,
+    /// The node gave a clear "no" — 404, or a 200 naming another status or domain. Deliver the new
+    /// fact as a plain insert and skip the deprecation.
+    Refuted,
+    /// No answer: a transport error, a timeout, a throttle or a 5xx. Leave the record queued.
+    Unmeasured,
 }
 
 impl HttpSageTransport {
@@ -3587,6 +3656,161 @@ impl HttpSageTransport {
         }
     }
 
+    /// #928 item 1: finish a QUEUED replacement's protocol on replay.
+    ///
+    /// A spooled submit body carries no replacement field (#456), so the drain runs the part of
+    /// the four-call protocol the body cannot: submit, wait for the new record to commit, then
+    /// challenge the old one. Without this a queued replacement replayed as a plain insert and
+    /// left BOTH records live — disk-first must not cost the meaning.
+    ///
+    /// `Some(())` once the new record is committed, so the caller delivers the record; `None`
+    /// when the run is retryable and the record must stay queued (a slow node, a new record that
+    /// has not committed, a challenge that did not answer). The new id is written to the
+    /// `.replacing` sidecar the moment the submit answers, so a crash between the submit and the
+    /// challenge resumes at the poll instead of inserting the fact a second time — the protocol
+    /// therefore runs ONCE per record, across sessions too.
+    fn replay_replacement(
+        &self,
+        record: &crate::outbox::Spooled,
+        old_id: &str,
+        body: &[u8],
+    ) -> Option<()> {
+        // #928 security 3: the in-memory path runs step (a) of the protocol — the old record must
+        // be live and in the SAME domain — before it writes anything. The replay used to go
+        // straight to the challenge, so a forged, already-deprecated or cross-domain `supersedes`
+        // was challenged blind and deprecated whatever it named: the node trusts the caller and
+        // performs no equivalence check. Re-run the precondition here.
+        //
+        // A REFUTED precondition does not lose the new fact. The record is still submitted and
+        // delivered as a plain INSERT; only the deprecation is skipped, which is exactly the state
+        // a refused challenge already left behind, reached without the wrong challenge first.
+        //
+        // A precondition that could not be MEASURED is a third answer and must not decide. It used
+        // to be folded in with "refuted", so one slow read delivered the record as a plain insert
+        // and nothing retried: the outdated fact then stayed live for ever beside the new one. Only
+        // a clear answer decides — 200 with a wrong status or another domain, or 404, is refuted;
+        // `Err`, 408, 429 and 5xx leave the record queued, so the next drain asks again.
+        let new_domain = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|b| {
+                b.get("domain_tag")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        let precondition = match self.get_memory(old_id) {
+            Ok((200, old)) => {
+                if matches!(
+                    old.get("status").and_then(Value::as_str).unwrap_or(""),
+                    "committed" | "challenged"
+                ) && old.get("domain_tag").and_then(Value::as_str).unwrap_or("") == new_domain
+                {
+                    Precondition::Replacable
+                } else {
+                    Precondition::Refuted
+                }
+            }
+            Ok((404, _)) => Precondition::Refuted,
+            // Not an answer: a transport error, a timeout, a throttle, or the node being unwell.
+            Err(_) | Ok((408, _)) | Ok((429, _)) | Ok((500..=599, _)) => Precondition::Unmeasured,
+            // Any remaining status is the node's clear verdict (400, 401, 403, …).
+            Ok(_) => Precondition::Refuted,
+        };
+        // An unmeasured precondition leaves the record QUEUED, BEFORE the submit, so nothing is
+        // written at all and the next drain asks again from the top. The old fact must not be left
+        // live for ever beside the new one just because one read was slow.
+        if precondition == Precondition::Unmeasured {
+            jack_provider::diag::emit(&format!(
+                "sage-remember: replacement of {old_id} could not be confirmed (the old record \
+                 answered neither way); it stays queued for the next drain"
+            ));
+            return None;
+        }
+        let new_id = match crate::outbox::replacing_id(&record.path) {
+            Some(id) => id,
+            None => {
+                let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
+                let (status, parsed) = self.submit_once(&url, body).ok()?;
+                if !matches!(
+                    classify_submit(status, &parsed),
+                    SubmitClass::Ok | SubmitClass::Indeterminate
+                ) {
+                    return None;
+                }
+                let id = parsed
+                    .get("memory_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())?
+                    .to_string();
+                crate::outbox::note_replacing(&record.path, &id);
+                id
+            }
+        };
+        // The old record is only challenged once the new one is DURABLE. A record that never
+        // commits is not a replacement, so challenging now would deprecate the old fact for a
+        // write the node may still refuse.
+        let mut committed = false;
+        for delay in self.replacement_poll() {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            if let Ok((200, held)) = self.get_memory(&new_id) {
+                if held.get("status").and_then(Value::as_str) == Some("committed") {
+                    committed = true;
+                    break;
+                }
+            }
+        }
+        if !committed {
+            return None;
+        }
+        // #928 security 3: only challenge once the precondition passed. The new fact is already
+        // committed and durable here, so a refuted precondition delivers it as a plain insert and
+        // only skips the deprecation — the old record stays live rather than being deprecated on
+        // the strength of an id nobody re-read.
+        if precondition == Precondition::Refuted {
+            jack_provider::diag::emit(&format!(
+                "sage-remember: replacement of {old_id} replayed as an insert — the old record is \
+                 not replacable (missing, not committed/challenged, or another domain)"
+            ));
+            return Some(());
+        }
+        // An unmeasured precondition leaves the record QUEUED, before the challenge. The new fact is
+        // already stored and the `.replacing` marker means the next drain resumes here without a
+        // second insert, so the deprecation is retried instead of being lost — otherwise one slow
+        // read left the outdated fact live for ever beside the new one and nothing asked again.
+        if precondition == Precondition::Unmeasured {
+            jack_provider::diag::emit(&format!(
+                "sage-remember: replacement of {old_id} could not be confirmed (the old record \
+                 answered neither way); it stays queued for the next drain"
+            ));
+            return None;
+        }
+        let reason = format!("superseded by memory {new_id}");
+        match self.challenge_memory(old_id, &reason) {
+            // #928 security 3: a 2xx is not the witness. `run_replacement` reads the OLD record
+            // back and only calls it realised once it observes `deprecated`; the node accepted the
+            // strike and may still have refused to apply it (a 403 for a domain Jack does not own
+            // is the documented case). Taking the status alone would deliver the record as a
+            // replacement that did not happen.
+            Ok((status, _)) if (200..300).contains(&status) => {
+                match self.get_memory(old_id) {
+                    Ok((200, old)) => (old.get("status").and_then(Value::as_str)
+                        == Some(DEPRECATED_STATUS_FILTER))
+                    .then_some(()),
+                    // An unreadable old record measured nothing, so it stays queued rather than
+                    // being reported as a replacement.
+                    _ => None,
+                }
+            }
+            // The new fact IS stored either way, so an unapplied challenge stays queued to be
+            // retried from the poll (the `.replacing` marker means no second insert) rather than
+            // delivered as a replacement that did not happen.
+            _ => None,
+        }
+    }
+
     /// Emit the write-audit line and the replacement-audit line for one attempt (#456).
     fn audit_replacement(&self, old_id: &str, run: &ReplacementRun) {
         let Some(path) = self.config.write_audit_path.as_deref() else {
@@ -4131,13 +4355,73 @@ impl HttpSageTransport {
     /// §13.8: take everything staged this turn out of the buffer. Draining before submitting is
     /// deliberate — a record that already landed must never be resubmitted (no idempotency key
     /// would double-write it).
-    fn take_staged(&self) -> Vec<RememberRequest> {
+    ///
+    /// `pub` (#871): the turn thread takes the buffer itself — the one part of the commit that is
+    /// pure memory — and hands the records to [`Self::spool_taken_staged`] on a detached thread.
+    pub fn take_staged(&self) -> Vec<RememberRequest> {
         std::mem::take(
             &mut *self
                 .staged
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
+    }
+
+    /// #871: spool records already taken by [`Self::take_staged`] into the durable outbox.
+    ///
+    /// This is DISK FIRST and it is cheap: the spool is a local write per record, in the order the
+    /// turn staged them. The evidence upload no longer happens here (it moved next to the submit,
+    /// see [`Self::drain_outbox`]), so nothing on this path waits on the node and the caller can
+    /// run it on the turn thread — after it, a kill, a crash or a bounded exit loses nothing.
+    ///
+    /// Returns the count that really reached the outbox, plus the records it could NOT take (an
+    /// unarmed or failed outbox). The caller must not drop those: they are submitted by
+    /// [`Self::submit_unspooled`], which is network and so belongs on the detached thread.
+    pub fn spool_taken_staged(&self, pending: &[RememberRequest]) -> (usize, Vec<RememberRequest>) {
+        let mut queued = 0;
+        let mut unspooled = Vec::new();
+        for request in pending {
+            if self.spool_unsubmitted_write(request) {
+                queued += 1;
+            } else {
+                unspooled.push(request.clone());
+            }
+        }
+        // `spool_write` already kicks the retrier for what did queue, so nothing is spawned here.
+        (queued, unspooled)
+    }
+
+    /// #871: submit the records the outbox could not carry, on the detached thread.
+    ///
+    /// The outbox refuses only when there is nowhere to write (unarmed, or the spool itself
+    /// failed), so this is the uncommon half — but it is network, so it never runs on a turn
+    /// thread. The outbox path it stands in for lands after the turn is answered, so this does
+    /// too: the read-back's classification is returned as a tally (#928) for the caller to report.
+    pub fn submit_unspooled(&self, unspooled: &[RememberRequest]) -> DrainTally {
+        let mut tally = DrainTally::default();
+        for request in unspooled {
+            match self.commit_now(request) {
+                Ok(readback) => {
+                    // A `proposed` record was taken but is not durable knowledge yet (#928), so it
+                    // is counted apart rather than as a commit.
+                    if readback.confirmation() == crate::write_audit::Confirmation::Held {
+                        tally.held += 1;
+                    } else {
+                        tally.delivered += 1;
+                    }
+                    jack_provider::debug::log(
+                        "sage-submit: a staged record the outbox cannot carry was submitted inline",
+                    );
+                }
+                Err(err) => {
+                    tally.failed += 1;
+                    jack_provider::debug::log(&format!(
+                        "sage-submit: a staged record neither queued nor submitted: {err}"
+                    ));
+                }
+            }
+        }
+        tally
     }
 
     /// [`Self::submit`] with an explicit retry schedule (the unit tests pass `&[]` or zero-length
@@ -4169,9 +4453,10 @@ impl HttpSageTransport {
     ///
     /// Callers: the per-write drain (cap 1), [`Self::spawn_startup_drain`] and
     /// [`Self::drain_outbox_now`].
-    fn drain_outbox(&self, max: usize) {
+    fn drain_outbox(&self, max: usize) -> DrainTally {
+        let mut tally = DrainTally::default();
         let Some(dir) = self.config.outbox_path.as_deref() else {
-            return;
+            return tally;
         };
         // #556: the retrier thread walks this queue alongside the per-write drain, and both would
         // submit the same spooled record and remove it twice. One walk at a time, shared by every
@@ -4184,7 +4469,7 @@ impl HttpSageTransport {
         let _draining = match self.drain_lock.try_lock() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => return tally,
         };
         // #561 finding 5: the mutex above is per-PROCESS, and the outbox directory is shared by
         // every Jack process for this user (the fleet runs several lanes). A file lock on the
@@ -4192,7 +4477,7 @@ impl HttpSageTransport {
         // both `pending()` it, both submit it (no idempotency key exists to save us) and both
         // `delivered()` it. Non-blocking: a drain that cannot take it just skips.
         let Some(_cross_process) = crate::outbox::DrainLock::try_acquire(dir) else {
-            return;
+            return tally;
         };
         // #561 finding 3: a file `pending` cannot parse is not a queued write — nothing will ever
         // deliver it, and left in place it makes the queue look permanently non-empty. Quarantine
@@ -4201,6 +4486,7 @@ impl HttpSageTransport {
             let reason = "the spool file could not be parsed as a queued write";
             eprintln!("{}", outbox_dead_letter_log(&bad, reason));
             let _ = crate::outbox::dead_letter(dir, &bad, reason);
+            tally.failed += 1;
         }
         // #561 LOW/MEDIUM: two things the plain "walk and `continue` on failure" could not do:
         //
@@ -4257,7 +4543,14 @@ impl HttpSageTransport {
             // whose answer was lost to a deadline; a non-task submit carries NO idempotency key,
             // so the drain reads the record back before resubmitting it. `Held` records (#125)
             // never reached the node, so they skip the read-back.
-            if record.intent == crate::outbox::SpoolIntent::Unconfirmed {
+            //
+            // #928 item 1: a record that REPLACES skips it too. The read-back answers "committed"
+            // for the new content but cannot give the id the challenge needs, so delivering on it
+            // would silently drop the supersession — exactly the loss the record was queued to
+            // avoid. The replay below re-submits instead and keeps its `.replacing` marker.
+            if record.intent == crate::outbox::SpoolIntent::Unconfirmed
+                && record.supersedes.is_none()
+            {
                 // #561 B2: bound the content match by the spool's own write time so a record from
                 // an earlier turn cannot retire this write.
                 let spooled_at = crate::outbox::spooled_at_seconds(&record.path);
@@ -4276,11 +4569,20 @@ impl HttpSageTransport {
                     self.write_readback_scoped(&probe, None, spooled_at, scope)
                         .confirmation()
                 }) {
+                    // #928: a `Held` read-back also retires the record — the node has it — but it
+                    // is not durable knowledge, so it is counted apart and a report must not call
+                    // it stored. `Superseded` is a real landing, so it stays a plain commit.
+                    Some(crate::write_audit::Confirmation::Held) => {
+                        eprintln!("{}", outbox_present_log(&record.path));
+                        crate::outbox::delivered(dir, &record.path);
+                        tally.held += 1;
+                        continue;
+                    }
                     Some(crate::write_audit::Confirmation::Committed)
-                    | Some(crate::write_audit::Confirmation::Held)
                     | Some(crate::write_audit::Confirmation::Superseded) => {
                         eprintln!("{}", outbox_present_log(&record.path));
                         crate::outbox::delivered(dir, &record.path);
+                        tally.delivered += 1;
                         continue;
                     }
                     Some(crate::write_audit::Confirmation::Missing) => {}
@@ -4292,6 +4594,7 @@ impl HttpSageTransport {
                     // human sees it instead of a queue that silently never empties.
                     _ => {
                         if self.outbox_retire_unclassified(dir, &record) {
+                            tally.failed += 1;
                             continue;
                         }
                         let attempts = crate::outbox::note_attempt(&record.path);
@@ -4300,10 +4603,46 @@ impl HttpSageTransport {
                     }
                 }
             }
+            // #871: the evidence id is fetched HERE, immediately before the submit, so its 1 h TTL
+            // is spent by an attempt that is really being made instead of by the wait in the queue.
+            // A record spooled before #871 carries an `evidence_id` in its body and no source; one
+            // the node calls expired is refreshed below rather than dead-lettered.
+            let body = match record.evidence.as_deref() {
+                Some(source) if self.config.evidence => match self.upload_evidence(source) {
+                    Ok(id) => with_evidence_id(&record.body, &id),
+                    // A failed upload is slowness, not refusal: keep the record for the backoff
+                    // rather than sending it without the evidence link it was written to carry.
+                    Err(_) => {
+                        let attempts = crate::outbox::note_attempt(&record.path);
+                        blocked_attempts.get_or_insert(attempts);
+                        continue;
+                    }
+                },
+                _ => record.body.clone(),
+            };
             let url = format!("{}{SUBMIT_PATH}", self.config.endpoint);
+            // #928 item 1: a record that REPLACES must not be replayed as a plain insert, or the
+            // old and the new record both stay live. The record carries the old id; the protocol a
+            // submit body cannot carry is run here, once, and resumes from the `.replacing` marker
+            // if a crash lands between its submit and its challenge.
+            if let Some(old_id) = record.supersedes.as_deref() {
+                match self.replay_replacement(&record, old_id, &body) {
+                    Some(()) => {
+                        crate::outbox::delivered(dir, &record.path);
+                        tally.delivered += 1;
+                    }
+                    // A slow node, a new record still to commit or an unanswered challenge is
+                    // retryable: the record stays queued and the marker means no second insert.
+                    None => {
+                        let attempts = crate::outbox::note_attempt(&record.path);
+                        blocked_attempts.get_or_insert(attempts);
+                    }
+                }
+                continue;
+            }
             // Straight to the wire, not back through `submit_capturing`: the spooled body is
             // already built, and re-entering would drain recursively.
-            let Ok((status, parsed)) = self.submit_once(&url, &record.body) else {
+            let Ok((status, parsed)) = self.submit_once(&url, &body) else {
                 let attempts = crate::outbox::note_attempt(&record.path);
                 blocked_attempts.get_or_insert(attempts);
                 continue;
@@ -4311,7 +4650,32 @@ impl HttpSageTransport {
             let class = classify_submit(status, &parsed);
             if matches!(class, SubmitClass::Ok | SubmitClass::Indeterminate) {
                 crate::outbox::delivered(dir, &record.path);
+                tally.delivered += 1;
                 continue;
+            }
+            // #871: an id the node calls expired or already-used is worth ONE retry without it —
+            // the write is sound, only its provenance link is stale, and dead-lettering costs the
+            // operator the fact. The id is re-fetched when the record still carries a source, and
+            // the retry is sent bare otherwise.
+            if evidence_is_stale(&parsed) {
+                let retried = match record.evidence.as_deref() {
+                    Some(source) => self
+                        .upload_evidence(source)
+                        .ok()
+                        .map(|id| with_evidence_id(&record.body, &id)),
+                    None => None,
+                }
+                .unwrap_or_else(|| without_evidence_id(&record.body));
+                if let Ok((status, parsed)) = self.submit_once(&url, &retried) {
+                    if matches!(
+                        classify_submit(status, &parsed),
+                        SubmitClass::Ok | SubmitClass::Indeterminate
+                    ) {
+                        crate::outbox::delivered(dir, &record.path);
+                        tally.delivered += 1;
+                        continue;
+                    }
+                }
             }
             // #561 B3: a DEFINITE refusal is not slowness — a non-fence 4xx (except 408/429) or a
             // `GrantMissing` will refuse the identical body again forever, so the record is
@@ -4322,6 +4686,7 @@ impl HttpSageTransport {
                     format!("the node permanently refused this write (HTTP {status}: {parsed})");
                 eprintln!("{}", outbox_dead_letter_log(&record.path, &reason));
                 let _ = crate::outbox::dead_letter(dir, &record.path, &reason);
+                tally.failed += 1;
                 continue;
             }
             // #125/#561: a `Held` fence, a 5xx, a 429 or a 408 is retryable — the record stays
@@ -4332,6 +4697,7 @@ impl HttpSageTransport {
             blocked_attempts.get_or_insert_with(|| crate::outbox::attempts(&record.path));
             break;
         }
+        tally
     }
 
     /// #561 MEDIUM: retire a spooled record whose read-back could not CLASSIFY it once the
@@ -4370,7 +4736,7 @@ impl HttpSageTransport {
         }
         let this = self.clone();
         std::thread::spawn(move || {
-            this.drain_outbox(STARTUP_DRAIN_MAX);
+            let _ = this.drain_outbox(STARTUP_DRAIN_MAX);
             // #556: a record a previous session queued against a slow node is still on disk after
             // a restart. One attempt at startup is not enough — the node may still be slow — so the
             // backoff retrier takes over the remainder instead of leaving it for the next write.
@@ -4385,9 +4751,10 @@ impl HttpSageTransport {
     /// A spawned thread dies with the process, so the startup spawn cannot serve an exit — this
     /// runs on the exiting thread instead. It is capped smaller than [`STARTUP_DRAIN_MAX`] because
     /// a human is waiting on it, and one attempt per record means the cost is bounded either way.
-    /// Callers use it only on a clean exit, never on a fatal one.
-    pub fn drain_outbox_now(&self) {
-        self.drain_outbox(EXIT_DRAIN_MAX);
+    /// Callers use it only on a clean exit, never on a fatal one. Returns what the pass achieved
+    /// (#928) so the exit can say so instead of leaving the operator to guess.
+    pub fn drain_outbox_now(&self) -> DrainTally {
+        self.drain_outbox(EXIT_DRAIN_MAX)
     }
     /// #556: how many records are waiting in the durable outbox (0 when none is armed).
     fn outbox_pending(&self) -> usize {
@@ -4451,41 +4818,49 @@ impl HttpSageTransport {
             say(&outbox_queue_log(&None));
             return false;
         };
-        // #561 finding 2: a queued write must keep its REPLACEMENT and EVIDENCE intent.
+        // #561 finding 2 / #871: a queued write must keep its REPLACEMENT and EVIDENCE intent.
         //
-        // A replacement cannot be replayed from a submit body: `submit_body` carries no
-        // replacement field at all (#456) and the four-call supersession protocol needs the old
-        // id. A queued replacement would come back as a plain INSERT that never supersedes the
-        // old record (and bypasses the `supersession_refusal` guardrail), so it is NOT queued:
-        // the caller reports the loss, and keeping both records stays recoverable.
-        match self.replacement_target(request) {
+        // A replacement cannot be REPLAYED as a replacement: `submit_body` carries no replacement
+        // field at all (#456) and the four-call supersession protocol needs the old id. It used to
+        // be refused the outbox entirely for that reason, which left it on the RAM-only path — the
+        // one thing a kill still lost. It is queued now, with the old id beside it for the
+        // operator's eye: the replay lands as a plain INSERT that does not supersede, and the old
+        // record stays alongside it. Both records is recoverable; a lost one is not.
+        let replacement = match self.replacement_target(request) {
             Ok(Some(old_id)) => {
                 say(&outbox_replacement_log(&old_id));
-                return false;
+                old_id
             }
-            Ok(None) => {}
+            Ok(None) => String::new(),
             Err(_) => return false,
-        }
-        // Evidence: the upload happens at commit time (#457) and `submit_body` only forwards an
-        // `evidence_id` already on the request, so the id is attached HERE, at queue time, and
-        // the spooled body carries it. An upload that fails leaves the record unqueued rather
-        // than queued without the evidence link it was written to carry.
-        let armed = if self.config.evidence {
-            match self.with_evidence(request) {
-                Ok(armed) => armed,
-                Err(_) => return false,
-            }
-        } else {
-            request.clone()
         };
-        let Ok(body) = self.submit_body(&armed) else {
+        // #871: DISK FIRST. The spool is a local write and it happens before any network, so a kill,
+        // a crash or a bounded exit after this point loses nothing — the record is on disk in queue
+        // order and the next session's drain (or the retrier) delivers it.
+        //
+        // The evidence is no longer UPLOADED here. Uploading at queue time spent the id's 1 h TTL
+        // in the queue, so a backlog older than an hour reached the node with a dead id and was
+        // dead-lettered ("Invalid evidence_id … expired, already used" — 14 of the 20 dead letters
+        // on the operator's machine). The record's evidence SOURCE travels in the file instead and
+        // the id is fetched immediately before the submit, by the drain and by the retrier.
+        let Ok(body) = self.submit_body(request) else {
             return false;
         };
-        let path = if unconfirmed {
-            crate::outbox::spool_unconfirmed_as(dir, "sage_remember", self.signer.agent_id(), &body)
-        } else {
-            crate::outbox::spool_as(dir, "sage_remember", self.signer.agent_id(), &body)
+        let extras = crate::outbox::Extras {
+            evidence: request
+                .evidence_source
+                .as_deref()
+                .filter(|_| self.config.evidence),
+            supersedes: Some(replacement.as_str()),
         };
+        let path = crate::outbox::spool_with(
+            dir,
+            "sage_remember",
+            Some(self.signer.agent_id()),
+            &body,
+            unconfirmed,
+            extras,
+        );
         say(&outbox_queue_log(&path));
         if path.is_none() {
             return false;
@@ -5216,6 +5591,18 @@ impl SageTransport for HttpSageTransport {
             None => Ok(counts),
             Some(err) => Err(err),
         }
+    }
+
+    fn take_staged(&self) -> Vec<RememberRequest> {
+        HttpSageTransport::take_staged(self)
+    }
+
+    fn spool_taken_staged(&self, pending: &[RememberRequest]) -> (usize, Vec<RememberRequest>) {
+        HttpSageTransport::spool_taken_staged(self, pending)
+    }
+
+    fn submit_unspooled(&self, unspooled: &[RememberRequest]) -> DrainTally {
+        HttpSageTransport::submit_unspooled(self, unspooled)
     }
 
     fn drop_staged(&self) -> usize {
@@ -10010,11 +10397,14 @@ mod egress_tests {
         );
     }
 
-    /// #561 finding 2: a queued write must keep its REPLACEMENT intent. A spooled submit body
-    /// carries no replacement field (#456), so replaying a replacement would land as a plain
-    /// INSERT that never supersedes the old record — the write is refused instead of queued.
+    /// #561 finding 2 / #928 item 1: a queued write must keep its REPLACEMENT intent.
+    ///
+    /// A spooled submit body carries no replacement field (#456), so a replay used to land as a
+    /// plain INSERT that never superseded the old record — the write was refused the outbox for
+    /// that, which left it on the RAM-only path and lost it to a kill. The record now carries the
+    /// old id and the drain runs the protocol, so it is queued.
     #[test]
-    fn a_queued_replacement_is_refused_rather_than_replayed_as_a_plain_insert() {
+    fn a_queued_replacement_carries_the_protocol_so_it_is_not_replayed_as_a_plain_insert() {
         let dir = outbox_scratch("replacement");
         let mut t = transport_with_outbox("http://127.0.0.1:1", &dir);
         t.config.replaces = true;
@@ -10022,21 +10412,346 @@ mod egress_tests {
         request.replaces_memory_id = Some("mem-old".into());
 
         assert!(
-            !t.queue_slow_write(&request),
-            "a replacement cannot be replayed from a spooled body, so it must NOT be queued"
+            t.queue_slow_write(&request),
+            "a replacement is queued — disk first, and the queue now replays the protocol"
         );
+        let pending = crate::outbox::pending(&dir);
+        assert_eq!(pending.len(), 1, "exactly one record is spooled");
+        assert_eq!(
+            pending[0].supersedes.as_deref(),
+            Some("mem-old"),
+            "the old id travels on the record, because the submit body cannot carry it"
+        );
+    }
+
+    /// #928 item 1: the replay runs the protocol the submit body cannot carry — submit, wait for
+    /// the new record, then challenge the old one — instead of inserting a bare fact.
+    #[test]
+    fn a_replayed_replacement_submits_then_challenges_the_old_record() {
+        // #928 security 3: the replay re-runs step (a) of the protocol first — the old record must
+        // be live — so the script starts with that read.
+        let old_is_live = http_response("200 OK", r#"{"status":"committed"}"#);
+        let submitted = http_response("200 OK", r#"{"memory_id":"mem-new"}"#);
+        let committed = http_response("200 OK", r#"{"status":"committed"}"#);
+        let challenged = http_response("200 OK", r#"{"status":"challenged"}"#);
+        // #928 security 3: the accepted challenge is WITNESSED, so the old record is read once more
+        // and only its observed `deprecated` delivers the record.
+        let witnessed = http_response("200 OK", r#"{"status":"deprecated"}"#);
+        let (endpoint, seen) = serve_scripted(vec![
+            old_is_live,
+            submitted,
+            committed,
+            challenged,
+            witnessed,
+        ]);
+        let dir = outbox_scratch("replacement-replay");
+        let mut t = transport_with_outbox(&endpoint, &dir);
+        t.config.replaces = true;
+
+        crate::outbox::spool_with(
+            &dir,
+            "sage_remember",
+            Some(t.signer.agent_id()),
+            br#"{"content":"the replacement fact"}"#,
+            false,
+            crate::outbox::Extras {
+                evidence: None,
+                supersedes: Some("mem-old"),
+            },
+        )
+        .expect("the record spools");
+
+        t.drain_outbox_now();
+
         assert_eq!(
             crate::outbox::count(&dir),
             0,
-            "nothing may be spooled for a write the queue cannot faithfully replay"
+            "the record leaves the queue once the replacement is realised"
+        );
+        let seen = seen.lock().unwrap();
+        let submit = seen
+            .iter()
+            .find(|r| r.contains(SUBMIT_PATH))
+            .expect("a submit");
+        assert_eq!(
+            request_body(submit)["content"],
+            json!("the replacement fact"),
+            "the new fact is submitted"
+        );
+        let challenge = seen
+            .iter()
+            .find(|r| r.contains("challenge"))
+            .expect("the old record is challenged");
+        assert!(
+            challenge.contains("/mem-old"),
+            "the challenge names the OLD record: {challenge}"
+        );
+    }
+
+    /// #928 item 1 crash row: a kill between the replay's submit and its challenge must not insert
+    /// the fact a second time. The `.replacing` marker carries the committed new id, so the next
+    /// drain resumes at the challenge — the protocol runs ONCE per record.
+    #[test]
+    fn a_replacement_crash_between_submit_and_challenge_resumes_without_a_second_insert() {
+        // The precondition read runs on every replay, including this one, so it still comes first.
+        let old_is_live = http_response("200 OK", r#"{"status":"committed"}"#);
+        let committed = http_response("200 OK", r#"{"status":"committed"}"#);
+        let challenged = http_response("200 OK", r#"{"status":"challenged"}"#);
+        // The accepted challenge is witnessed by re-reading the old record.
+        let witnessed = http_response("200 OK", r#"{"status":"deprecated"}"#);
+        let (endpoint, seen) = serve_scripted(vec![old_is_live, committed, challenged, witnessed]);
+        let dir = outbox_scratch("replacement-crash");
+        let mut t = transport_with_outbox(&endpoint, &dir);
+        t.config.replaces = true;
+
+        let path = crate::outbox::spool_with(
+            &dir,
+            "sage_remember",
+            Some(t.signer.agent_id()),
+            br#"{"content":"the replacement fact"}"#,
+            false,
+            crate::outbox::Extras {
+                evidence: None,
+                supersedes: Some("mem-old"),
+            },
+        )
+        .expect("the record spools");
+        // The crash: the submit already landed and its id was written, then the process died.
+        crate::outbox::note_replacing(&path, "mem-new");
+
+        t.drain_outbox_now();
+
+        assert_eq!(
+            crate::outbox::count(&dir),
+            0,
+            "the record completes the replacement"
+        );
+        let seen = seen.lock().unwrap();
+        assert!(
+            !seen.iter().any(|r| r.contains(SUBMIT_PATH)),
+            "no second insert after the crash: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|r| r.contains("challenge") && r.contains("/mem-old")),
+            "the drain resumes at the challenge of the old record: {seen:?}"
+        );
+    }
+
+    /// #928 security 3: a `supersedes` naming a record that is NOT replacable is not challenged
+    /// blind. The old id was written to a spool file — or hand-edited since — so it can be stale,
+    /// already deprecated, or from another domain, and the node trusts the caller: it deprecates
+    /// whatever the challenge names without checking equivalence.
+    ///
+    /// The new fact is still submitted and delivered as a plain INSERT; only the deprecation is
+    /// skipped, so nothing is lost and the old fact stays live rather than being retired on the
+    /// strength of an id nobody re-read.
+    #[test]
+    fn a_stale_supersedes_delivers_the_fact_but_challenges_nothing() {
+        let stale = http_response("200 OK", r#"{"status":"deprecated"}"#);
+        let submitted = http_response("200 OK", r#"{"memory_id":"mem-new"}"#);
+        let committed = http_response("200 OK", r#"{"status":"committed"}"#);
+        let (endpoint, seen) = serve_scripted(vec![stale, submitted, committed]);
+        let dir = outbox_scratch("replacement-stale");
+        let mut t = transport_with_outbox(&endpoint, &dir);
+        t.config.replaces = true;
+
+        crate::outbox::spool_with(
+            &dir,
+            "sage_remember",
+            Some(t.signer.agent_id()),
+            br#"{"content":"the replacement fact"}"#,
+            false,
+            crate::outbox::Extras {
+                evidence: None,
+                supersedes: Some("mem-old"),
+            },
+        )
+        .expect("the record spools");
+
+        t.drain_outbox_now();
+
+        assert_eq!(
+            crate::outbox::count(&dir),
+            0,
+            "the fact is delivered, so the record must leave the queue"
+        );
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|r| r.contains(SUBMIT_PATH)),
+            "the new fact is submitted regardless: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|r| r.contains("challenge")),
+            "a non-replacable old record must not be challenged: {seen:?}"
+        );
+    }
+
+    /// The other half of the same precondition: the old record is live but in ANOTHER domain, so
+    /// challenging it would deprecate a fact this write does not stand in for.
+    #[test]
+    fn a_supersedes_from_another_domain_is_not_challenged() {
+        let other_domain =
+            http_response("200 OK", r#"{"status":"committed","domain_tag":"theirs"}"#);
+        let submitted = http_response("200 OK", r#"{"memory_id":"mem-new"}"#);
+        let committed = http_response("200 OK", r#"{"status":"committed"}"#);
+        let (endpoint, seen) = serve_scripted(vec![other_domain, submitted, committed]);
+        let dir = outbox_scratch("replacement-domain");
+        let mut t = transport_with_outbox(&endpoint, &dir);
+        t.config.replaces = true;
+
+        crate::outbox::spool_with(
+            &dir,
+            "sage_remember",
+            Some(t.signer.agent_id()),
+            br#"{"content":"the replacement fact"}"#,
+            false,
+            crate::outbox::Extras {
+                evidence: None,
+                supersedes: Some("mem-old"),
+            },
+        )
+        .expect("the record spools");
+
+        t.drain_outbox_now();
+
+        assert_eq!(crate::outbox::count(&dir), 0, "the fact is delivered");
+        let seen = seen.lock().unwrap();
+        assert!(
+            seen.iter().any(|r| r.contains(SUBMIT_PATH)),
+            "the new fact is submitted: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|r| r.contains("challenge")),
+            "a cross-domain old record must not be challenged: {seen:?}"
+        );
+    }
+
+    /// #928 security 4: a precondition read that ANSWERS NOTHING must not decide. It used to be
+    /// folded in with "refuted", so one 503 delivered the record as a plain insert and nothing ever
+    /// asked again — the outdated fact then stayed live for ever beside the new one.
+    ///
+    /// The record must stay queued with nothing submitted, and the next drain must then replace
+    /// properly. One script covers both drains: the 503 is consumed by the first, and because the
+    /// first writes nothing the second starts again from the top with the live old record, the
+    /// submit, the commit, the challenge and its witness.
+    #[test]
+    fn a_precondition_read_that_fails_leaves_the_record_queued_and_the_next_drain_replaces() {
+        let unwell = http_response("503 Service Unavailable", r#"{"error":"unwell"}"#);
+        let old_is_live = http_response("200 OK", r#"{"status":"committed"}"#);
+        let submitted = http_response("200 OK", r#"{"memory_id":"mem-new"}"#);
+        let committed = http_response("200 OK", r#"{"status":"committed"}"#);
+        let challenged = http_response("200 OK", r#"{"status":"challenged"}"#);
+        let witnessed = http_response("200 OK", r#"{"status":"deprecated"}"#);
+        let (endpoint, seen) = serve_scripted(vec![
+            unwell,
+            old_is_live,
+            submitted,
+            committed,
+            challenged,
+            witnessed,
+        ]);
+        let dir = outbox_scratch("replacement-unmeasured");
+        let mut t = transport_with_outbox(&endpoint, &dir);
+        t.config.replaces = true;
+
+        crate::outbox::spool_with(
+            &dir,
+            "sage_remember",
+            Some(t.signer.agent_id()),
+            br#"{"content":"the replacement fact"}"#,
+            false,
+            crate::outbox::Extras {
+                evidence: None,
+                supersedes: Some("mem-old"),
+            },
+        )
+        .expect("the record spools");
+
+        // First drain: the precondition read answers 503, which is not an answer.
+        t.drain_outbox_now();
+
+        assert_eq!(
+            crate::outbox::count(&dir),
+            1,
+            "an unmeasured precondition must leave the record queued"
+        );
+        {
+            let seen = seen.lock().unwrap();
+            assert!(
+                !seen.iter().any(|r| r.contains(SUBMIT_PATH)),
+                "nothing is submitted before the precondition has an answer: {seen:?}"
+            );
+            assert!(
+                !seen.iter().any(|r| r.contains("challenge")),
+                "and nothing is challenged: {seen:?}"
+            );
+        }
+
+        // Second drain: the node is well again, so the replacement runs end to end.
+        t.drain_outbox_now();
+
+        assert_eq!(
+            crate::outbox::count(&dir),
+            0,
+            "the retried drain completes the replacement"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter().filter(|r| r.contains(SUBMIT_PATH)).count(),
+            1,
+            "the fact is inserted exactly once, on the retry: {seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|r| r.contains("challenge") && r.contains("/mem-old")),
+            "the old record is challenged once the read answers: {seen:?}"
+        );
+    }
+
+    /// The other direction of the same filter (#928 M1): a record that names a DIFFERENT signer is
+    /// left on disk for the session that owns it, and no request is made for it. This is what makes
+    /// the agent field worth spooling at all — a fixture that spooled a literal `"agent"` matched no
+    /// signer and was skipped, so its "nothing was sent" assertion passed for the wrong reason.
+    #[test]
+    fn a_record_of_another_signer_is_left_on_disk_and_not_sent() {
+        let submitted = http_response("200 OK", r#"{"memory_id":"mem-new"}"#);
+        let (endpoint, seen) = serve_scripted(vec![submitted]);
+        let dir = outbox_scratch("another-signer");
+        let t = transport_with_outbox(&endpoint, &dir);
+
+        crate::outbox::spool_as(
+            &dir,
+            "sage_remember",
+            "a-different-signer",
+            br#"{"content":"someone else's fact"}"#,
+        )
+        .expect("the record spools");
+
+        t.drain_outbox_now();
+
+        assert_eq!(
+            crate::outbox::count(&dir),
+            1,
+            "the record is another session's to drain, so it stays queued"
+        );
+        assert!(
+            !seen.lock().unwrap().iter().any(|r| r.contains(SUBMIT_PATH)),
+            "another signer's record must not be submitted as this agent"
         );
     }
 
     /// #561 finding 2: a queued write must keep its EVIDENCE intent. The upload happens at commit
     /// time (#457), so a record queued before that would otherwise carry no `evidence_id` at all
     /// — the evidence link would be dropped in silence and the retry would land a bare fact.
+    ///
+    /// #871 moved the upload LATER still: nothing is uploaded at queue time, because the id's 1 h
+    /// TTL would be spent waiting in the backlog. The record carries the evidence SOURCE and the
+    /// drain fetches the id immediately before the submit, so the spooled body has no
+    /// `evidence_id` at all — the intent is kept by the source beside the record, not by an id
+    /// minted minutes too early.
     #[test]
-    fn a_queued_write_uploads_its_evidence_and_spools_the_id() {
+    fn a_queued_write_keeps_its_evidence_source_and_spools_no_id() {
         let (endpoint, _seen) = serve_scripted(vec![http_response(
             "200 OK",
             r#"{"evidence_id":"ev-queued-1"}"#,
@@ -10062,13 +10777,17 @@ mod egress_tests {
         );
         let body: Value = serde_json::from_slice(&pending[0].body).unwrap();
         assert_eq!(
-            body["evidence_id"],
-            json!("ev-queued-1"),
-            "the spooled body must carry the id the queue-time upload returned: {body}"
+            pending[0].evidence.as_deref(),
+            Some("datasheet rev B: rated 40 kW"),
+            "the evidence SOURCE is spooled beside the record, so the id is fetched at submit time"
+        );
+        assert!(
+            body.get("evidence_id").is_none(),
+            "no id is minted at queue time, so its TTL is not spent waiting in the backlog: {body}"
         );
         assert!(
             body.get("evidence_source").is_none(),
-            "the source is uploaded out of band, never spooled on the submit body: {body}"
+            "the source rides in the spool envelope, never on the submit body: {body}"
         );
     }
 
@@ -11226,6 +11945,474 @@ mod egress_tests {
             1,
             "the record stays on disk for the session that owns the signer"
         );
+    }
+
+    /// #871 PIECE A — THE RED PROOF. The end-of-turn commit must not hold the turn.
+    ///
+    /// Operator evidence: the fleet logged `sage-submit: node slow, commit QUEUED` 1454 times in
+    /// three days, and the main node ran under a ONE-core CPU cap for most of it (throttled
+    /// 2.66 million times). Measured over the whole log history, 6011 commits: p90 29.6 s, p99
+    /// 153.3 s, **596 over 30 s, 11 over 300 s, max 1008 s**. The turn thread did all of it —
+    /// every record's evidence upload (#457, [`Self::with_evidence`]) before it could even spool —
+    /// so the operator's next message waited behind the whole tail.
+    ///
+    /// The split proved here: [`Self::take_staged`] is the part the turn does, and it is pure
+    /// memory; [`Self::spool_taken_staged`] is the network half and is what the detached thread
+    /// runs. `take_staged` must return the records with the node stalled and say NOTHING to it.
+    ///
+    /// RED before #871: there is no such split — `queue_staged` takes the buffer and does the
+    /// uploads inline, so the caller cannot tell "taken" from "delivered to the outbox" and the
+    /// turn waits for the wire.
+    #[test]
+    fn taking_the_staged_records_touches_no_wire() {
+        // A node that accepts the connection and then answers NOTHING: anything reaching it waits.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let contacted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_conns = std::sync::Arc::clone(&contacted);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(_sock) = stream else { return };
+                seen_conns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                // Hold the connection open and never write: no answer, ever.
+                std::thread::sleep(std::time::Duration::from_secs(600));
+            }
+        });
+
+        let dir = outbox_scratch("take-no-wire");
+        let mut config = evidence_config(true);
+        // The transport points AT the silent listener, so any wire contact would hang here.
+        config.endpoint = format!("http://127.0.0.1:{}", addr.port());
+        config.outbox_path = Some(dir.clone());
+        let t = HttpSageTransport::new(config).unwrap();
+
+        // A staged record WITH an evidence source: on the old path that source was uploaded here,
+        // inside the turn, before anything could be spooled.
+        let mut request = RememberRequest::new("a fact whose commit must not hold the turn");
+        request.evidence_source = Some("datasheet rev B: rated 40 kW".into());
+        stage(&t, request);
+
+        let started = std::time::Instant::now();
+        let taken = t.take_staged();
+        let elapsed = started.elapsed();
+
+        assert_eq!(taken.len(), 1, "the record is taken out of the buffer");
+        assert_eq!(
+            t.staged_contents().len(),
+            0,
+            "and the buffer is drained, so nothing is resubmitted twice"
+        );
+        assert_eq!(
+            contacted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "taking the records must contact the node NOT AT ALL — that is the whole split"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "taking the staged records is a memory operation, took {elapsed:?}"
+        );
+    }
+
+    /// #871 PIECE B / #928 item 2 — the network half really does spool what was taken, and the
+    /// spooled body carries the evidence SOURCE rather than a spent id.
+    ///
+    /// The order is the new one: the spool is the only thing the detached thread does here, and it
+    /// contacts nothing. The upload happens in the drain, immediately before the submit, so the id
+    /// cannot go stale in the queue.
+    #[test]
+    fn spooling_taken_records_moves_them_into_the_durable_outbox() {
+        let dir = outbox_scratch("spool-taken");
+        let mut config = evidence_config(true);
+        // A port nothing listens on: any contact from the spool side would fail loudly here.
+        config.endpoint = "http://127.0.0.1:1".into();
+        config.outbox_path = Some(dir.clone());
+        let t = HttpSageTransport::new(config).unwrap();
+
+        let mut request = RememberRequest::new("a fact staged on the turn");
+        request.evidence_source = Some("datasheet rev B".into());
+        stage(&t, request);
+
+        let taken = t.take_staged();
+        let (queued, unspooled) = t.spool_taken_staged(&taken);
+        assert_eq!(queued, 1, "the record is queued");
+        assert!(unspooled.is_empty(), "the outbox carried it");
+
+        assert_eq!(crate::outbox::count(&dir), 1, "it is durably on disk");
+        let spooled = crate::outbox::pending(&dir).pop().expect("a queued record");
+        let body = String::from_utf8_lossy(&spooled.body);
+        assert!(
+            !body.contains("evidence_id"),
+            "the spooled body carries NO evidence id — it is fetched at the submit: {body}"
+        );
+        assert!(
+            !body.contains("datasheet rev B"),
+            "the source text does not ride on the submit body either: {body}"
+        );
+        // The source travels on the RECORD, which is what the drain uploads from.
+        assert_eq!(
+            spooled.evidence.as_deref(),
+            Some("datasheet rev B"),
+            "the source must be spooled beside the body so the drain can mint a fresh id"
+        );
+    }
+
+    /// #928 item 2: the upload really runs in the DRAIN, immediately before the submit, and the
+    /// id it mints is what the submit carries.
+    ///
+    /// RED before this: the upload ran at queue time and the body carried the id, so an hour in
+    /// the queue spent it (see the expiry row below).
+    #[test]
+    fn the_upload_runs_at_the_submit_not_at_queue_time() {
+        let upload = http_response(
+            "201 Created",
+            r#"{"evidence_id":"ev-fresh","expires_in_seconds":3600}"#,
+        );
+        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let (endpoint, seen) = serve_scripted(vec![upload, ok]);
+        let dir = outbox_scratch("upload-at-submit");
+        let mut config = evidence_config(true);
+        config.endpoint = endpoint;
+        config.outbox_path = Some(dir.clone());
+        let t = HttpSageTransport::new(config).unwrap();
+
+        crate::outbox::spool_with(
+            &dir,
+            "sage_remember",
+            Some(t.signer.agent_id()),
+            br#"{"content":"a fact with evidence"}"#,
+            false,
+            crate::outbox::Extras {
+                evidence: Some("datasheet rev B: rated 40 kW"),
+                supersedes: None,
+            },
+        )
+        .expect("the record spools");
+
+        let tally = t.drain_outbox_now();
+        assert_eq!(tally.delivered, 1, "the record is delivered");
+
+        let bodies = seen.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "one upload, then one submit: {bodies:?}");
+        assert!(
+            bodies[0].contains("datasheet rev B"),
+            "the upload comes FIRST and carries the source: {bodies:?}"
+        );
+        assert!(
+            bodies[1].contains("ev-fresh"),
+            "the submit carries the id that upload just minted: {bodies:?}"
+        );
+    }
+
+    /// #871 PIECE C — THE LOSS. A queued record whose evidence id has EXPIRED is dead-lettered.
+    ///
+    /// The id is uploaded when the record is QUEUED ([`Self::with_evidence`], called from
+    /// [`Self::spool_write`]) and the node's TTL is one hour. A node slow enough to leave the
+    /// record queued past that hour makes the drain resubmit a body carrying a spent id, the node
+    /// answers `400 Invalid evidence_id`, `400` is a DEFINITE refusal, and the write leaves the
+    /// queue for the dead-letter directory — a MEMORY IS LOST, not merely delayed.
+    ///
+    /// Observed on this machine: 20 records in `~/.jack/sage-outbox/dead-letter`, each with the
+    /// reason `the node permanently refused this write (HTTP 400: {"detail":"evidence i…`.
+    ///
+    /// RED today: the record is dead-lettered and the queue empties. The fix re-arms the evidence
+    /// (a fresh upload) instead of replaying the spent id.
+    /// #928 item 4a — an expired id is refreshed ONCE and the record is delivered.
+    ///
+    /// The write is sound and only its provenance link went stale, so dead-lettering it costs the
+    /// operator the fact. The drain re-uploads the SOURCE the record still carries, patches the
+    /// fresh id into the body, and retries exactly once.
+    #[test]
+    fn an_expired_evidence_id_is_refreshed_once_and_delivered() {
+        let expired = http_response(
+            "400 Bad Request",
+            r#"{"detail":"evidence id ev-spent expired, already used"}"#,
+        );
+        let upload = http_response(
+            "201 Created",
+            r#"{"evidence_id":"ev-fresh","expires_in_seconds":3600}"#,
+        );
+        let ok = http_response("200 OK", r#"{"memory_id":"m1"}"#);
+        let (endpoint, seen) = serve_scripted(vec![expired, upload, ok]);
+        let dir = outbox_scratch("refresh-evidence");
+        let t = transport_with_outbox(&endpoint, &dir);
+
+        // Queued with the SOURCE beside it and a spent id in the body: exactly the shape a record
+        // that sat past the TTL has.
+        crate::outbox::spool_with(
+            &dir,
+            "sage_remember",
+            Some(t.signer.agent_id()),
+            br#"{"content":"a fact queued past the evidence TTL","evidence_id":"ev-spent"}"#,
+            false,
+            crate::outbox::Extras {
+                evidence: Some("datasheet rev B: rated 40 kW"),
+                supersedes: None,
+            },
+        )
+        .expect("the record spools");
+
+        let tally = t.drain_outbox_now();
+
+        assert_eq!(tally.delivered, 1, "the record is delivered, not lost");
+        assert_eq!(crate::outbox::count(&dir), 0, "it leaves the queue");
+        assert_eq!(
+            crate::outbox::dead_letter_count(&dir),
+            0,
+            "and never reaches the dead letter"
+        );
+        let bodies = seen.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "stale submit, one upload, one retry: {bodies:?}"
+        );
+        assert!(
+            bodies[1].contains("datasheet rev B"),
+            "the source must be re-uploaded so a fresh id can be minted: {bodies:?}"
+        );
+        let retried = &bodies[2];
+        assert!(
+            retried.contains("ev-fresh"),
+            "the retry must carry the FRESH id: {retried}"
+        );
+        assert!(
+            !retried.contains("ev-spent"),
+            "and not the spent one: {retried}"
+        );
+    }
+
+    /// #928 item 4b — an id refused TWICE ends in the dead letter with its reason, not a loop.
+    ///
+    /// The retry is once, so a node that stale-flags the refreshed id too must terminate: the
+    /// record stops, dead-lettered with the refusal beside it for a human to read.
+    #[test]
+    fn an_evidence_id_refused_twice_is_dead_lettered_with_its_reason() {
+        let expired = http_response(
+            "400 Bad Request",
+            r#"{"detail":"evidence id ev-spent expired, already used"}"#,
+        );
+        let still_bad = http_response(
+            "400 Bad Request",
+            r#"{"detail":"evidence id ev-fresh expired, already used"}"#,
+        );
+        let upload = http_response(
+            "201 Created",
+            r#"{"evidence_id":"ev-fresh","expires_in_seconds":3600}"#,
+        );
+        let (endpoint, seen) = serve_scripted(vec![expired, upload, still_bad]);
+        let dir = outbox_scratch("twice-refused");
+        let t = transport_with_outbox(&endpoint, &dir);
+
+        crate::outbox::spool_with(
+            &dir,
+            "sage_remember",
+            Some(t.signer.agent_id()),
+            br#"{"content":"a fact whose evidence keeps expiring","evidence_id":"ev-spent"}"#,
+            false,
+            crate::outbox::Extras {
+                evidence: Some("datasheet rev C"),
+                supersedes: None,
+            },
+        )
+        .expect("the record spools");
+
+        t.drain_outbox_now();
+
+        assert_eq!(
+            crate::outbox::count(&dir),
+            0,
+            "the record leaves the queue — a second refusal is terminal"
+        );
+        assert_eq!(
+            crate::outbox::dead_letter_count(&dir),
+            1,
+            "it is dead-lettered so a human can see it"
+        );
+        let dead = dir.join(crate::outbox::DEAD_LETTER_DIR_NAME);
+        let note = std::fs::read_dir(&dead)
+            .expect("the dead-letter directory")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|path| path.to_string_lossy().ends_with(".reason.txt"))
+            .expect("a reason beside the record");
+        let reason = std::fs::read_to_string(&note).expect("read the reason");
+        assert!(
+            reason.contains("HTTP 400"),
+            "the reason must quote what the node said: {reason}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "stale submit, upload, retry — and it stops there"
+        );
+    }
+
+    /// A node that accepts every connection, waits `delay` (so a drain holds the lock long
+    /// enough to be raced), then answers 2xx — recording each body it was handed.
+    fn serve_always(delay: std::time::Duration) -> (String, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else { return };
+                let sink = Arc::clone(&sink);
+                std::thread::spawn(move || {
+                    let request = read_full_request(&mut sock);
+                    sink.lock().unwrap().push(request);
+                    std::thread::sleep(delay);
+                    let _ = sock.write_all(accepted_submit().as_bytes());
+                    let _ = sock.flush();
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen)
+    }
+
+    /// Queue one record per fact, exactly as the turn thread leaves them before it answers.
+    fn spool_facts(dir: &std::path::Path, agent: &str, facts: &[&str]) {
+        for fact in facts {
+            let body = format!(r#"{{"content":"{fact}"}}"#);
+            crate::outbox::spool_with(
+                dir,
+                "sage_remember",
+                Some(agent),
+                body.as_bytes(),
+                false,
+                crate::outbox::Extras {
+                    evidence: None,
+                    supersedes: None,
+                },
+            )
+            .expect("the record spools");
+        }
+    }
+
+    /// Run `body` in a REAL child process (a thread cannot stand in for a process), returning its
+    /// pid. The child leaves through `_exit`, so it never unwinds into the test harness.
+    #[cfg(target_os = "linux")]
+    fn in_child(body: impl FnOnce()) -> libc::pid_t {
+        // SAFETY: `fork` with no lock held by this thread; the child only calls harness-free code.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            body();
+            // SAFETY: in the child, a plain exit is what is wanted.
+            unsafe { libc::_exit(0) }
+        }
+        pid
+    }
+
+    /// Reap a child started by [`in_child`].
+    #[cfg(target_os = "linux")]
+    fn reap(pid: libc::pid_t) {
+        let mut status = 0;
+        // SAFETY: `pid` came from our own `fork`; `status` is a valid out-param.
+        unsafe { libc::waitpid(pid, &mut status, 0) };
+    }
+
+    /// #928 item 2 — a session killed hard before its first upload loses nothing.
+    ///
+    /// The child queues the turn's three records and is SIGKILLed before any of them reaches the
+    /// node. `SIGKILL` runs no handler and no `Drop`, so nothing tidies up on its behalf: the
+    /// records exist only because they were on disk first. The next start must deliver all three,
+    /// in the order they were queued, exactly once each.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sigkill_before_the_first_upload_delivers_every_record_once_on_the_next_start() {
+        let (endpoint, seen) = serve_always(std::time::Duration::ZERO);
+        let dir = outbox_scratch("928-crash");
+        let facts = ["first", "second", "third"];
+
+        let pid = in_child(|| {
+            let t = transport_with_outbox(&endpoint, &dir);
+            spool_facts(&dir, t.signer.agent_id(), &facts);
+            // Alive, holding the queue: the parent kills us by pid.
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while crate::outbox::count(&dir) < facts.len() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child never queued all {} records",
+                facts.len()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing uploaded yet");
+        // SAFETY: `pid` is our own child, still running.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        reap(pid);
+
+        assert_eq!(
+            crate::outbox::count(&dir),
+            facts.len(),
+            "the kill loses nothing that was queued"
+        );
+
+        // The "next start": an ordinary drain against the same directory.
+        let t = transport_with_outbox(&endpoint, &dir);
+        let tally = t.drain_outbox_now();
+
+        assert_eq!(tally.delivered, 3, "every record is delivered");
+        assert_eq!(crate::outbox::count(&dir), 0, "the queue is empty");
+        let bodies = seen.lock().unwrap();
+        let delivered: Vec<&str> = bodies.iter().map(|raw| raw.as_str()).collect();
+        assert_eq!(
+            delivered.len(),
+            3,
+            "each record once, not twice: {bodies:?}"
+        );
+        for (index, fact) in facts.iter().enumerate() {
+            assert!(
+                delivered[index].contains(fact),
+                "record {index} must still be `{fact}` in order: {bodies:?}"
+            );
+        }
+    }
+
+    /// #928 item 3 — two PROCESSES draining at once deliver each record once.
+    ///
+    /// The in-process mutex cannot see another process. What stops the second one is the
+    /// cross-process `flock` on `.drain.lock`, and because it is NON-blocking the loser skips
+    /// (the record is safe on disk) instead of submitting it a second time. The node is slow
+    /// enough that both children are inside the drain together — without the lock this row
+    /// counts six deliveries rather than three.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_processes_draining_at_once_deliver_each_record_once() {
+        let (endpoint, seen) = serve_always(std::time::Duration::from_millis(80));
+        let dir = outbox_scratch("928-twice");
+        let facts = ["alpha", "beta", "gamma"];
+        let t = transport_with_outbox(&endpoint, &dir);
+        spool_facts(&dir, t.signer.agent_id(), &facts);
+        drop(t);
+
+        let drain = || {
+            let t = transport_with_outbox(&endpoint, &dir);
+            t.drain_outbox_now();
+        };
+        let first = in_child(drain);
+        let second = in_child(drain);
+        reap(first);
+        reap(second);
+
+        assert_eq!(crate::outbox::count(&dir), 0, "the queue is empty");
+        let bodies = seen.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            facts.len(),
+            "each record reaches the node exactly once, not once per process: {bodies:?}"
+        );
+        for fact in facts {
+            let hits = bodies.iter().filter(|raw| raw.contains(fact)).count();
+            assert_eq!(hits, 1, "`{fact}` was sent {hits} times: {bodies:?}");
+        }
     }
 }
 

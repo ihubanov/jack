@@ -992,6 +992,45 @@ impl SageTransport for CliTransport {
         }
     }
 
+    /// #871: pure memory; the live wire is the only mode with a staging buffer.
+    fn take_staged(&self) -> Vec<RememberRequest> {
+        match &*self.mode() {
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take_staged(),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                Vec::new()
+            }
+        }
+    }
+
+    /// #871: DISK FIRST, on the turn thread. Local writes only — after this nothing is lost.
+    fn spool_taken_staged(&self, pending: &[RememberRequest]) -> (usize, Vec<RememberRequest>) {
+        match &*self.mode() {
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .spool_taken_staged(pending),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                (0, pending.to_vec())
+            }
+        }
+    }
+
+    /// #871: submit what the outbox could not carry — network, so the detached thread's half.
+    fn submit_unspooled(&self, unspooled: &[RememberRequest]) -> jack_sage::DrainTally {
+        match &*self.mode() {
+            TransportMode::Live(t) => t
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .submit_unspooled(unspooled),
+            TransportMode::Staging(_) | TransportMode::Broken(_) | TransportMode::Refused(_) => {
+                jack_sage::DrainTally::default()
+            }
+        }
+    }
+
     fn drop_staged(&self) -> usize {
         match &*self.mode() {
             TransportMode::Live(t) => t
@@ -1084,7 +1123,51 @@ pub(crate) struct SageSurface {
     /// already paid one failed check for it.
     #[cfg(feature = "live-transport")]
     promote_failed: Arc<std::sync::atomic::AtomicBool>,
+    /// **#871** — the session's one ordered commit thread. Shared across `Clone`s because the
+    /// order it keeps is *between turns*: a per-clone worker would lose it.
+    #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+    commit_worker: Arc<CommitWorker>,
+    /// **#928** — the outcome of the last detached commit, set when the worker reports it.
+    ///
+    /// The turn is answered before the outcome exists, so it cannot be read off the [`TurnCommit`]
+    /// any more. Shared across `Clone`s for the same reason the worker is.
+    #[cfg(feature = "live-transport")]
+    last_commit: Arc<std::sync::Mutex<Option<CommitOutcome>>>,
 }
+
+/// What a detached commit achieved (#928), for a caller that arrived after the turn was answered.
+#[cfg(feature = "live-transport")]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct CommitOutcome {
+    /// Records the node took and that are durable.
+    pub committed: usize,
+    /// Records the node holds `proposed`, plus the node's own verdicts for them.
+    pub held: usize,
+    pub held_verdicts: Vec<String>,
+    /// Records that did not land.
+    pub failed: usize,
+}
+
+/// **#871** — the session-scoped commit thread: a queue, and the handle used to join it at exit.
+///
+/// One thread for the session rather than one per turn, because two of the rows need exactly that:
+/// two turns keep their commit ORDER, and the exit can WAIT for the queue instead of racing the
+/// process out from under it. The turn thread only takes the staged buffer (memory, no I/O) and
+/// answers, so a turn never waits for a commit.
+///
+/// Started lazily on the first job, so a session that never commits pays no thread, and torn down
+/// by [`SageSurface::join_commit_worker`], which drops the sender and joins.
+#[derive(Debug, Default)]
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+struct CommitWorker {
+    /// The queue's sender. `None` before the thread starts and again after the join drops it.
+    tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<CommitJob>>>,
+    /// The join handle, taken once at exit. `None` kept as the joined state.
+    handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// One queued commit, run by the worker against a surface of its own.
+type CommitJob = Box<dyn FnOnce(&SageSurface) + Send>;
 
 /// **#733** — the backoff and reported-transition state for re-attaching a restarted node.
 ///
@@ -1109,6 +1192,15 @@ struct ReattachState {
     /// 146 degraded recalls says it once instead of 146 times.
     lost_reported: std::sync::atomic::AtomicBool,
 }
+
+/// #871: how long an exit waits for the commit worker, at most.
+///
+/// The remaining work is network, against a node that may be slow for minutes (23 records at ~44 s
+/// was 1008 s). Every record is already on disk by then, so the bound covers the common fast case
+/// — a queue that drains in milliseconds — and anything left is delivered by the next session's
+/// retrier instead of being waited out.
+#[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+const EXIT_COMMIT_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How long a failed #885 promote probe waits before the next one. Not a doubling ladder: a turn
 /// boundary is already minutes apart when a human is reading, and a lane's turns can be seconds
@@ -1329,6 +1421,9 @@ impl SageSurface {
             promote: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(feature = "live-transport")]
             promote_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            commit_worker: Arc::new(CommitWorker::default()),
+            #[cfg(feature = "live-transport")]
+            last_commit: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1909,13 +2004,15 @@ impl SageSurface {
     ///
     /// A spawned drain dies with the process, so a clean exit runs this synchronously. Fail-soft
     /// and `None` without a live wire: an exit must never fail on housekeeping.
+    ///
+    /// Returns what the pass achieved (#928) — this drain is the only place the turn's queued
+    /// records actually reach the node, so it is where the outcome can be counted at all.
     #[cfg(feature = "live-transport")]
-    pub(crate) fn drain_outbox_on_exit(&self) {
-        let _ = self
-            .sage
+    pub(crate) fn drain_outbox_on_exit(&self) -> Option<jack_sage::DrainTally> {
+        self.sage
             .client()
             .transport()
-            .live(|live| live.drain_outbox_now());
+            .live(|live| live.drain_outbox_now())
     }
 
     /// #711: the process is exiting — no more held-retry sleeps.
@@ -1945,6 +2042,103 @@ impl SageSurface {
             .unwrap_or(0)
     }
 
+    /// **#871** — hand one unit of end-of-turn commit work to the session's ordered commit thread.
+    ///
+    /// This is the turn thread's whole cost on the commit path: a queue push, never a wait on the
+    /// node. The FIFO order is the point — two turns keep their commits in turn order.
+    ///
+    /// The thread starts on the first job. If it cannot be started, or the queue has closed, the
+    /// job runs on this thread instead: slow, but never lost.
+    #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+    pub(crate) fn queue_commit(&self, job: impl FnOnce(&SageSurface) + Send + 'static) {
+        let mut tx = self
+            .commit_worker
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if tx.is_none() {
+            let (new_tx, rx) = std::sync::mpsc::channel::<CommitJob>();
+            // The worker runs work against a surface of its own; every clone shares this worker,
+            // so one thread serves the whole session.
+            let worker_surface = self.clone();
+            let spawned = std::thread::Builder::new()
+                .name("jack-sage-commit".to_string())
+                .spawn(move || {
+                    for job in rx {
+                        // A panicking job must not take the queue down with it: the next turn's
+                        // commit still has to run.
+                        let surface = worker_surface.clone();
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            job(&surface);
+                        }));
+                    }
+                });
+            match spawned {
+                Ok(handle) => {
+                    *self
+                        .commit_worker
+                        .handle
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                    *tx = Some(new_tx);
+                }
+                Err(_) => {
+                    drop(tx);
+                    job(self);
+                    return;
+                }
+            }
+        }
+        let sent = tx
+            .as_ref()
+            .expect("armed just above")
+            .send(Box::new(job) as CommitJob);
+        drop(tx);
+        // A failed send hands the job back; the queue is closed by then, so run it here.
+        if let Err(err) = sent {
+            (err.0)(self);
+        }
+    }
+
+    /// **#871** — the exit waits for any queued commit, but only up to [`EXIT_COMMIT_BOUND`].
+    ///
+    /// The worker's remaining work is the NETWORK half of an already-spooled queue, so it can run
+    /// for minutes behind a slow node (23 records at ~44 s was 1008 s). A human pressing ctrl+d
+    /// must not wait that out. By the time this is called every record is already in the durable
+    /// outbox — the turn thread put it there before answering — so leaving early loses nothing:
+    /// the next session's retrier delivers the rest.
+    ///
+    /// The bound is for the common fast case, where the queue drains in milliseconds and the exit
+    /// is immediate. Dropping the sender still ends the worker after the queue is empty; only the
+    /// WAIT is bounded, never the work.
+    #[cfg_attr(not(feature = "live-transport"), allow(dead_code))]
+    pub(crate) fn join_commit_worker(&self) {
+        let handle = self
+            .commit_worker
+            .handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(
+            self.commit_worker
+                .tx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+        let Some(handle) = handle else {
+            return;
+        };
+        // Join on a helper thread so the wait can be timed out; a plain `join` has none.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ = handle.join();
+            let _ = done_tx.send(());
+        });
+        // A timeout is normal, not an error: what is left is on disk for the next session.
+        let _ = done_rx.recv_timeout(EXIT_COMMIT_BOUND);
+    }
+
     fn wrap(transport: CliTransport) -> Self {
         Self {
             sage: HookedSage::new(transport),
@@ -1955,7 +2149,24 @@ impl SageSurface {
             promote: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(feature = "live-transport")]
             promote_failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            commit_worker: Arc::new(CommitWorker::default()),
+            #[cfg(feature = "live-transport")]
+            last_commit: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// **#928** — the last detached commit's outcome, once the worker has reported it.
+    ///
+    /// The turn is answered before the node has spoken, so a caller that wants the real numbers
+    /// joins the worker first ([`Self::join_commit_worker`]) and then reads this. `None` until a
+    /// commit has actually been reported.
+    #[cfg(feature = "live-transport")]
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn last_commit_outcome(&self) -> Option<CommitOutcome> {
+        self.last_commit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Record a fact through `jack-sage`, returning the observed staging result.
@@ -2439,29 +2650,38 @@ impl SageSurface {
         staged
     }
 
-    /// **#497**: hand this turn's staged records to the durable outbox and return AT ONCE.
+    /// **#871**: take this turn's staged records out of the buffer — pure memory, no network.
     ///
-    /// The verified turn end no longer blocks on the node: [`Self::commit_staged`] waits for the
-    /// whole submit, so a slow or fencing node kept the operator's next message behind it. The
-    /// outbox and its backoff retrier (#125/#556) already deliver a spooled record across turns
-    /// and restarts — the turn only stops doing the waiting.
-    ///
-    /// The recall memo is deliberately NOT invalidated here: nothing is durable yet, so a queued
-    /// record must not make recall think the store changed. The detached commit invalidates once
-    /// the retrier has actually landed it (`commit_verified_detached`).
-    ///
-    /// # Errors
-    ///
-    /// A submit failure for a record the outbox could not take (a replacement, or an unarmed
-    /// outbox), so nothing is silently dropped.
+    /// This is the only part of the end-of-turn commit the turn thread still does. Everything the
+    /// commit needs the NODE for — the per-record evidence upload, the spool write, the drain and
+    /// the hold read-back — happens afterwards in [`Self::spool_taken_staged`] on a detached
+    /// thread.
     #[cfg(feature = "live-transport")]
-    pub(crate) fn queue_staged(&self) -> Result<jack_sage::StagedCommit, SageError> {
-        let counts = self.sage.client().queue_staged();
-        if let Err(err) = &counts {
-            // #909: one session warning on the first ownership refusal; the error is unchanged.
-            announce_domain_refusal(err);
-        }
-        counts
+    pub(crate) fn take_staged(&self) -> Vec<RememberRequest> {
+        self.sage.client().take_staged()
+    }
+
+    /// **#871**: spool records [`Self::take_staged`] already took — DISK FIRST, on the turn thread.
+    ///
+    /// Local writes only, so this is cheap enough to run before the turn is answered: once it
+    /// returns, a kill, a crash or a bounded exit loses nothing. It returns the count that reached
+    /// the outbox plus the records that did not, which the caller submits via
+    /// [`Self::submit_unspooled`] on the detached thread.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn spool_taken_staged(
+        &self,
+        pending: &[RememberRequest],
+    ) -> (usize, Vec<RememberRequest>) {
+        self.sage.client().spool_taken_staged(pending)
+    }
+
+    /// **#871**: submit what the outbox could not carry. Network, so never on the turn thread.
+    ///
+    /// The refusal is logged rather than counted — by the time this runs the turn has already been
+    /// answered, so the log is the only channel left.
+    #[cfg(feature = "live-transport")]
+    pub(crate) fn submit_unspooled(&self, unspooled: &[RememberRequest]) -> jack_sage::DrainTally {
+        self.sage.client().submit_unspooled(unspooled)
     }
 
     /// §13.8: commit every fact the model staged this turn, returning how many landed.
@@ -3291,39 +3511,56 @@ impl SageMemorySink {
             // already spools to (#125/#556), and the backoff retrier delivers them. `queued` is
             // the count the spool call itself returned — the records that really went into the
             // outbox — never a `committed` tally this path cannot know yet.
-            match self.surface.queue_staged() {
-                Ok(counts) => {
-                    // #497: the hold evidence (#448/#831/#798) is still read back — but the read
-                    // back of a QUEUED record can only happen once the retrier has delivered it,
-                    // so it runs on a detached thread: the operator is not made to wait for a
-                    // node that is slow, and a hold still settles and raises its streak.
-                    if counts.queued > 0 {
-                        let surface = self.surface.clone();
-                        let submitted = submitted.clone();
-                        std::thread::spawn(move || {
-                            commit_verified_detached(&surface, submitted, gate_active);
-                        });
-                    }
-                    // The counts are what the outbox call actually reported: records queued (or,
-                    // for a record the outbox could not take, submitted and counted by the
-                    // read-back). Never a `committed` tally this path cannot know yet.
-                    let (held_verdicts, unjudged) = if counts.held > 0 {
-                        settle_held_verdicts(&self.surface, &submitted, gate_active, counts.held)
-                    } else {
-                        (Vec::new(), 0)
-                    };
-                    Ok(TurnCommit {
-                        committed: counts.committed,
-                        dropped: 0,
-                        held: counts.held,
-                        held_verdicts,
-                        unjudged,
-                        unverified: counts.unverified,
-                        queued: counts.queued,
-                    })
+            // #871: the commit's NETWORK half is off the turn thread too, not just its
+            // hold read-back.
+            //
+            // #497 detached the read-back, but `queue_staged` still ran here, and it submits:
+            // each record pays an evidence upload (#457) before it can be spooled, and every
+            // submit waits on the node. A slow node therefore held the TURN open for the whole
+            // buffer — 23 staged records at a ~44 s upload each was a 1008 s tail, during which
+            // the operator's next message could not start a turn.
+            //
+            // So the turn thread takes the buffer (pure memory, no I/O) and answers at once; the
+            // spool, the drain and the hold read-back all run detached. Nothing is lost by that:
+            // the outbox and its retrier are the delivery path either way, and the records are
+            // handed over before the turn is answered.
+            // #871: DISK FIRST, and it is why the exit no longer has to wait long.
+            //
+            // The evidence upload moved next to the SUBMIT (in the drain), not to queue time, so
+            // the spool is only a local write per record. That is cheap enough to stay on the turn
+            // thread — and it must, because the moment it returns, every record is on disk in
+            // queue order and a kill, a crash or a shutdown loses nothing. Only what the outbox
+            // could not take (an unarmed or failed outbox) still needs the network, and only that
+            // goes to the detached worker.
+            let pending = self.surface.take_staged();
+            let handed = pending.len();
+            if !pending.is_empty() {
+                let (queued, unspooled) = self.surface.spool_taken_staged(&pending);
+                if queued > 0 || !unspooled.is_empty() {
+                    // The drain and the hold read-back are the slow half: network, so detached.
+                    let submitted = submitted.clone();
+                    // #871: onto the SESSION's one commit thread, not a fresh thread per turn. Two
+                    // turns must keep their commit order, and the exit has to be able to join it.
+                    // #928: ONE closure for both halves, so the outcome is reported once.
+                    self.surface
+                        .queue_commit(Box::new(move |surface: &SageSurface| {
+                            commit_verified_detached(surface, submitted, gate_active, unspooled);
+                        }));
                 }
-                Err(err) => Err(commit_failure_reason(&err.to_string())),
             }
+            // The count reported is what the turn thread actually handed over. A record the outbox
+            // refuses from the detached thread is logged, not returned — by then the turn has been
+            // answered. `committed` stays 0 by the argument above: this path cannot know what the
+            // node has taken yet.
+            Ok(TurnCommit {
+                committed: 0,
+                dropped: 0,
+                held: 0,
+                held_verdicts: Vec::new(),
+                unjudged: 0,
+                unverified: 0,
+                queued: handed,
+            })
         } else {
             // §13.8 (`:530`): an unverified turn used to drop EVERYTHING staged. #919 keeps the
             // half the model actually grounded — the check that ran, the file it read — because
@@ -3362,15 +3599,48 @@ impl SageMemorySink {
 ///
 /// A read-back failure, logged by the caller. Never a lost record: the outbox owns delivery.
 #[cfg(feature = "live-transport")]
-fn commit_verified_detached(surface: &SageSurface, submitted: Vec<String>, gate_active: bool) {
+fn commit_verified_detached(
+    surface: &SageSurface,
+    submitted: Vec<String>,
+    gate_active: bool,
+    unspooled: Vec<RememberRequest>,
+) {
     // One attempt now, on this thread, so the read-back below describes records the node has
     // actually seen. A node still too slow leaves the record queued and the retrier keeps at it.
-    surface.drain_outbox_on_exit();
-    match surface.settle_holds(&submitted, gate_active) {
+    let mut tally = surface.drain_outbox_on_exit().unwrap_or_default();
+    if !unspooled.is_empty() {
+        // Nowhere to queue these: submit them here and add what that achieved, so one report
+        // covers the whole turn instead of the outbox half alone.
+        let inline = surface.submit_unspooled(&unspooled);
+        tally.delivered += inline.delivered;
+        tally.held += inline.held;
+        tally.failed += inline.failed;
+    }
+    report_commit_outcome(surface, &submitted, gate_active, tally);
+}
+
+/// Say how a detached commit went (#928): settle this turn's held rows, then report.
+///
+/// The turn was answered long before this runs, so this is the only place the outcome can be told
+/// at all. Both detached paths — the outbox drain and the inline submit of what the outbox could
+/// not carry — funnel their tally through here, so neither can report nothing.
+#[cfg(feature = "live-transport")]
+fn report_commit_outcome(
+    surface: &SageSurface,
+    submitted: &[String],
+    gate_active: bool,
+    tally: jack_sage::DrainTally,
+) {
+    let (queued_held, held_verdicts, failed) = match surface.settle_holds(submitted, gate_active) {
         Some(settle) => {
-            for verdict in settle.verdicts {
+            for verdict in &settle.verdicts {
                 jack_provider::debug::log(&format!("sage-submit: queued write: {verdict}"));
             }
+            (
+                settle.held,
+                settle.held_verdicts,
+                tally.failed + settle.failed,
+            )
         }
         // #708 layer 3: a judge that cannot be asked is a STATE of this session; raised through
         // the once-per-cause watch rather than once per record.
@@ -3378,60 +3648,62 @@ fn commit_verified_detached(surface: &SageSurface, submitted: Vec<String>, gate_
             if let Some(reason) = crate::sage_node::judge_unavailable() {
                 crate::vitals::warn_cause(crate::vitals::Cause::JudgeTimeout, &reason);
             }
+            (0, Vec::new(), tally.failed)
         }
+    };
+    // A row read back `proposed` is often also in the queue, so the two counts overlap: the larger
+    // is this turn's held count, never the sum.
+    let held = queued_held.max(tally.held);
+    // Record it for a caller that arrives after the turn was answered (#928).
+    *surface
+        .last_commit
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(CommitOutcome {
+        committed: tally.delivered,
+        held,
+        held_verdicts: held_verdicts.clone(),
+        failed,
+    });
+    // The debug line always carries the real numbers; the operator gets at most one quiet line,
+    // and only when there is something to say.
+    jack_provider::debug::log(&format!(
+        "jack-memory: detached commit done committed={} held={held} failed={failed} verdicts={}",
+        tally.delivered,
+        held_verdicts.join("; ")
+    ));
+    if let Some(line) = commit_report(tally.delivered, held, &held_verdicts, failed) {
+        crate::notice_sink::emit(&line);
     }
 }
 
-/// The held-verdict text for a turn's submitted records, read back from the node's own review
-/// queue (#448/#831).
+/// The one quiet operator line for a detached commit's outcome (#928), or `None` when there is
+/// nothing to report.
 ///
-/// Extracted unchanged from the verified turn end so the blocking and #497-detached paths quote
-/// the node the same way. `held` caps the verdicts: each one is a claim about one held record, so
-/// a turn may never carry more verdicts than it has held records.
+/// The turn is already answered by the time this can be built, so it is the only place `committed`,
+/// `held` and `failed` can be told at all. `held` carries the node's own reason and probability,
+/// the first one only: this is a notice, not the review queue.
 #[cfg(feature = "live-transport")]
-fn settle_held_verdicts(
-    surface: &SageSurface,
-    submitted: &[String],
-    gate_active: bool,
+fn commit_report(
+    committed: usize,
     held: usize,
-) -> (Vec<String>, usize) {
-    if held == 0 {
-        return (Vec::new(), 0);
+    held_verdicts: &[String],
+    failed: usize,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if committed > 0 {
+        parts.push(format!("stored {committed} fact(s) in SAGE"));
     }
-    // #831: the rows the node's local judge held are settled HERE through the main route — the
-    // local judge may only accept, so a row it scored at p=0.03-0.25 for a lasting memory is not
-    // lost irreversibly. A row the main route could not settle stays held and keeps the node's
-    // own reason.
-    //
-    // #448/#503: the verdict TEXT still comes from the node. Only a row that stays held is
-    // quoted, so the judge's per-row reason survives; the startup probe is the fallback when the
-    // queue cannot be read at all.
-    let (mut verdicts, unjudged) = match surface.settle_holds(submitted, gate_active) {
-        Some(settle) => {
-            // Truncate BEFORE classifying: the count must describe the verdicts the receipt will
-            // actually quote.
-            let mut verdicts = settle.verdicts;
-            verdicts.truncate(held);
-            let unjudged = verdicts
-                .iter()
-                .filter(|v| jack_sage::is_unjudged_hold(v.as_str()))
-                .count();
-            (verdicts, unjudged)
-        }
-        None => match crate::sage_node::judge_unavailable() {
-            Some(reason) => {
-                // #708 layer 3: a judge that cannot be asked is a STATE of this session, and this
-                // path runs on every held write — so it is raised through the once-per-cause watch
-                // rather than once per record, which is what the `unjudged` count already reports.
-                crate::vitals::warn_cause(crate::vitals::Cause::JudgeTimeout, &reason);
-                (vec![format!("judge unavailable: {reason}"); held], held)
-            }
-            None => (Vec::new(), 0),
-        },
-    };
-    // Never carry more verdicts than the read-back says are held.
-    verdicts.truncate(held);
-    (verdicts, unjudged)
+    if held > 0 {
+        let verdicts = match held_verdicts.first() {
+            Some(verdict) => format!(" ({verdict})"),
+            None => String::new(),
+        };
+        parts.push(format!("{held} fact(s) held for review{verdicts}"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} fact(s) failed"));
+    }
+    (!parts.is_empty()).then(|| format!("memory: {}", parts.join("; ")))
 }
 
 /// The verified turn end for a single-tool run (`--invoke-tool --invoke-tool-commit`, #364).
@@ -5379,6 +5651,11 @@ fn gate_route_note(
 pub(crate) struct HeldSettle {
     /// One verdict line per input row, in queue order: what it was settled on, or why it is held.
     verdicts: Vec<String>,
+    /// Rows still held: the local score held them, or the route settled nothing, so the node's own
+    /// verdict stands. These are exactly the rows whose line is kept in [`Self::held_verdicts`].
+    held: usize,
+    /// The [`Self::held`] lines, kept apart so the turn-end report can quote them (#928).
+    held_verdicts: Vec<String>,
     /// Rows the main route accepted.
     accepted: usize,
     /// Rows the main route rejected.
@@ -5414,6 +5691,8 @@ fn settle_held_items(
         let local = (item.p_yes.is_finite() && item.p_yes > 0.0).then_some(item.p_yes);
         let Some(content) = judgeable_text(item) else {
             out.verdicts.push(held_verdict_text(item));
+            out.held += 1;
+            out.held_verdicts.push(held_verdict_text(item));
             continue;
         };
         let (verdict, why) = gate_verdict_reasoned(local, &content, main, local_judge);
@@ -5425,6 +5704,8 @@ fn settle_held_items(
             if let Some(why) = why {
                 line.push_str(&format!(" (the main route settled nothing: {why})"));
             }
+            out.held += 1;
+            out.held_verdicts.push(line.clone());
             out.verdicts.push(line);
             continue;
         }
@@ -7353,16 +7634,25 @@ mod tests {
 
         let commit = sink
             .finish_turn_with_gate(true, true)
-            .expect("the submit must land");
+            .expect("the turn must be answered");
+        // The turn thread only handed the record over; it cannot know the node's verdict yet.
+        assert_eq!(commit.committed, 0, "the turn cannot know yet: {commit:?}");
+        assert_eq!(commit.held, 0, "the turn cannot know yet: {commit:?}");
+        // #928: the turn is answered before the node has spoken, so the outcome arrives on the
+        // commit thread. Join it and read what the worker reported.
+        surface.join_commit_worker();
+        let outcome = surface
+            .last_commit_outcome()
+            .expect("the worker must report an outcome for the turn");
         assert_eq!(
-            commit.committed, 0,
-            "a held write is not committed: {commit:?}"
+            outcome.committed, 0,
+            "a held write is not committed: {outcome:?}"
         );
         assert_eq!(
-            commit.held, 1,
-            "the queue's held row is this turn's write: {commit:?}"
+            outcome.held, 1,
+            "the queue's held row is this turn's write: {outcome:?}"
         );
-        let verdict = commit
+        let verdict = outcome
             .held_verdicts
             .first()
             .expect("the node's verdict must be carried");
@@ -7437,12 +7727,19 @@ mod tests {
 
         let commit = sink
             .finish_turn_with_gate(true, true)
-            .expect("the submit must land");
-        assert_eq!(commit.committed, 1, "{commit:?}");
-        assert_eq!(commit.held, 0, "{commit:?}");
+            .expect("the turn must be answered");
+        assert_eq!(commit.committed, 0, "the turn cannot know yet: {commit:?}");
+        // #928: the turn is answered before the node has spoken, so the outcome arrives on the
+        // commit thread. Join it and read what the worker reported.
+        surface.join_commit_worker();
+        let outcome = surface
+            .last_commit_outcome()
+            .expect("the worker must report an outcome for the turn");
+        assert_eq!(outcome.committed, 1, "{outcome:?}");
+        assert_eq!(outcome.held, 0, "{outcome:?}");
         assert!(
-            commit.held_verdicts.is_empty(),
-            "a committed write has no held verdict: {commit:?}"
+            outcome.held_verdicts.is_empty(),
+            "a committed write has no held verdict: {outcome:?}"
         );
     }
 
@@ -7481,35 +7778,47 @@ mod tests {
 
         let commit = sink
             .finish_turn_with_gate(true, true)
-            .expect("a held write is confirmed, so the commit must land");
-        assert_eq!(
-            commit.held, 1,
-            "the read-back saw `proposed`, so the write is held: {commit:?}"
-        );
+            .expect("the turn must be answered");
+        // The held count is a read-back the detached half makes, so the turn cannot have it yet.
+        assert_eq!(commit.held, 0, "the turn cannot know yet: {commit:?}");
         assert_eq!(
             commit.committed, 0,
             "a held write is NOT durable: {commit:?}"
         );
-        assert!(
-            commit.held_verdicts.is_empty(),
-            "the queue listed nothing, so no verdict may be invented: {commit:?}"
+        // #928: the turn is answered before the node has spoken, so the outcome arrives on the
+        // commit thread. Join it and read what the worker reported.
+        surface.join_commit_worker();
+        let outcome = surface
+            .last_commit_outcome()
+            .expect("the worker must report an outcome for the turn");
+        assert_eq!(
+            outcome.held, 1,
+            "the read-back saw `proposed`, so the write is held: {outcome:?}"
         );
-        // The model-visible line is the whole point: it must name the read-back observation,
-        // never a human review queue, and never "stored".
-        let receipt = commit
-            .receipt(true, None)
-            .expect("a held write must leave a receipt");
-        assert!(
-            receipt.contains("pending consensus at read-back"),
-            "the receipt must describe the read-back state: {receipt}"
-        );
-        assert!(
-            !receipt.contains("HELD FOR REVIEW") && !receipt.contains("held for review"),
-            "the receipt must not present a review queue: {receipt}"
+        assert_eq!(
+            outcome.committed, 0,
+            "a held write is NOT durable: {outcome:?}"
         );
         assert!(
-            !receipt.contains("stored"),
-            "a held fact must never be reported as durable: {receipt}"
+            outcome.held_verdicts.is_empty(),
+            "the queue listed nothing, so no verdict may be invented: {outcome:?}"
+        );
+        // The operator line is the whole point: it must report the hold, and never say the fact
+        // was stored.
+        let line = commit_report(
+            outcome.committed,
+            outcome.held,
+            &outcome.held_verdicts,
+            outcome.failed,
+        )
+        .expect("a held write must leave a report");
+        assert!(
+            line.contains("held for review"),
+            "the report must say the write is held: {line}"
+        );
+        assert!(
+            !line.contains("stored"),
+            "a held fact must never be reported as durable: {line}"
         );
     }
 
@@ -10361,5 +10670,215 @@ mod tests {
                 counts.landed()
             ),
         }
+    }
+
+    /// #871 — a staging surface with no node: the worker rows below hand it their own closures.
+    fn worker_surface() -> SageSurface {
+        SageSurface::wrap(CliTransport::new(TransportMode::Staging(
+            StagingTransport::default(),
+        )))
+    }
+
+    /// #871 row 1 — input typed during a commit starts its turn at once.
+    ///
+    /// The turn thread's whole cost on this path is the queue push, so a commit that takes the
+    /// operator's measured tail (596 commits over 30 s, longest 1008 s) must still be running
+    /// while the next turn is already free to begin.
+    #[test]
+    fn a_turn_queues_its_commit_and_does_not_wait_for_it() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let surface = worker_surface();
+        let running = std::sync::Arc::new(AtomicBool::new(false));
+        let release = std::sync::Arc::new(AtomicBool::new(false));
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let (r1, r2, r3) = (
+            std::sync::Arc::clone(&running),
+            std::sync::Arc::clone(&release),
+            std::sync::Arc::clone(&finished),
+        );
+        surface.queue_commit(move |_: &SageSurface| {
+            r1.store(true, Ordering::SeqCst);
+            while !r2.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            r3.store(true, Ordering::SeqCst);
+        });
+        for _ in 0..400 {
+            if running.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(running.load(Ordering::SeqCst), "the commit must start");
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "the commit is still running, so the turn did not wait for it"
+        );
+        release.store(true, Ordering::SeqCst);
+        surface.join_commit_worker();
+        assert!(finished.load(Ordering::SeqCst), "the commit does finish");
+    }
+
+    /// #871 row 2 — two turns keep the order their commits were queued in.
+    ///
+    /// The work is deliberately uneven, so order can only come from the FIFO queue and not from
+    /// finishing times.
+    #[test]
+    fn queued_commits_keep_the_order_they_were_queued_in() {
+        let surface = worker_surface();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        for n in 0..5u32 {
+            let seen = std::sync::Arc::clone(&seen);
+            surface.queue_commit(move |_: &SageSurface| {
+                let wait = if n % 2 == 0 { 30 } else { 5 };
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                seen.lock().unwrap().push(n);
+            });
+        }
+        surface.join_commit_worker();
+        assert_eq!(*seen.lock().unwrap(), vec![0, 1, 2, 3, 4]);
+    }
+
+    /// #928 item 1, the fast case — a commit already queued that finishes inside the bound is
+    /// waited for, so the common exit loses nothing and costs nothing.
+    #[test]
+    fn an_exit_waits_for_a_queued_commit_that_finishes_inside_the_bound() {
+        let surface = worker_surface();
+        let landed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&landed);
+        surface.queue_commit(move |_: &SageSurface| {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        surface.join_commit_worker();
+        assert!(
+            landed.load(std::sync::atomic::Ordering::SeqCst),
+            "the join waits for the commit instead of racing the exit"
+        );
+    }
+
+    /// A node that accepts and reads a request, then never answers it: the measured 60 s store.
+    #[cfg(feature = "live-transport")]
+    fn silent_node() -> (String, std::sync::Arc<std::sync::Mutex<usize>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        let counter = std::sync::Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut sock) = stream else { return };
+                let counter = std::sync::Arc::clone(&counter);
+                std::thread::spawn(move || {
+                    let _ = read_full_request(&mut sock);
+                    *counter.lock().unwrap() += 1;
+                    // Hold the answer past any exit bound: the client gives up first.
+                    std::thread::sleep(std::time::Duration::from_secs(60));
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen)
+    }
+
+    /// A live surface whose wire spools into `outbox`, against `base`.
+    #[cfg(feature = "live-transport")]
+    fn outbox_surface(base: &str, outbox: &std::path::Path) -> SageSurface {
+        let mut config = observed_wire_config(base);
+        config.outbox_path = Some(outbox.to_path_buf());
+        let live = jack_sage::HttpSageTransport::new(config).unwrap();
+        SageSurface::wrap(CliTransport::new(TransportMode::live(live)))
+    }
+
+    /// Queue `facts` straight into `outbox`, exactly as the turn thread leaves them before it
+    /// answers: durably on disk, with no network attempt behind them yet.
+    ///
+    /// The record is spooled under the surface's OWN agent id rather than a literal: the drain skips
+    /// a record naming a different signer (#561), so a fixture spooling `"agent"` was never reached
+    /// and a "nothing was sent" row passed for the wrong reason.
+    #[cfg(feature = "live-transport")]
+    fn queue_records(surface: &SageSurface, outbox: &std::path::Path, facts: &[&str]) {
+        let agent = surface
+            .sage
+            .client()
+            .transport()
+            .live(|t| t.agent_id().to_string())
+            .expect("the fixture surface is live");
+        for fact in facts {
+            let body = json!({ "content": fact }).to_string();
+            jack_sage::outbox::spool_as(outbox, "sage_remember", &agent, body.as_bytes())
+                .expect("the record spools");
+        }
+    }
+
+    /// #928 item 1, the bound — against a store that takes 60 s the exit returns inside its 3 s
+    /// bound, and every record is still in the outbox for the next session.
+    ///
+    /// The whole point of committing off the turn thread: a human pressing ctrl+d must not wait
+    /// out a slow node, and nothing may be lost by leaving early.
+    #[cfg(feature = "live-transport")]
+    #[test]
+    fn an_exit_returns_within_the_bound_when_the_store_is_slow_and_leaves_every_record_queued() {
+        let (base, seen) = silent_node();
+        let outbox = scratch_dir("928-exit-slow");
+        let surface = outbox_surface(&base, &outbox);
+        queue_records(&surface, &outbox, &["one", "two", "three"]);
+        assert_eq!(jack_sage::outbox::count(&outbox), 3, "all three are queued");
+
+        surface.queue_commit(|s: &SageSurface| {
+            let _ = s.drain_outbox_on_exit();
+        });
+        let started = std::time::Instant::now();
+        surface.join_commit_worker();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the exit must not wait the 60 s store out, took {elapsed:?}"
+        );
+        assert!(
+            *seen.lock().unwrap() > 0,
+            "the worker really did reach the node, so the wait was on the store"
+        );
+        assert_eq!(
+            jack_sage::outbox::count(&outbox),
+            3,
+            "every record is still queued for the next session"
+        );
+    }
+
+    /// #871 row 4 — a failing commit is reported once and does not take the queue down.
+    #[test]
+    fn a_failing_commit_is_absorbed_and_the_next_one_still_runs() {
+        let surface = worker_surface();
+        let after = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        surface.queue_commit(|_: &SageSurface| panic!("the node refused the write"));
+        let flag = std::sync::Arc::clone(&after);
+        surface.queue_commit(move |_: &SageSurface| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        surface.join_commit_worker();
+        assert!(
+            after.load(std::sync::atomic::Ordering::SeqCst),
+            "the panic is absorbed and the next turn's commit still runs"
+        );
+    }
+
+    /// #871 row 5 — nothing is lost when the process ends with the queue still full.
+    #[test]
+    fn an_exit_mid_queue_still_runs_every_queued_commit() {
+        let surface = worker_surface();
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for _ in 0..8u32 {
+            let runs = std::sync::Arc::clone(&runs);
+            surface.queue_commit(move |_: &SageSurface| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        surface.join_commit_worker();
+        assert_eq!(
+            runs.load(std::sync::atomic::Ordering::SeqCst),
+            8,
+            "every queued record is handed over before the exit completes"
+        );
     }
 }
