@@ -449,6 +449,15 @@ struct Slot<T> {
     fallback: AtomicBool,
     /// Set by [`Abandon`]'s drop: the worker must stop at its next opportunity.
     abandoned: AtomicBool,
+    /// #797 N1: cleared at the STORE, on the worker, before the result is published.
+    ///
+    /// This lived in [`Abandon`] and only the lead's poll disarmed it, so a drop between the
+    /// worker's store and the lead's next poll found it still armed and cancelled a token
+    /// belonging to a helper that had already finished — the runner reads `is_cancelled()`
+    /// afterwards and recorded a completed helper `Cancelled`. Disarming at the store closes that
+    /// window: after it, the only thing a drop can still do is set `abandoned`, which is true
+    /// anyway. It is in `Slot` and not in `Abandon` because the worker has no `Abandon`.
+    armed: AtomicBool,
     waker: AtomicWaker,
     /// #921 review (2): the waker of the poll **in flight** on the worker, registered there.
     ///
@@ -470,9 +479,6 @@ struct Slot<T> {
 struct Abandon<T> {
     slot: Arc<Slot<T>>,
     token: Option<crate::tasks::CancelToken>,
-    /// #921 review (1): cleared once the run has actually finished. An atomic so the polling
-    /// closure can disarm through the shared borrow it holds (and so the future stays `Sync`).
-    armed: AtomicBool,
 }
 
 impl<T> Drop for Abandon<T> {
@@ -484,7 +490,9 @@ impl<T> Drop for Abandon<T> {
         // The runner reads `is_cancelled()` after that drop, so every completed helper was recorded
         // `Cancelled` (and a helper kept for `continue_named` could not take another round). A
         // disarmed drop leaves the token alone; only a real stop cancels.
-        if self.armed.load(Ordering::SeqCst) {
+        // #797 N1: the flag is the SLOT's, and the worker clears it at the store, so a drop during
+        // window between that store and the lead's next poll is a finish too.
+        if self.slot.armed.load(Ordering::SeqCst) {
             if let Some(token) = &self.token {
                 token.cancel();
             }
@@ -501,7 +509,7 @@ impl<T> Drop for Abandon<T> {
 impl<T> Abandon<T> {
     /// A run that has returned is not being abandoned, so its token stays uncancelled.
     fn disarm(&self) {
-        self.armed.store(false, Ordering::SeqCst);
+        self.slot.armed.store(false, Ordering::SeqCst);
     }
 }
 
@@ -539,6 +547,7 @@ where
         enter_waker: AtomicWaker::new(),
         fallback: AtomicBool::new(false),
         abandoned: AtomicBool::new(false),
+        armed: AtomicBool::new(true),
         waker: AtomicWaker::new(),
         work_waker: AtomicWaker::new(),
     });
@@ -568,6 +577,15 @@ where
     // without the fallback, every helper spawned by a clean operator turn landed on the strictest
     // origin and was refused anything outside the workspace. `current_origin()` is what the rest of
     // the turn reads on this thread, so it is the honest answer for a caller that is a turn.
+    //
+    // #797 N2: that fallback is only as good as its callers. `current_origin()` reads whatever the
+    // CALLING thread happens to hold, so if a caller ever reaches `off_thread` on a thread that is
+    // not a turn — a pool worker, a timer, a plain `thread::spawn` — the helper inherits that
+    // thread's origin, up to and including `Operator`, and can be authorised for tools the run had
+    // no claim to (#419). It never fails closed on its own. The safety therefore rests on **every
+    // caller installing a scope** on its thread before it spawns: with a scope installed `capture()`
+    // answers and the fallback is not reached at all. A new call site that cannot promise a turn
+    // must install one, or take the strict reading deliberately.
     let captured = jack_perm::peer_origin::capture().or_else(|| {
         Some((
             jack_perm::peer_origin::current_origin(),
@@ -628,6 +646,10 @@ where
                                 worker.enter_waker.wake();
                             }
                             if let std::task::Poll::Ready(pair) = polled {
+                                // #797 N1: disarm BEFORE publishing, so that from here on a drop
+                                // is a finish. Doing it after the store would leave the very
+                                // window this fixes: stored but not yet disarmed.
+                                worker.armed.store(false, Ordering::SeqCst);
                                 if let Ok(mut held) = worker.out.lock() {
                                     *held = Some(pair);
                                 }
@@ -661,7 +683,6 @@ where
     let abandon = Abandon {
         slot: Arc::clone(&slot),
         token,
-        armed: AtomicBool::new(true),
     };
     let mut waited = false;
     futures_util::future::poll_fn(move |cx: &mut std::task::Context<'_>| {
@@ -975,6 +996,46 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "the run was still parked after the drop: with no token the worker is never woken, so \
              a child that suspends on a future that does not wake holds its thread for ever"
+        );
+    }
+
+    /// #797 N1: the run can finish on the worker and store its result while the lead has not yet
+    /// polled again. A drop during that window is a FINISHED helper, not a stop — but the disarm lived
+    /// only in the lead's poll, so such a drop still found the guard armed and cancelled the token,
+    /// and the runner read `is_cancelled()` afterwards and recorded a completed helper `Cancelled`.
+    ///
+    /// The window is only reachable when nothing polls between the store and the drop, which is
+    /// exactly what a detached turn's teardown does. The fix is to disarm on the WORKER at the
+    /// store, so this row takes the result away without ever polling it.
+    #[tokio::test]
+    async fn a_drop_after_the_worker_stored_the_result_does_not_cancel_it() {
+        let token = crate::tasks::CancelToken::new();
+        let returned = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&returned);
+        let work: RunFut<u8> = Box::pin(async move {
+            flag.store(true, Ordering::SeqCst);
+            7u8
+        });
+        let fut = Box::pin(off_thread(work, Some(token.clone())));
+        // The worker is started at construction, so the run finishes and is stored without a poll
+        // of ours. Wait for the run body, then a short beat for the store that follows it in the
+        // same poll closure.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !returned.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            returned.load(Ordering::SeqCst),
+            "the run never finished on the worker"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+
+        // No poll first: take the finished run away exactly as a torn-down turn would.
+        drop(fut);
+        assert!(
+            !token.is_cancelled(),
+            "the helper had already finished and stored its result, so the drop must not cancel it \
+             — the runner reads `is_cancelled()` and records a completed helper as `Cancelled`"
         );
     }
 

@@ -1981,9 +1981,9 @@ impl PromptQueue {
                 && !prompt.is_command
                 // Unmarked, or marked by another agent: a child fold does not relieve the wait
                 // this arm is watching.
-                && !delivered
+                && delivered
                     .get(&prompt.peek_key())
-                    .is_some_and(|holder| holder == LEAD_OWNER)
+                    .is_none_or(|holder| holder != LEAD_OWNER)
         })
     }
 
