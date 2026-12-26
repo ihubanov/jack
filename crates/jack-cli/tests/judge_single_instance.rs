@@ -647,14 +647,19 @@ while True:
 static HELD_PORTS: std::sync::Mutex<Vec<std::os::unix::io::RawFd>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Take `port` for this process: bound with `SO_REUSEPORT`, and deliberately NEVER listening.
+/// Try to take `port` for this process: bound with `SO_REUSEPORT`, deliberately NEVER listening.
+///
+/// Returns whether the port was GOT. `AddrInUse` yields `false` so the caller can move to the next
+/// number instead of dying: the draw and the hold are ONE step (#922), and a port somebody else
+/// took between two steps is only worth the next candidate, not a failed run. Any other bind error
+/// is real and still panics, naming the step.
 ///
 /// Both halves are load-bearing. A *plain*-held port REFUSES the stub's `SO_REUSEPORT` bind with
 /// `EADDRINUSE`, so the stub must set the same option; and a hold that also *listened* would
 /// swallow about half the connections into a backlog nobody drains. Bound-but-not-listening hands
 /// every connection to the stub while still refusing a dial, so Jack's `addr_answers` reads
 /// "nothing there yet" instead of "a foreign brain".
-fn hold_port(port: u16) {
+fn hold_port(port: u16) -> bool {
     // SAFETY: ordinary socket(2)/setsockopt(2)/bind(2) on a descriptor this process then owns;
     // every error is a panic naming the step, and the descriptor is stashed (never closed early).
     unsafe {
@@ -680,17 +685,27 @@ fn hold_port(port: u16) {
         addr.sin_family = libc::AF_INET as libc::sa_family_t;
         addr.sin_port = port.to_be();
         addr.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
-        assert!(
-            libc::bind(
-                fd,
-                std::ptr::from_ref(&addr).cast(),
-                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            ) == 0,
-            "bind(2) of {port} for the port hold failed: {:?}",
-            std::io::Error::last_os_error()
-        );
+        let bound = libc::bind(
+            fd,
+            std::ptr::from_ref(&addr).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) == 0;
+        if !bound {
+            let err = std::io::Error::last_os_error();
+            // #922: only "somebody else has it" is worth the next number. A lost race is what the
+            // draw-and-hold exists to survive, so it must not fail the run; every other error
+            // (EACCES, EAFNOSUPPORT, a bad descriptor) is real and still stops the test here.
+            if err.raw_os_error() == Some(libc::EADDRINUSE) {
+                // Closed, not stashed: the caller is trying the next number, and a retained
+                // descriptor per lost race would accumulate for the life of the process.
+                libc::close(fd);
+                return false;
+            }
+            panic!("bind(2) of {port} for the port hold failed: {err:?}");
+        }
         // Deliberately NOT listen(2): see the doc above.
         HELD_PORTS.lock().expect("held-port registry").push(fd);
+        true
     }
 }
 
@@ -714,11 +729,18 @@ fn free_port() -> u16 {
     loop {
         let port = NEXT.fetch_add(1, Ordering::Relaxed);
         assert!(port < 32768, "ran out of ports below the ephemeral range");
-        // Bound into a LET, not the `if` condition: an `if` condition's temporary outlives the
-        // body, and a plain-held port refuses the hold's SO_REUSEPORT bind, so it must drop first.
-        let free = std::net::TcpListener::bind(("127.0.0.1", port)).is_ok();
-        if free {
-            hold_port(port);
+        // A PLAIN probe first, and BOTH halves are needed (#922). Measured: a `SO_REUSEPORT` bind
+        // over ANOTHER `SO_REUSEPORT` hold SUCCEEDS, so `hold_port` alone cannot see a number that
+        // a second test binary — or a second lane on the same uid — already holds; the two holds
+        // would share its connections, a silent cross-talk rather than a panic. Only a plain bind
+        // (which `std` makes `SO_REUSEADDR`) is refused by such a port. The probe does leave a
+        // window, and `hold_port` covering it is why the hold answers whether the number was GOT:
+        // either half saying no costs a number, not the run.
+        let Ok(probe) = std::net::TcpListener::bind(("127.0.0.1", port)) else {
+            continue;
+        };
+        drop(probe);
+        if hold_port(port) {
             return port;
         }
     }
