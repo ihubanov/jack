@@ -31,6 +31,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -347,6 +348,10 @@ fn create_dir_all_owner_only(dir: &Path) -> std::io::Result<()> {
 /// The underlying I/O error from creating the directories or the file, or from writing `body`.
 pub fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    // Read first, so a later report can tell whether this write MERGED a command's content in
+    // (#929 point 7): the digest of what stood here is the only trace of that.
+    let read = std::fs::read(path).ok();
+    note_own_write(path, read.as_deref(), body);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             create_dir_all_owner_only(parent)?;
@@ -354,6 +359,90 @@ pub fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     }
     let mut file = open_private_truncate(path)?;
     file.write_all(body)
+}
+
+/// The most of a body that is kept, so a later report can still show what Jack's own write replaced.
+const OWN_BODY_CAP: usize = 256 * 1024;
+
+/// What Jack last did to one of its own policy paths.
+///
+/// A bare per-path COUNT was not enough (#929 point 7): while a permission prompt is up any command
+/// a shell call has running writes the same file in that window, and the count moved for Jack's
+/// write, so the model's part was swallowed. What Jack wrote is recorded instead, and the change is
+/// only Jack's if the file ends up holding exactly that.
+#[derive(Clone, Default)]
+pub struct OwnWrite {
+    /// A monotonic stamp, so a reader that snapshotted before can tell Jack wrote at all since.
+    pub stamp: u64,
+    /// Digest of the content Jack read just before writing, when its writer reads first.
+    pub read: Option<u64>,
+    /// Digest of whatever Jack had written here BEFORE this write, if anything.
+    pub previous: Option<u64>,
+    /// Digest of the content Jack wrote.
+    pub written: u64,
+    /// The content itself while it is small, so a report can keep Jack's version rather than the
+    /// stale one from before the call.
+    pub body: Option<Vec<u8>>,
+}
+
+/// Every own write so far in this process, by absolute path.
+static OWN_WRITES: Mutex<BTreeMap<PathBuf, OwnWrite>> = Mutex::new(BTreeMap::new());
+
+/// The stamp source. One counter for all paths, so "moved" is a comparison of two numbers.
+static OWN_STAMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A cheap content fingerprint. Not cryptographic: it only ever decides `same or not` between two
+/// buffers, and nothing else rests on it.
+#[must_use]
+pub fn content_digest(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Tell the effect check (#929 layer B) that Jack itself is about to write `path`.
+///
+/// A permission the operator just granted, a `/config` change and the workspace trust record are
+/// Jack's OWN writes, not a finding: without this, a shell call that a permission prompt overtook
+/// would tell the model to stop for the operator's own action.
+///
+/// Keyed by PATH, so one of Jack's own writes does not mask a different file moving in the same
+/// window, and by CONTENT, so a command that wrote the same file in between is not masked either.
+/// `read` is what the writer saw before it wrote — a writer that merged the command's content in
+/// passes a digest that is neither what it wrote last nor what stood before the call, and that is
+/// the one case the end state cannot show.
+pub fn note_own_write(path: &Path, read: Option<&[u8]>, body: &[u8]) {
+    let key = absolute(path);
+    let Ok(mut map) = OWN_WRITES.lock() else {
+        return;
+    };
+    let previous = map.get(&key).map(|entry| entry.written);
+    let stamp = OWN_STAMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    map.insert(
+        key,
+        OwnWrite {
+            stamp,
+            read: read.map(content_digest),
+            previous,
+            written: content_digest(body),
+            body: (body.len() <= OWN_BODY_CAP).then(|| body.to_vec()),
+        },
+    );
+}
+
+/// What Jack has written, for a reader that takes one snapshot before and compares after.
+#[must_use]
+pub fn own_writes() -> BTreeMap<PathBuf, OwnWrite> {
+    OWN_WRITES.lock().map(|map| map.clone()).unwrap_or_default()
+}
+
+/// `path` made absolute against the process cwd, so a relative spelling and an absolute one are the
+/// same key. Falls back to the word itself if the cwd cannot be read.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// Open `path` for writing, creating it owner-only and truncating an existing one (#578).

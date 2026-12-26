@@ -6258,8 +6258,22 @@ pub async fn run_interactive(
                     // turn path's own `record_prompt`. Written BEFORE the shell runs, which is the
                     // turn path's order: the operator's ask is on disk ahead of the work.
                     journal_bang_line(session.as_ref(), &text);
+                    // #929 layer B: a `!` line runs raw `sh`, not the Bash tool, so the effect
+                    // check is armed here too. The operator is told what moved; the model is not,
+                    // because a `!` line's work never reaches it anyway.
+                    let effect_guard = jack_tools::effect_check::Guard::begin(&cwd);
                     match run_shell(body, &cwd) {
                         Ok(out) => {
+                            // #929 layer B: report what moved before the output paints, so the
+                            // notice sits above the lines it belongs to. The model is not told.
+                            if let Some(guard) = effect_guard {
+                                let backup = jack_tools::effect_check::backup_dir("bang");
+                                if let Some(report) = guard.finish(body, &backup, false) {
+                                    for line in &report.operator {
+                                        ui.reply(format!("note: {line}"));
+                                    }
+                                }
+                            }
                             // One `Notice` per line: the renderer builds a single row per event and
                             // an embedded `\n` would be welded into it (the #186 defect), so
                             // multi-line output is split here rather than passed through whole.

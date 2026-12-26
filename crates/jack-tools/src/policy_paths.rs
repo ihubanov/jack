@@ -321,6 +321,50 @@ fn items(cwd: &Path, config_home: Option<&Path>, default_home: Option<&Path>) ->
     out
 }
 
+/// One path the EFFECT check watches (#929 layer B).
+pub(crate) struct WatchPath {
+    /// The file, or the policy directory whose immediate children are watched.
+    pub(crate) path: PathBuf,
+    /// Whether `path` is a directory to be listed rather than a file to be stat'ed.
+    pub(crate) children: bool,
+}
+
+/// The protected paths to watch for an EFFECT, resolved from the process (#929 layer B).
+///
+/// The same list the guard refuses on, narrowed to what can actually be observed: the leaf files,
+/// and the policy directories at their immediate children only. The homes themselves are skipped —
+/// they hold the session's own state, so watching them would report the session's own writes.
+#[must_use]
+pub(crate) fn watch_paths_from_process(cwd: &Path) -> Vec<WatchPath> {
+    let config_home = config_home_from_process();
+    let default_home = default_home_from_process();
+    watch_paths_at(cwd, config_home.as_deref(), default_home.as_deref())
+}
+
+/// The same list with both homes SUPPLIED, so a test never edits the process environment.
+#[must_use]
+pub(crate) fn watch_paths_at(
+    cwd: &Path,
+    config_home: Option<&Path>,
+    default_home: Option<&Path>,
+) -> Vec<WatchPath> {
+    items(cwd, config_home, default_home)
+        .into_iter()
+        .filter_map(|item| match item.depth {
+            Depth::ThePath => Some(WatchPath {
+                path: item.path,
+                children: false,
+            }),
+            Depth::Subtree => Some(WatchPath {
+                path: item.path,
+                children: true,
+            }),
+            // A directory named as itself: every child is already an item of its own.
+            Depth::TheDir => None,
+        })
+        .collect()
+}
+
 /// The house-style refusal naming `path` (already known to be protected).
 ///
 /// The message has to leave the operator with a move (#856 H3): a refusal that only says "the
