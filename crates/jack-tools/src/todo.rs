@@ -81,6 +81,10 @@ pub struct TodoWrite {
     /// an investigation item cannot talk itself into being a writer, because on this path the
     /// writer claim is not the model's to make.
     read_only: bool,
+    /// #932: whether THIS list is the lead's own plan, and so may lift an operator stop once the
+    /// lead has read a later operator message. False for a child's surface: a child re-planning does
+    /// not restart the operator's helpers.
+    lifts_stop: bool,
 }
 
 impl TodoWrite {
@@ -104,6 +108,15 @@ impl TodoWrite {
     #[must_use]
     pub fn with_read_only(mut self) -> Self {
         self.read_only = true;
+        self
+    }
+
+    /// #932: mark this as the LEAD's planning surface, so a non-empty list written here is the plan
+    /// act that lifts an operator stop (once the lead has read a later operator message). A child's
+    /// surface is left unmarked: a child re-planning must not restart the operator's helpers.
+    #[must_use]
+    pub fn with_lead_plan(mut self) -> Self {
+        self.lifts_stop = true;
         self
     }
 
@@ -422,6 +435,20 @@ impl Tool for TodoWrite {
             });
         }
 
+        // #924 (5): an empty list clears the plan and must clear it AT ONCE — the rows a running
+        // pool was built from no longer exist, so the pool is retired rather than left to claim
+        // into the next plan. Set before the write below, so the release is never behind a disk
+        // failure: the list is the authority for the claim, not the persisted copy.
+        if parsed.is_empty() {
+            jack_graph::workers::clear_pool();
+        } else if self.lifts_stop && jack_graph::workers::pool_may_lift_stop() {
+            // #932: the LEAD's own plan, written after it READ the operator's message, is what
+            // lifts a stop — the seam only asked whether one was in force. An empty list does NOT
+            // lift (a clear re-sends nothing), a plan written before the read does not lift, and a
+            // child's surface is not `lifts_stop` because a child re-planning is not the operator.
+            jack_graph::workers::resume_pool();
+        }
+
         // A call replaces the plan wholesale (the model always sends the full list).
         let rendered = render(&parsed);
         // #610 MR 5: kept as the fallback `snapshot` uses when there is no journal, and when a
@@ -605,6 +632,32 @@ mod tests {
     use super::*;
     use crate::{Outcome, Tool, ToolContext};
     use std::path::PathBuf;
+
+    /// The process pool cell is process-wide, so a row that asserts on it must not interleave with
+    /// another that writes it — every empty-list call elsewhere in this file does. Taken by the rows
+    /// below and by any row that sends an empty list.
+    ///
+    /// A hand-rolled flag rather than a `std::sync::Mutex`: these rows hold the guard across
+    /// `.await` (the tool call itself), which clippy's `await_holding_lock` rejects for a `MutexGuard`
+    /// and which a `tokio::sync::Mutex` would only fix by adding a runtime dependency here for a
+    /// test-only need. The flag is released by `Drop`, so a panicking row cannot wedge the rest.
+    static POOL_CELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    struct PoolCell;
+
+    impl Drop for PoolCell {
+        fn drop(&mut self) {
+            POOL_CELL.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    async fn pool_cell() -> PoolCell {
+        while POOL_CELL.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            // Someone else is mid-row; yield rather than spin the executor thread.
+            tokio::task::yield_now().await;
+        }
+        PoolCell
+    }
 
     /// A private directory for one test, removed when the guard drops (#900). Unique per process
     /// AND per call, so tests running in parallel never share a journal.
@@ -1098,6 +1151,8 @@ mod tests {
 
     #[tokio::test]
     async fn call_replaces_the_list_and_renders() {
+        // Its last call is an empty list, so it clears the process pool (#924 (5)).
+        let _cell = pool_cell().await;
         let tool = TodoWrite::new();
         let out = tool
             .call(
@@ -1122,6 +1177,70 @@ mod tests {
         let out = tool.call(json!({ "todos": [] }), &ctx()).await;
         assert!(matches!(out, Outcome::Ok { .. }));
         assert!(tool.snapshot().is_empty());
+    }
+
+    /// #924 (5): an empty list reaches the POOL, not just this tool's own snapshot.
+    ///
+    /// The snapshot half is covered below by `clears_on_empty_list`; the half #924 reported is
+    /// that a running pool kept claiming rows from a plan the operator had just emptied. So this
+    /// asserts the retirement counter advanced (a clear). Tolerant of a parallel test doing the
+    /// same — only a clear can move it, and only in this direction.
+    ///
+    /// #932: and it must NOT lift the operator's stop. A model call may retire a pool; only the
+    /// lead READING a later operator message resumes one the operator stopped.
+    #[tokio::test]
+    async fn an_empty_list_clears_the_pool_as_well_as_the_snapshot() {
+        let _cell = pool_cell().await;
+        // An operator stop in force, so "the clear left it alone" is observable.
+        jack_graph::workers::stop_pool(1);
+        let before = jack_graph::workers::pool_generation();
+
+        let out = TodoWrite::new().call(json!({ "todos": [] }), &ctx()).await;
+        assert!(matches!(out, Outcome::Ok { .. }), "an empty list is valid");
+
+        assert_eq!(
+            jack_graph::workers::pool_generation(),
+            before + 1,
+            "the empty list must retire the running pass, once"
+        );
+        assert!(
+            jack_graph::workers::pool_is_stopped(),
+            "but must NOT lift the operator's stop: nothing starts until the lead reads an \
+             operator message that came after the key"
+        );
+        // Leave the cell as the other rows expect it.
+        jack_graph::workers::resume_pool();
+    }
+
+    /// A NON-empty list is not a clear: it must not retire the running pass, or every ordinary
+    /// progress update would restart the pool mid-round.
+    #[tokio::test]
+    async fn a_non_empty_list_leaves_the_pool_generation_alone() {
+        let _cell = pool_cell().await;
+        let before = jack_graph::workers::pool_generation();
+        // A hold in force, so "no clear happened" is observable twice over: the counter does not
+        // move AND the hold is still up (only a clear releases it).
+        jack_graph::workers::stop_pool(1);
+        let out = TodoWrite::new()
+            .call(
+                json!({ "todos": [
+                    { "content": "still going", "status": "in_progress", "activeForm": "going" }
+                ]}),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }));
+        assert_eq!(
+            jack_graph::workers::pool_generation(),
+            before,
+            "a normal progress update must not retire the pass"
+        );
+        assert!(
+            jack_graph::workers::pool_is_stopped(),
+            "and must not release the hold either"
+        );
+        // Leave the cell as the other rows expect it, so a stray hold cannot park a later test.
+        jack_graph::workers::resume_pool();
     }
 
     #[tokio::test]

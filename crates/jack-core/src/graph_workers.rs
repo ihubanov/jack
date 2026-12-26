@@ -57,6 +57,11 @@ use std::sync::atomic::AtomicBool;
 
 use jack_graph::claims::{Claims, Failure};
 use jack_graph::workers::{Pool, PoolError, RunReport, Spent};
+// Re-exported so the loop's dispatch seam (`agent.rs`) can read and lift the operator's stop without
+// reaching into `jack_graph` from a crate that must not depend on it directly (#932).
+pub use jack_graph::workers::{
+    note_pool_read, pool_is_stopped, pool_may_lift_stop, pool_stopped_at, resume_pool,
+};
 use jack_graph::{EdgeKind, Graph, GraphEvent, Journal, NodeKind, NodeState};
 
 /// How many characters of a subtask's own text an observation carries (#782 b).
@@ -231,7 +236,13 @@ where
         // `max(1)` on both sides: `clamp` PANICS when its upper bound is below its lower one, and a
         // cap of zero is a configuration mistake, not a reason to abort a turn.
         let width = round.len().clamp(1, max_width().max(1));
-        let pool = Pool::new(&claims, journal).with_workers(width);
+        let pool = Pool::new(&claims, journal)
+            .with_workers(width)
+            // #924 (4)/#932: the operator's ctrl+k stop. Armed here because this is the ONE place a
+            // production pool is built — a round reached through any caller is stopped by the same
+            // key, and the cancel below still wins over a hold so a teardown is never kept waiting.
+            // Nothing parks on it: a stopped round ENDS at its own claim seam and returns.
+            .with_hold(jack_graph::workers::process_hold());
         let pool = match cancel {
             Some(flag) => pool.with_cancel(flag),
             None => pool,
@@ -252,7 +263,7 @@ where
     // #723 (d): what the parent is still waiting on, read off the graph AFTER the round rather than
     // assumed from the plan — a row that finished is no longer ready, and a row another worker holds
     // is still open. This is the number a renderer puts in "waiting on N subtasks", and what tells a
-    // caller that this turn did not finish the work. #276: filtered like the round, or a parked row
+    // caller that this turn did not finish the work. #276: filtered like the round, or a stopped row
     // from an old plan reads as work the parent is still waiting on.
     let after = journal.replay()?;
     Ok(RunReport {

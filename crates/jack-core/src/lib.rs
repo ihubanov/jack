@@ -326,6 +326,8 @@ pub mod verify;
 
 pub use agent::coalesce_user_prompts;
 pub use agent::is_harness_block;
+pub use agent::next_queued_seq;
+pub use agent::queued_seq_now;
 pub use agent::{
     provider_failure_detail, render_brief_header, Agent, AgentConfig, CompletionNotification,
     EmptyTurn, NotificationChannel, PromptOrigin, PromptQueue, QueuedImage, QueuedPrompt,
