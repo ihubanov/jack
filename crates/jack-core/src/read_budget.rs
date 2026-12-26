@@ -187,7 +187,10 @@ pub(crate) fn verification_report_request(uses: usize) -> Message {
 const READ_ONLY_TOOLS: &[&str] = &["Read", "Glob", "Grep", "LS", "NotebookRead"];
 
 /// The tools whose use is an edit: the budget restarts after one.
-const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+///
+/// `pub(crate)` because this is the ONE write-tool list: `claims::is_file_tool` is the witness list
+/// for the settlement and delegates here, so the two cannot drift (#913 review 3).
+pub(crate) const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 
 /// The shell tools whose command is inspected: Jack's live child reads files through `Bash`
 /// far more often than through `Read` (#378), so a shell call can be a read too.
@@ -328,7 +331,14 @@ pub fn shell_write_paths(name: &str, input: &Value) -> Option<Vec<String>> {
     }
     // Redirects are harvested per SEGMENT inside `collect_segments`, not here: only there is the
     // `cd` base known, and doing both double-counted `cd x && echo > f` as `f` and `x/f`.
-    collect_segments(command, None, 0, &mut wrote, &mut paths);
+    collect_segments(
+        command,
+        None,
+        0,
+        &mut wrote,
+        &mut paths,
+        WriteSense::Touched,
+    );
     if !wrote {
         return None;
     }
@@ -338,6 +348,257 @@ pub fn shell_write_paths(name: &str, input: &Value) -> Option<Vec<String>> {
     // and it is a read. Reporting it as a proven write let a read-only child restart its budget
     // forever. `None` is still fail-closed at the GUARD (an unparsed command is judged, see
     // [`visible_targets`]); it is only the budget reset this keeps from firing on a pure read.
+    if paths.is_empty() && !command.contains('>') {
+        return None;
+    }
+    Some(paths)
+}
+
+/// Which of the two questions a walk is answering.
+///
+/// [`Touched`] is **what may this call touch** — the write-set fence's question, where a false
+/// negative lets a write past unjudged, so both ends of a copy count. [`Destination`] is **what does
+/// this call leave behind** — the claims' question, where what matters is the file that is there
+/// afterwards, so only where a file lands counts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteSense {
+    Touched,
+    Destination,
+}
+
+/// Where a shell call's text says a file **ends up**, or `None` when it says nothing.
+///
+/// The sibling of [`shell_write_paths`], and the same three outcomes: `None` is no write channel,
+/// `Some` empty is a write whose destination the text does not name, `Some` paths are the named ones.
+/// The word splitting, the `cd` walk, the redirects and the interpreter literals are SHARED with it;
+/// only the per-program table differs, and it differs in one direction — what this names is always a
+/// subset of what the same call touches. `mv a b` touches both, so `a` may be refused by the budget,
+/// but only `b` is left behind and a claim about `a` would be a claim about a file that is gone.
+fn segment_destination_paths(words: &[String]) -> Option<Vec<String>> {
+    let (program, args) = words.split_first()?;
+    // Same operand harvest as the touched table, kept local so neither table can drift into the
+    // other's meaning: a `value_opts` entry is an option's value and is not a path.
+    let targets = |value_opts: &[&str]| -> Vec<String> {
+        let mut out = Vec::new();
+        let mut skip = false;
+        for arg in args {
+            if skip {
+                skip = false;
+                continue;
+            }
+            if arg.starts_with('-') {
+                skip = value_opts.contains(&arg.as_str());
+                continue;
+            }
+            out.push(arg.clone());
+        }
+        out
+    };
+    // The destination of a copy is its LAST operand; `-t DIR` names it outright and leaves every
+    // positional a source.
+    let destination = |value_opts: &[&str]| -> Vec<String> {
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "-t" || arg == "--target-directory" {
+                return iter.next().cloned().into_iter().collect();
+            }
+            if let Some(dir) = arg.strip_prefix("--target-directory=") {
+                return vec![dir.to_string()];
+            }
+        }
+        targets(value_opts).pop().into_iter().collect()
+    };
+    match program.as_str() {
+        // Single-target writers: the operand is where the file lands. The value options match the
+        // touched arm's, or `truncate -s 0 f.log` would report `0` as a destination.
+        // `rm` is NOT here: it touches a path but leaves nothing behind, so a claim about it would
+        // name a file that is gone. Its fence visibility comes from the touched arm.
+        "tee" | "ed" | "ex" | "mkdir" => Some(targets(&[])),
+        "truncate" => Some(targets(&["-s", "-r", "--size", "--reference"])),
+        "touch" => Some(targets(&["-d", "-t", "-r", "--date", "--reference"])),
+        "cp" | "mv" | "ln" => Some(destination(&["-S", "--suffix"])),
+        "install" => Some(destination(&[
+            "-m", "-o", "-g", "-S", "--mode", "--owner", "--group",
+        ])),
+        // `xxd -r dump.hex out.bin` writes the SECOND positional.
+        "xxd" => args
+            .iter()
+            .any(|arg| arg == "-r")
+            .then(|| targets(&[]).get(1).cloned().into_iter().collect()),
+        "sed" | "perl" | "ruby" => args
+            .iter()
+            .any(|arg| {
+                ["-i", "--in-place", "-pi"]
+                    .iter()
+                    .any(|f| arg.starts_with(f))
+            })
+            .then(|| files_after_expression(args, &[])),
+        "awk" => args
+            .windows(2)
+            .any(|pair| pair[0] == "-i" && pair[1] == "inplace")
+            .then(|| files_after_expression(args, &["-v", "-F", "--assign", "--field-separator"])),
+        "dd" => Some(
+            args.iter()
+                .filter_map(|arg| arg.strip_prefix("of=").map(str::to_string))
+                .collect(),
+        ),
+        "rsync" => Some(destination(&["-e"])),
+        // `unzip` extracts: `-d`'s directory is where it lands, or the named MEMBERS. With neither
+        // the unpack goes into the cwd and the text names nothing.
+        "unzip" => {
+            let mut words = args.iter().peekable();
+            while let Some(word) = words.next() {
+                if word == "-d" || word == "--directory" {
+                    return words.next().cloned().into_iter().collect::<Vec<_>>().into();
+                }
+            }
+            let members = targets(&["-x", "-P", "-d"]);
+            (!members.is_empty()).then_some(members)
+        }
+        // `tar -x`: the MEMBERS land, and `-C DIR` is where they land. The archive is read.
+        "tar" => args
+            .iter()
+            .any(|arg| arg.starts_with("-x") || arg == "--extract")
+            .then(|| {
+                let mut rest = args.iter().peekable();
+                let mut archive_seen = false;
+                let mut members = Vec::new();
+                let mut dir = None;
+                while let Some(word) = rest.next() {
+                    let fused = word.starts_with('-')
+                        && !word.starts_with("--")
+                        && word.contains('f')
+                        && !word.starts_with("-C");
+                    if fused || word == "--file" {
+                        rest.next();
+                        archive_seen = true;
+                        continue;
+                    }
+                    if word == "-C" || word == "--directory" {
+                        dir = rest.next().cloned();
+                        continue;
+                    }
+                    if !word.starts_with('-') && archive_seen {
+                        members.push(word.clone());
+                    }
+                }
+                if members.is_empty() {
+                    dir.into_iter().collect()
+                } else {
+                    match dir {
+                        Some(d) => members.iter().map(|m| format!("{d}/{m}")).collect(),
+                        None => members,
+                    }
+                }
+            }),
+        "find" => args
+            .iter()
+            .any(|arg| MUTATING_FIND_PREDICATES.contains(&arg.as_str()))
+            .then(|| targets(&[]).into_iter().take(1).collect()),
+        // Only the subcommands that put content ONTO a path. `git add`, `rm` and `apply` are writes
+        // in the touched sense — `add` stages a path that still exists, `rm` deletes one — but what
+        // they leave behind is the index, so neither names a file that is there afterwards.
+        "git" => {
+            let mut rest = args.iter().peekable();
+            let mut dir = None;
+            if let Some(first) = rest.peek() {
+                if first.as_str() == "-C" {
+                    rest.next();
+                    dir = rest.next();
+                }
+            }
+            let sub = rest.next()?;
+            // `stash pop` is the writing form; the bare `stash` saves instead of restoring.
+            if sub.as_str() == "stash" && rest.peek().map(|w| w.as_str()) == Some("pop") {
+                rest.next();
+            }
+            let mut operands: Vec<String> = Vec::new();
+            // Everything after `--` is a path. Before it `checkout`/`restore` also take a REVISION
+            // (`git checkout HEAD -- x` names `x`), so that split is what keeps `HEAD` out of the
+            // destination set.
+            let mut after_dashes = false;
+            let mut tail: Vec<String> = Vec::new();
+            for word in rest {
+                if word == "--" {
+                    after_dashes = true;
+                    continue;
+                }
+                if word.starts_with('-') && !after_dashes {
+                    continue;
+                }
+                if after_dashes {
+                    tail.push(word.clone());
+                } else {
+                    operands.push(word.clone());
+                }
+            }
+            match sub.as_str() {
+                "checkout" | "restore" => dir
+                    .into_iter()
+                    .cloned()
+                    .chain(if after_dashes {
+                        tail
+                    } else {
+                        // The bare form: the last operand is the path, anything before it a revision.
+                        operands.pop().into_iter().collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<String>>()
+                    .into(),
+                "mv" => operands.pop().into_iter().collect::<Vec<_>>().into(),
+                "stash" => Some(operands),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Where a shell call **leaves a file**, or `None` when it leaves none.
+///
+/// The budget's [`shell_write_paths`] answers "what may this call TOUCH", which is what a fence
+/// needs: a false negative lets a write past unjudged, so both ends of a copy count there. A claim
+/// asks a narrower thing — is the file THERE now — and the two differ precisely where a touched path
+/// is not a destination:
+///
+/// - `mv crates/other/x.rs /tmp` removes `x.rs`, so a claim about `x.rs` is stale, but only `/tmp`
+///   is left behind;
+/// - `git add x` and `git rm x` write the INDEX, so neither names a file that is there afterwards
+///   (the path itself is untouched), while `git checkout`/`restore`/`mv` do put one there;
+/// - an unresolved `cp $UNPACKED dest` names a source nobody can resolve; the destination is still
+///   the place the file lands.
+///
+/// Everything else is shared with the budget arm: the word splitting, the `cd` walk, the redirects
+/// and the interpreter literals. Redirects and interpreter literals are destinations by
+/// construction, so only the per-program table is separate.
+pub fn shell_write_destinations(name: &str, input: &Value) -> Option<Vec<String>> {
+    if !SHELL_TOOLS.contains(&name) {
+        return None;
+    }
+    let command = input
+        .get("command")
+        .or_else(|| input.get("cmd"))
+        .and_then(Value::as_str)?;
+    let mut paths: Vec<String> = Vec::new();
+    let mut wrote = false;
+    if let Some((_, clean)) = mask_interpreter_scripts(command) {
+        if !clean {
+            wrote = true;
+            paths.extend(quoted_path_literals(command));
+        }
+    }
+    collect_segments(
+        command,
+        None,
+        0,
+        &mut wrote,
+        &mut paths,
+        WriteSense::Destination,
+    );
+    if !wrote {
+        return None;
+    }
+    paths.sort();
+    paths.dedup();
     if paths.is_empty() && !command.contains('>') {
         return None;
     }
@@ -365,7 +626,14 @@ pub fn visible_targets(name: &str, input: &Value) -> Vec<String> {
     };
     let mut paths = Vec::new();
     let mut wrote = false;
-    collect_segments(command, None, 0, &mut wrote, &mut paths);
+    collect_segments(
+        command,
+        None,
+        0,
+        &mut wrote,
+        &mut paths,
+        WriteSense::Touched,
+    );
     // The fence does not need a claim that the command WRITES, so it also takes the operand shape of
     // a program no arm knows (`some-tool in.rs out.rs`): a path-like token is judged even where the
     // classifier is silent. A bare word pair (`cargo test`) still yields nothing, which keeps
@@ -588,8 +856,9 @@ fn collect_segments(
     depth: usize,
     wrote: &mut bool,
     out: &mut Vec<String>,
+    sense: WriteSense,
 ) {
-    collect_segments_inner(command, base, depth, wrote, out, false)
+    collect_segments_inner(command, base, depth, wrote, out, sense, false)
 }
 
 /// The same walk with the split chosen by the caller. `plain` forces the quote-blind split and no
@@ -601,6 +870,7 @@ fn collect_segments_inner(
     depth: usize,
     wrote: &mut bool,
     out: &mut Vec<String>,
+    sense: WriteSense,
     plain: bool,
 ) {
     let mut base = base.map(std::path::Path::to_path_buf);
@@ -625,6 +895,7 @@ fn collect_segments_inner(
                     depth + 1,
                     wrote,
                     out,
+                    sense,
                     plain,
                 );
             }
@@ -696,6 +967,7 @@ fn collect_segments_inner(
             .map(|(_, w)| w.clone())
             .collect();
         let redirects = redirect_targets(&outer_words);
+        // A redirect is a destination by construction: the file it names is the one left behind.
         if !redirects.is_empty() {
             *wrote = true;
             for path in redirects {
@@ -717,7 +989,15 @@ fn collect_segments_inner(
         }
         if let Some(at) = payload_at {
             let payload = raw_words[at + 1..].join(" ");
-            collect_segments_inner(&payload, base.as_deref(), depth + 1, wrote, out, plain);
+            collect_segments_inner(
+                &payload,
+                base.as_deref(),
+                depth + 1,
+                wrote,
+                out,
+                sense,
+                plain,
+            );
             continue;
         }
         // The old payload and redirect blocks lived here; both are now above the arms, because
@@ -725,7 +1005,11 @@ fn collect_segments_inner(
         if words.is_empty() {
             continue;
         }
-        if let Some(mut written) = segment_write_paths(&words) {
+        let written = match sense {
+            WriteSense::Touched => segment_write_paths(&words),
+            WriteSense::Destination => segment_destination_paths(&words),
+        };
+        if let Some(mut written) = written {
             *wrote = true;
             for path in written.drain(..) {
                 out.push(resolve_target(base.as_deref(), path));
@@ -2458,13 +2742,151 @@ mod tests {
         shell_write_paths(name, &serde_json::json!({ "command": command }))
     }
 
+    fn destinations(name: &str, command: &str) -> Option<Vec<String>> {
+        shell_write_destinations(name, &serde_json::json!({ "command": command }))
+    }
+
+    /// The two arms answer different questions, and the relation between them is one-way: what a call
+    /// LEAVES BEHIND is always a subset of what it may TOUCH. The fence can afford the wider set —
+    /// `mv a b` may disturb both — but a claim must not be settled by a path the call removed.
+    ///
+    /// The row that matters most is `mv crates/other/x.rs /tmp`: while `shell_write_destinations`
+    /// was not yet split out, `shell_write_paths` answered both uses and its narrowed copy dropped
+    /// the source, which opened the #875 fence — `mv` left `x.rs` unjudged.
+    #[test]
+    fn destinations_are_a_subset_of_the_touched_paths() {
+        let commands = [
+            "mv crates/other/x.rs /tmp",
+            "git mv a.rs b.rs",
+            "cp old.md new.md",
+            "cp -p old.md new.md",
+            "install -m 644 a b",
+            "rsync -a src/ dst/",
+            "unzip -d out pack.zip",
+            "git add crates/x.rs",
+            "git rm crates/x.rs",
+            "git checkout -f HEAD -- crates/x.rs",
+            "git restore crates/x.rs",
+            "git stash pop",
+            "echo x > out.md",
+            "cd crates && echo x > x.rs",
+            "sed -i s/a/b/ x.rs",
+            "dd if=/dev/zero of=out.bin",
+            "truncate -s 0 f.log",
+            "mkdir -p a/b",
+        ];
+        for command in commands {
+            let touched = paths_counted("Bash", command)
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>();
+            let landed = destinations("Bash", command)
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>();
+            assert!(
+                landed.is_subset(&touched),
+                "{command}: destinations {landed:?} are not within the touched set {touched:?}"
+            );
+        }
+    }
+
+    /// The split itself, on the one shape that forced it: the source has been taken AWAY, so it must
+    /// be touched by the fence and must NOT settle a claim.
+    #[test]
+    fn a_move_touches_its_source_but_leaves_only_the_destination() {
+        assert_eq!(
+            paths_counted("Bash", "mv crates/other/x.rs /tmp"),
+            Some(vec!["/tmp".to_string(), "crates/other/x.rs".to_string()])
+        );
+        assert_eq!(
+            destinations("Bash", "mv crates/other/x.rs /tmp"),
+            Some(vec!["/tmp".to_string()])
+        );
+    }
+
+    /// `git add` and `git rm` write the INDEX: the fence must still see the path, but nothing is
+    /// there afterwards, so neither may settle a claim.
+    #[test]
+    fn staging_and_removal_touch_a_path_without_leaving_it() {
+        for command in ["git add crates/x.rs", "git rm crates/x.rs"] {
+            assert_eq!(
+                paths_counted("Bash", command),
+                Some(vec!["crates/x.rs".to_string()]),
+                "{command}: the fence still needs the path"
+            );
+            assert_eq!(
+                destinations("Bash", command),
+                None,
+                "{command}: nothing is left behind"
+            );
+        }
+        // The subcommands that DO put a path there keep it on both sides.
+        for command in [
+            "git checkout HEAD -- crates/x.rs",
+            "git restore crates/x.rs",
+        ] {
+            assert_eq!(
+                destinations("Bash", command),
+                Some(vec!["crates/x.rs".to_string()]),
+                "{command}"
+            );
+        }
+    }
+
+    /// A REMOVAL is not a written target: `rm` takes the file away, so a claim about it is a claim
+    /// about something no longer there. The fence must still see the path, or `rm` stops being judged
+    /// at all — so the two arms disagree here on purpose.
+    #[test]
+    fn a_removal_touches_its_path_but_leaves_nothing() {
+        for command in ["rm crates/x.rs", "rm -f crates/x.rs", "rm -rf crates/other"] {
+            assert!(
+                !paths_counted("Bash", command)
+                    .unwrap_or_default()
+                    .is_empty(),
+                "{command}: the fence still needs the path"
+            );
+            assert_eq!(
+                destinations("Bash", command),
+                None,
+                "{command}: a removed path must not settle a claim"
+            );
+        }
+    }
+
+    /// `cp a -t dir`: the flag form names the destination OUTRIGHT and leaves every positional a
+    /// source, whichever side of the arguments the flag sits on. Reading the last positional instead
+    /// claims the SOURCE as the destination.
+    #[test]
+    fn a_target_directory_flag_beats_the_positional_order() {
+        for command in [
+            "cp a.rs -t crates/other",
+            "cp -t crates/other a.rs",
+            "cp --target-directory=crates/other a.rs",
+        ] {
+            assert_eq!(
+                destinations("Bash", command),
+                Some(vec!["crates/other".to_string()]),
+                "{command}"
+            );
+        }
+    }
+
     /// The collected targets for `command`, choosing the split — `plain` is the quote-blind baseline
     /// the property row compares against. Deliberately NOT a second `shell_write_paths`: the same
     /// `cd` tracking and the same segment arms run either way, so the split is the only difference.
     fn paths_via(command: &str, plain: bool) -> Vec<String> {
         let mut wrote = false;
         let mut out = Vec::new();
-        collect_segments_inner(command, None, 0, &mut wrote, &mut out, plain);
+        collect_segments_inner(
+            command,
+            None,
+            0,
+            &mut wrote,
+            &mut out,
+            WriteSense::Touched,
+            plain,
+        );
         out.sort();
         out.dedup();
         out

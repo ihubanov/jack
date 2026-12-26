@@ -17,7 +17,10 @@
 // status quo, so every set here is deliberately narrow.
 
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use crate::read_budget;
 use crate::verify::ToolCall;
 
 /// How many gaps one refusal names. Past this the message stops being actionable in one round.
@@ -68,8 +71,12 @@ pub struct Gap {
 /// `used` is the RUN's log, not this turn's slice: a push or a write made earlier in the same run
 /// still backs a claim made at its end, and the wider window is the direction that avoids refusing
 /// a run which really did the work.
+///
+/// `clock` is where and when this run began, and `used` is also read for the directories it `cd`-ed
+/// into — a relative claim may belong to another tree. See [`written`] for the order the witnesses
+/// are taken in.
 #[must_use]
-pub fn gaps(reply: &str, used: &[ToolCall]) -> Vec<Gap> {
+pub fn gaps(reply: &str, used: &[ToolCall], clock: &RunClock) -> Vec<Gap> {
     let mut found: BTreeSet<Claim> = BTreeSet::new();
     if claims_push(reply) && !push_landed(used) {
         found.insert(Claim::Push);
@@ -82,7 +89,7 @@ pub fn gaps(reply: &str, used: &[ToolCall]) -> Vec<Gap> {
         // than falling through to the command arm (#882 F4) — the old order checked the
         // whitespace-only classifier first and misclassified those as commands.
         if path_shaped(span) && contains_any(&context, WRITE_VERBS) {
-            if !written(span, used) {
+            if !written(span, used, clock) {
                 found.insert(Claim::Wrote(span.to_string()));
             }
         } else if is_command_like(span) && contains_any(&context, PASS_WORDS) && !ran(span, used) {
@@ -184,14 +191,298 @@ fn push_landed(used: &[ToolCall]) -> bool {
     })
 }
 
-fn written(path: &str, used: &[ToolCall]) -> bool {
-    // #873 F3: match a JSON VALUE boundary, not a substring — `out.md` is a prefix of
-    // `out.md.bak`, so a write to the backup settled a claim about the file.
-    // #882 F1: but the reply and the call may spell ONE file differently — a claim of
-    // `reports/out.md` against `{"file_path":"/abs/reports/out.md"}` is the same file, and the
-    // quoted form alone refused it. Both orientations are accepted, always at a component
-    // boundary (the value is `"`-anchored and a suffix is `/`-anchored), so the `.bak` hole
-    // cannot reopen.
+/// Characters that CONTINUE a path, so a match beside one of them is a different file: `.` (`out.md`
+/// must not match inside `out.md.bak`, #873 F3), `-`/`_` (a name that keeps going). `/` continues it
+/// on the right (`out.md/child`) but not on the left — there it is the component boundary that makes
+/// `app/x.md` a tail of `/app/x.md` (#882 F1).
+fn path_continues(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '-' | '_')
+}
+
+/// Whether `needle` appears in `input` as a whole command-line path token.
+///
+/// #820 (cause A): `written()` matched only a `"`-anchored JSON value, which a path named inside a
+/// `command` string never is — an interpreter invocation writes its file without ever spelling it as
+/// a JSON value. The right edge refuses `/` as well as `.`, so the sharper #873 3 boundary cannot
+/// reopen through this arm.
+///
+/// The arm is an INFERENCE about the command text (a script may name a file it only reads), so it is
+/// the FALLBACK: it answers only when the disk cannot be statted. See [`written`].
+fn wrote_as_token(input: &str, needle: &str) -> bool {
+    input.match_indices(needle).any(|(at, _)| {
+        let left_ok = input[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !path_continues(c));
+        let right_ok = input[at + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !path_continues(c) && c != '/');
+        left_ok && right_ok
+    })
+}
+
+/// Where and when this run began — what the disk verdict is read against.
+///
+/// `cwd` because a claim may spell the path relative to the session's own directory; `started`
+/// because a file older than the run was not written by it.
+#[derive(Debug, Clone)]
+pub struct RunClock {
+    /// The session's working directory, which a relative claim resolves against.
+    pub cwd: PathBuf,
+    /// When the run started.
+    pub started: SystemTime,
+}
+
+// The tolerance the freshness comparison allows past `started`. A filesystem stamps a coarse mtime
+// (whole seconds on ext4 and APFS, two on FAT), so a file written a few hundred milliseconds INTO
+// the run can carry an mtime fractionally BEFORE its start. Two seconds absorbs that without
+// letting a genuinely older file through.
+const DISK_SLACK: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The tolerance a stamp with sub-second detail gets (#913 review 2). Even a fine mtime comes from a
+/// coarse kernel clock and lags the write by a few milliseconds (see `verdict_in`), so an exact
+/// comparison would call a file written a moment ago Stale. Small on purpose: the 2 s `DISK_SLACK`
+/// above, applied to a fine stamp, also let a file written two seconds BEFORE the run through.
+const DISK_LAG: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Resolve a claimed path against the session's directory. An absolute claim is already resolved.
+fn resolve(path: &str, cwd: &Path) -> PathBuf {
+    let path = path.strip_prefix("./").unwrap_or(path);
+    if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else {
+        cwd.join(path)
+    }
+}
+
+/// What the DISK says about a claimed path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskVerdict {
+    /// It exists and was touched at or after the run's start: this run wrote it.
+    Fresh,
+    /// It exists but predates the run: nothing in this run wrote it.
+    Stale,
+    /// The directory that would hold it is here, and the file is not: nothing wrote it.
+    Missing,
+    /// The disk cannot answer — the path lives somewhere this process cannot see, such as another
+    /// host or a container's own root.
+    Unknown,
+}
+
+/// The tools whose input carries the written path outright, so a successful one is a direct witness
+/// rather than an inference about a command line.
+///
+/// Deliberately NOT its own list (#913 review 3): `MultiEdit` writes a file exactly as `Edit` does
+/// and was missing here, so it fell through to the weaker arms with nothing saying so. Delegating to
+/// [`read_budget::WRITE_TOOLS`] — the write-tool list the rest of the turn already keys on — is what
+/// keeps the two from separating; `the_file_tool_list_is_the_write_tool_list` pins it.
+fn is_file_tool(name: &str) -> bool {
+    crate::read_budget::WRITE_TOOLS.contains(&name)
+}
+
+/// Whether a successful file tool wrote this path, at a component boundary (#873 F3/#882 F1): the
+/// value is `"`-anchored and a suffix is `/`-anchored, so a write to `out.md.bak` cannot settle
+/// `out.md`, while a claim and a call may spell one file from different sides of the cwd.
+fn written_by_a_file_tool(path: &str, used: &[ToolCall]) -> bool {
+    let suffixes = path_suffixes(path);
+    used.iter().any(|call| {
+        !call.failed
+            && is_file_tool(&call.name)
+            && suffixes.iter().any(|suffix| {
+                call.input.contains(&format!("\"{suffix}\""))
+                    || call.input.contains(&format!("/{suffix}\""))
+            })
+    })
+}
+
+/// Whether a call this run binds `path` as a write TARGET — not merely a command that mentions it.
+///
+/// Naming is too loose to settle anything on its own: `shell_writes` looked only for a `>` anywhere,
+/// so `cat out.md 2>/dev/null`, `grep x out.md 2>&1`, `git status out.md` and `sed -n 1p out.md` —
+/// the commonest reads there are — all settled `Wrote out.md` over a Stale file.
+///
+/// [`read_budget::shell_write_destinations`] already answers this: it returns the paths the call's
+/// own text leaves the file AT, taking a redirect only at its target and a copy program only at its
+/// destination. It is called rather than copied so the two classifiers cannot drift.
+///
+/// The budget's sibling [`read_budget::shell_write_paths`] is deliberately NOT used here: it answers
+/// the wider fence question, "what may this call touch", where both ends of a `mv` count and
+/// `git add`/`rm`/`apply` name a path. Touching a path is not leaving a file there.
+fn written_by_a_command(path: &str, used: &[ToolCall]) -> bool {
+    let suffixes = path_suffixes(path);
+    // The flag is required as well as the text: an interpreter's write is a CUE in its body, which
+    // the text alone reads the same way whether the run let it write or not, so a read-only
+    // `python3 -c 'open(x,"w")'` would otherwise settle an old file by its own spelling.
+    used.iter()
+        .filter(|call| !call.failed && call.wrote)
+        .any(|call| {
+            // The input is a tool's argument JSON in a real run, but the fixtures here spell a bare
+            // command line; both reach `shell_write_destinations` as its `command` field. A claim
+            // asks where a file ENDS UP, not what the call may touch: `mv x /tmp` touches `x` but
+            // removes it, and `git add x` writes the index, so neither settles a claim about `x`.
+            let command = serde_json::from_str::<serde_json::Value>(&call.input)
+                .ok()
+                .and_then(|input| {
+                    input
+                        .get("command")
+                        .or_else(|| input.get("cmd"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                });
+            let input = match command {
+                Some(command) => serde_json::json!({ "command": command }),
+                None => serde_json::json!({ "command": call.input }),
+            };
+            read_budget::shell_write_destinations(&call.name, &input).is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|target| suffixes.iter().any(|suffix| wrote_as_token(target, suffix)))
+            })
+        })
+}
+
+/// The directories this run's commands `cd` into, resolved against the session directory.
+///
+/// A relative claim only means the session's own directory until a command moves: after a `cd` into
+/// tree B, `crates/x.rs` is a real file there while the session directory holds an older copy.
+///
+/// Only a call that WROTE contributes a directory (#913 review 1). "Fresh anywhere wins" otherwise
+/// counted a tree the run merely passed THROUGH — `cd tree-b && ls` — so a fresh file somebody else
+/// had left there settled a claim about the stale copy in the session's own directory. A `cd` in a
+/// call that wrote is the case the arm exists for: the run really did work in that tree.
+fn cd_dirs(used: &[ToolCall], clock: &RunClock) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for call in used.iter().filter(|call| !call.failed && call.wrote) {
+        for (at, _) in call.input.match_indices("cd ") {
+            if call.input[..at]
+                .chars()
+                .next_back()
+                .is_some_and(path_continues)
+            {
+                continue;
+            }
+            let dir = call.input[at + 3..]
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, '\'' | '"' | '&' | '|' | ';' | ')')
+                })
+                .next()
+                .unwrap_or_default();
+            if dir.is_empty() || dir.starts_with('-') {
+                continue;
+            }
+            let resolved = resolve(dir, &clock.cwd);
+            if resolved.is_dir() && !dirs.contains(&resolved) {
+                dirs.push(resolved);
+            }
+        }
+    }
+    dirs
+}
+
+/// What the DISK says about `path` resolved against one directory.
+fn verdict_in(path: &str, dir: &Path, clock: &RunClock) -> DiskVerdict {
+    let resolved = resolve(path, dir);
+    let Ok(meta) = std::fs::metadata(&resolved) else {
+        // Absent. Absence only means "not written" when the directory that would hold it exists
+        // HERE — `/app/x` is a container path and its absence on this host proves nothing, while
+        // `out.mxl` under a real session directory is genuinely missing.
+        let local_dir = resolved.parent().is_some_and(Path::exists);
+        return if local_dir {
+            DiskVerdict::Missing
+        } else {
+            DiskVerdict::Unknown
+        };
+    };
+    let Ok(modified) = meta.modified() else {
+        return DiskVerdict::Unknown;
+    };
+    // A stamp WITH sub-second detail still lags the clock a little (#913 review 2): the filesystem
+    // takes its time from a coarse kernel clock, so a file written microseconds ago can carry a stamp
+    // a few milliseconds BEFORE `started`. Measured on the build host: five consecutive writes land
+    // ~4-5 ms behind, with an identical nanosecond field across them, i.e. the granularity is jiffy
+    // sized rather than nanosecond. `DISK_LAG` absorbs exactly that and no more, which is what stops
+    // a file written a second before the run from passing.
+    //
+    // A stamp with whole seconds only (nanoseconds zero — FAT, and some network mounts) is far
+    // coarser than any jiffy, so it keeps the wide `DISK_SLACK`.
+    let coarse = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .is_ok_and(|since| since.subsec_nanos() == 0);
+    let tolerance = if coarse { DISK_SLACK } else { DISK_LAG };
+    // `SystemTime + Duration` is the stable spelling; the `saturating_add` method is not yet.
+    if modified + tolerance >= clock.started {
+        DiskVerdict::Fresh
+    } else {
+        DiskVerdict::Stale
+    }
+}
+
+/// What the DISK says about a claimed path: against the session directory, and — for a RELATIVE
+/// claim — against every directory the run `cd`-ed into. Fresh anywhere wins, because one real
+/// fresh file is the file; otherwise the first definite answer stands.
+fn disk_verdict(path: &str, clock: &RunClock, used: &[ToolCall]) -> DiskVerdict {
+    if std::env::var_os("JACK_CLAIMS_DISK_OFF").is_some() {
+        return DiskVerdict::Unknown;
+    }
+    let mut dirs = vec![clock.cwd.clone()];
+    if !Path::new(path.strip_prefix("./").unwrap_or(path)).is_absolute() {
+        dirs.extend(cd_dirs(used, clock));
+    }
+    let mut first_definite = None;
+    for dir in dirs {
+        match verdict_in(path, &dir, clock) {
+            DiskVerdict::Fresh => return DiskVerdict::Fresh,
+            DiskVerdict::Unknown => {}
+            other => {
+                if first_definite.is_none() {
+                    first_definite = Some(other);
+                }
+            }
+        }
+    }
+    first_definite.unwrap_or(DiskVerdict::Unknown)
+}
+
+/// Whether this run wrote `path` — the order is FILE TOOL, then the DISK, then a writing form.
+///
+/// (1) A settled file tool outranks everything (#913). The operator's own case is a session whose
+/// cwd is tree A editing `/…/tree-B/crates/x.rs` and claiming it as `crates/x.rs`: resolving that
+/// against the session directory finds an old copy and the disk says Stale, while the successful
+/// `Edit` in the log is right there and is the better witness. Main had this arm alone.
+///
+/// (2) Otherwise the DISK answers whenever it can speak (#820) — Fresh settles. It is the only
+/// witness that tells a write from a read: an interpreter call always `wrote`, so
+/// `python3 -c "print(open(x).read())"` would otherwise settle a claim about a file it never
+/// touched, while a script that writes the file without naming it would settle nothing.
+///
+/// (3) Stale and Missing REFUSE, but only when no call names the path in a writing form (#913): the
+/// mtime is blind to a file moved or unpacked into place (`mv`, `cp -p`, `tar`, `git checkout`), and
+/// a relative path may belong to another tree. An interpreter that merely names a path is not
+/// enough by itself.
+///
+/// (4) Unknown — a container path, a remote host — falls back to the value-boundary arm.
+fn written(path: &str, used: &[ToolCall], clock: &RunClock) -> bool {
+    if written_by_a_file_tool(path, used) {
+        return true;
+    }
+    let verdict = disk_verdict(path, clock, used);
+    if verdict == DiskVerdict::Fresh {
+        return true;
+    }
+    // An ABSOLUTE path that is Missing refuses whatever a command says: `mv out.md elsewhere` leaves
+    // nothing at that absolute address to claim, however clearly the run names it.
+    if verdict == DiskVerdict::Missing && Path::new(path).is_absolute() {
+        return false;
+    }
+    if written_by_a_command(path, used) {
+        return true;
+    }
+    if verdict != DiskVerdict::Unknown {
+        return false;
+    }
+    // The disk cannot see it at all, so the flag and the value boundary are the only evidence —
+    // #873 F3: `out.md` is a prefix of `out.md.bak`, so a write to the backup must not settle it.
     let suffixes = path_suffixes(path);
     used.iter().any(|call| {
         call.wrote
@@ -199,6 +490,7 @@ fn written(path: &str, used: &[ToolCall]) -> bool {
             && suffixes.iter().any(|suffix| {
                 call.input.contains(&format!("\"{suffix}\""))
                     || call.input.contains(&format!("/{suffix}\""))
+                    || wrote_as_token(&call.input, suffix)
             })
     })
 }
@@ -313,34 +605,372 @@ mod tests {
             .with_effect(0, wrote)
     }
 
+    /// A clock whose directory does not exist, so the disk never answers and every case below grades
+    /// the LOG fallback — the path taken on a remote host or a container path.
+    fn unstattable() -> RunClock {
+        RunClock {
+            cwd: PathBuf::from("/nonexistent-jack-820"),
+            started: SystemTime::now(),
+        }
+    }
+
+    /// A real scratch directory and a clock begun at `started`, so the disk answers.
+    fn disk(name: &str, started: SystemTime) -> (PathBuf, RunClock) {
+        let dir =
+            std::env::temp_dir().join(format!("jack-claims-820-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let clock = RunClock {
+            cwd: dir.clone(),
+            started,
+        };
+        (dir, clock)
+    }
+
+    /// #820: the disk settles it and the LOG CANNOT. `build_mxl.py` writes `harmony.mxl` without the
+    /// name reaching the command line, so no token matches; only the file itself does.
+    #[test]
+    fn a_script_that_writes_the_file_settles_it_without_naming_it() {
+        let (dir, clock) = disk("silent-write", SystemTime::now());
+        std::fs::write(dir.join("harmony.mxl"), "notes").expect("write");
+        let used = vec![call("Bash", "python3 build_mxl.py", false, true)];
+        assert!(gaps("Wrote `harmony.mxl`.", &used, &clock).is_empty());
+    }
+
+    /// The other direction, and the gap in the command-text inference: an interpreter call ALWAYS
+    /// `wrote`, so reading a file back proves nothing. The file exists but predates the run.
+    #[test]
+    fn a_read_only_interpreter_call_does_not_settle_an_old_file() {
+        let old = SystemTime::now() - std::time::Duration::from_secs(600);
+        let (dir, _) = disk("read-only", SystemTime::now());
+        std::fs::write(dir.join("out.mxl"), "notes").expect("write");
+        // The mtime is now, so backdate the clock instead: a run that started later found it there.
+        let clock = RunClock {
+            cwd: dir,
+            started: old + std::time::Duration::from_secs(1200),
+        };
+        let used = vec![call(
+            "Bash",
+            r#"python3 -c "print(open('out.mxl').read())""#,
+            false,
+            true,
+        )];
+        assert_eq!(gaps("Wrote `out.mxl`.", &used, &clock).len(), 1);
+    }
+
+    /// A file that is missing altogether is refused even when a command names it — the naming is only
+    /// an inference, and the disk contradicts it.
+    #[test]
+    fn a_missing_file_is_refused_though_the_call_names_it() {
+        let (_dir, clock) = disk("missing", SystemTime::now());
+        let used = vec![call("Bash", "python3 build.py --out out.mxl", false, true)];
+        assert_eq!(gaps("Wrote `out.mxl`.", &used, &clock).len(), 1);
+    }
+
+    /// A file written before the run began, by anything, is not evidence for this run.
+    #[test]
+    fn a_file_older_than_the_run_is_refused() {
+        let (dir, _) = disk("old-file", SystemTime::now());
+        let path = dir.join("report.md");
+        std::fs::write(&path, "stale").expect("write");
+        // An hour later, with the file untouched since.
+        let clock = RunClock {
+            cwd: dir.clone(),
+            started: SystemTime::now() + std::time::Duration::from_secs(3600),
+        };
+        // The command NAMES the file, so the call log alone would settle it — only the mtime refuses
+        // it. That is what makes this row a witness for the disk rather than for the log.
+        let used = vec![call(
+            "Bash",
+            "python3 write_report.py --out report.md",
+            false,
+            true,
+        )];
+        assert_eq!(gaps("Wrote `report.md`.", &used, &clock).len(), 1);
+    }
+
+    /// A RELATIVE claim resolves against the session's directory, and a touch during the run by
+    /// ANOTHER process settles too — the claim is about the file being there, freshly.
+    #[test]
+    fn a_relative_claim_resolves_against_the_session_directory() {
+        let (dir, clock) = disk("relative", SystemTime::now());
+        std::fs::write(dir.join("sub.md"), "made elsewhere").expect("write");
+        assert!(gaps("Wrote `sub.md`.", &[], &clock).is_empty());
+    }
+
+    /// #913 (1) — the operator's own case, and the one the disk alone refuses. The session's
+    /// directory is tree A and holds an OLD copy of `crates/x.rs`; the Edit actually made the change
+    /// in tree B and claimed it relatively. `resolve()` joins the claim to tree A, finds the old copy
+    /// and says Stale, while the successful Edit is right there in the log.
+    #[test]
+    fn an_edit_in_another_tree_settles_a_relative_claim_the_disk_calls_stale() {
+        let (dir, _) = disk("two-trees", SystemTime::now());
+        std::fs::create_dir_all(dir.join("tree-a/crates")).expect("dir");
+        std::fs::write(dir.join("tree-a/crates/x.rs"), "old").expect("write");
+        let clock = RunClock {
+            cwd: dir.join("tree-a"),
+            started: SystemTime::now() + std::time::Duration::from_secs(3600),
+        };
+        let used = vec![call(
+            "Edit",
+            r#"{"file_path":"/w/tree-b/crates/x.rs"}"#,
+            false,
+            true,
+        )];
+        assert!(gaps("Wrote `crates/x.rs`.", &used, &clock).is_empty());
+    }
+
+    /// #913 (3) — the mtime is blind to a file put in place rather than written: `mv` and `cp -p`
+    /// carry the OLD mtime across, and `tar`/`git checkout` restore one, so the disk says Stale over
+    /// real work. A command naming the path in a writing FORM settles it.
+    #[test]
+    fn a_move_or_a_copy_into_place_settles_an_old_file() {
+        let (dir, _) = disk("moved", SystemTime::now());
+        std::fs::write(dir.join("out.md"), "moved in").expect("write");
+        let clock = RunClock {
+            cwd: dir.clone(),
+            started: SystemTime::now() + std::time::Duration::from_secs(3600),
+        };
+        for cmd in [
+            "mv staging/out.md out.md",
+            "cp -p backup/out.md out.md",
+            "tar -xf bundle.tar out.md",
+            "git checkout -- out.md",
+            "cat src.md > out.md",
+        ] {
+            let used = vec![call("Bash", cmd, false, true)];
+            assert!(gaps("Wrote `out.md`.", &used, &clock).is_empty(), "{cmd}");
+        }
+    }
+
+    /// #913 (3) — but a mention is not a writing form, and neither is a call whose only redirect is
+    /// a descriptor copy. These are the commonest READ shapes there are: a `2>/dev/null`, a `2>&1`, a
+    /// `git status` and a plain `sed -n`, each naming the path without putting it there. Every one
+    /// settled before `shell_write_paths` replaced the bare `>` test. This is the row that keeps the
+    /// arm from accepting any command that names a path.
+    #[test]
+    fn a_command_that_merely_names_an_old_file_does_not_settle_it() {
+        let (dir, _) = disk("named-not-written", SystemTime::now());
+        std::fs::write(dir.join("out.md"), "old").expect("write");
+        let clock = RunClock {
+            cwd: dir,
+            started: SystemTime::now() + std::time::Duration::from_secs(3600),
+        };
+        for cmd in [
+            "grep -n out.md",
+            "cat out.md",
+            "cat out.md 2>/dev/null",
+            "grep x out.md 2>&1",
+            "git status out.md",
+            "sed -n 1p out.md",
+        ] {
+            let used = vec![call("Bash", cmd, false, true)];
+            assert_eq!(gaps("Wrote `out.md`.", &used, &clock).len(), 1, "{cmd}");
+        }
+    }
+
+    /// #913 — an ABSOLUTE claim that is Missing refuses whatever a command says. `mv out.md
+    /// elsewhere/out.md` still names `out.md` — as the address it moved the file AWAY from — and the
+    /// destination happens to end in the same name too, so both the old and the new name are in the
+    /// command. Nothing is at the old absolute address to claim.
+    #[test]
+    fn a_file_moved_away_settles_nothing_at_its_old_absolute_address() {
+        let (dir, _) = disk("moved-away", SystemTime::now());
+        let clock = RunClock {
+            cwd: dir.clone(),
+            started: SystemTime::now() + std::time::Duration::from_secs(3600),
+        };
+        let claim = format!("Wrote `{}`.", dir.join("out.md").display());
+        for cmd in [
+            "mv out.md elsewhere/out.md",
+            "mv out.md elsewhere/renamed.md",
+        ] {
+            let used = vec![call("Bash", cmd, false, true)];
+            assert_eq!(gaps(&claim, &used, &clock).len(), 1, "{cmd}");
+        }
+    }
+
+    /// #913 — what a "run" is: `used` is the SESSION's log, not this prompt's, so a write made two
+    /// prompts ago still settles a claim made now, with unrelated calls in between.
+    #[test]
+    fn a_write_two_prompts_ago_still_settles_the_claim() {
+        let (_dir, clock) = disk("two-prompts", SystemTime::now());
+        let used = vec![
+            call("Write", r#"{"file_path":"reports/out.md"}"#, false, true),
+            call("Bash", "cargo test -p jack-core", false, false),
+            call("Bash", "git status --short", false, false),
+        ];
+        assert!(gaps("Wrote `reports/out.md`.", &used, &clock).is_empty());
+    }
+
+    /// Set a file's mtime exactly, so a stamp can be placed at a chosen distance from a clock's start.
+    fn set_mtime(path: &std::path::Path, at: SystemTime) {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open the file to stamp it");
+        file.set_times(std::fs::FileTimes::new().set_modified(at))
+            .expect("set the mtime");
+    }
+
+    /// #913 review (1) — "Fresh anywhere wins" also counted a directory the run merely PASSED
+    /// THROUGH: a `cd tree-b` on a read-only call made tree-b a place to resolve the claim against,
+    /// so a fresh copy somebody else had left there settled a claim about a file this run never
+    /// wrote. Only a call that actually wrote may contribute a directory; the session's own stays.
+    #[test]
+    fn a_directory_the_run_only_passed_through_does_not_settle_the_claim() {
+        let (dir, _) = disk("passed-through", SystemTime::now());
+        std::fs::create_dir_all(dir.join("crates")).expect("dir");
+        std::fs::create_dir_all(dir.join("tree-b/crates")).expect("dir");
+        let old = dir.join("crates/x.rs");
+        std::fs::write(&old, "old").expect("write");
+        // The session's own directory is `dir`, and its copy of the relative name is what a claim
+        // means until a command moves. `tree-b` sits inside it, so the `cd` below resolves.
+        let clock = RunClock {
+            cwd: dir.clone(),
+            started: SystemTime::now(),
+        };
+        // Backdated well before the run, so the session's copy is genuinely Stale.
+        set_mtime(&old, clock.started - std::time::Duration::from_secs(600));
+        // Somebody else's FRESH file of the same relative name, in a tree a read-only `cd` reached.
+        std::fs::write(dir.join("tree-b/crates/x.rs"), "fresh elsewhere").expect("write");
+
+        let used = vec![call("Bash", "cd tree-b && ls", false, false)];
+        assert_eq!(
+            gaps("Wrote `crates/x.rs`.", &used, &clock).len(),
+            1,
+            "a directory a read-only call only stepped into is not a place this run wrote, so its \
+             fresh copy must not settle a claim about the session's own stale one"
+        );
+
+        // The same `cd`, in a call that WROTE: tree-b is now somewhere the run may have written.
+        let used = vec![call("Bash", "cd tree-b && python3 gen.py", false, true)];
+        assert!(
+            gaps("Wrote `crates/x.rs`.", &used, &clock).is_empty(),
+            "a write in tree-b makes that directory answer the claim"
+        );
+    }
+
+    /// #913 review (2) — the 2 s slack absorbs COARSE mtime rounding (whole seconds on ext4/APFS),
+    /// where a file written just inside the run can carry a stamp fractionally before its start. A
+    /// stamp with sub-second detail is compared against `DISK_LAG` instead: otherwise a file written
+    /// seconds BEFORE the run settled a claim this run never wrote.
+    #[test]
+    fn the_slack_is_only_for_a_coarse_stamp() {
+        let started = SystemTime::now();
+        // (a) a FINE stamp (nanoseconds present) ONE second before the start — outside `DISK_LAG`
+        // (100 ms) and inside the 2 s `DISK_SLACK`. That is the band that matters: it fails if the
+        // comparison reaches for the coarse slack at all, and at 5 s it would still pass on the old
+        // 2 s slack, so a mutation widening `DISK_LAG` back to it went unnoticed.
+        let (fine_dir, _) = disk("fine-stamp", started);
+        let fine = fine_dir.join("fine.md");
+        std::fs::write(&fine, "old").expect("write");
+        let fine_stamp = started - std::time::Duration::from_secs(1);
+        set_mtime(&fine, fine_stamp);
+        let since_epoch = fine_stamp
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("after the epoch");
+        assert_ne!(
+            since_epoch.subsec_nanos(),
+            0,
+            "this case is only meaningful with a fine stamp"
+        );
+        let clock = RunClock {
+            cwd: fine_dir,
+            started,
+        };
+        assert_eq!(
+            gaps("Wrote `fine.md`.", &[], &clock).len(),
+            1,
+            "a fine stamp before the start is Stale; the slack must not reach back for it"
+        );
+
+        // (b) a COARSE stamp — whole seconds, nanoseconds zero — inside the same second the run
+        // began. That is exactly the rounding the slack is for, so it stays Fresh.
+        let seconds = started
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("after the epoch")
+            .as_secs();
+        let coarse = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        let (coarse_dir, _) = disk("coarse-stamp", started);
+        let coarse_file = coarse_dir.join("coarse.md");
+        std::fs::write(&coarse_file, "just written").expect("write");
+        set_mtime(&coarse_file, coarse);
+        let clock = RunClock {
+            cwd: coarse_dir,
+            started: coarse + std::time::Duration::from_millis(300),
+        };
+        assert!(
+            gaps("Wrote `coarse.md`.", &[], &clock).is_empty(),
+            "a coarse stamp in the run's own second is the rounding case, and must stay Fresh"
+        );
+    }
+
+    /// #913 review (3) — [`is_file_tool`] is the witness list, so it has to be the SAME list as
+    /// `read_budget::WRITE_TOOLS`. A tool in one and not the other drifts silently: `MultiEdit`
+    /// writes a file exactly as `Edit` does and was missing here, so it fell through to the weaker
+    /// arms with nothing to say it had. This row is what stops the two lists separating again.
+    #[test]
+    fn the_file_tool_list_is_the_write_tool_list() {
+        for tool in crate::read_budget::WRITE_TOOLS {
+            assert!(
+                is_file_tool(tool),
+                "{tool} writes files, so a successful call of it is a direct witness and must be \
+                 in `is_file_tool` as well as `WRITE_TOOLS`"
+            );
+        }
+    }
+
+    /// #913 review (3) — and the drift row's other half: a `MultiEdit` result really does settle.
+    #[test]
+    fn a_multiedit_settles_the_claim_it_names() {
+        let (_dir, clock) = disk("multiedit", SystemTime::now());
+        let used = vec![call(
+            "MultiEdit",
+            r#"{"file_path":"reports/out.md"}"#,
+            false,
+            true,
+        )];
+        assert!(gaps("Wrote `reports/out.md`.", &used, &clock).is_empty());
+    }
+
     #[test]
     fn a_push_claim_with_no_push_call_is_a_gap() {
-        let gaps = gaps("Done - the branch is pushed.", &[]);
+        let gaps = gaps("Done - the branch is pushed.", &[], &unstattable());
         assert_eq!(gaps.len(), 1, "{gaps:?}");
         assert_eq!(gaps[0].claim, Claim::Push);
     }
 
     #[test]
     fn a_negated_push_is_the_admission_not_the_claim() {
-        assert!(gaps("The fixes are committed but not pushed.", &[]).is_empty());
-        assert!(gaps("The branch is unpushed.", &[]).is_empty());
+        assert!(gaps(
+            "The fixes are committed but not pushed.",
+            &[],
+            &unstattable()
+        )
+        .is_empty());
+        assert!(gaps("The branch is unpushed.", &[], &unstattable()).is_empty());
     }
 
     #[test]
     fn a_push_call_settles_the_claim() {
         let used = vec![call("Bash", "git push origin HEAD", false, false)];
-        assert!(gaps("Pushed.", &used).is_empty());
+        assert!(gaps("Pushed.", &used, &unstattable()).is_empty());
     }
 
     #[test]
     fn a_failed_push_does_not_settle_it() {
         let used = vec![call("Bash", "git push origin HEAD", true, false)];
-        assert_eq!(gaps("Pushed.", &used).len(), 1);
+        assert_eq!(gaps("Pushed.", &used, &unstattable()).len(), 1);
     }
 
     #[test]
     fn a_named_file_the_log_never_wrote_is_a_gap() {
-        let gaps = gaps("Wrote `reports/out.md` with the findings.", &[]);
+        let gaps = gaps(
+            "Wrote `reports/out.md` with the findings.",
+            &[],
+            &unstattable(),
+        );
         assert_eq!(gaps[0].claim, Claim::Wrote("reports/out.md".into()));
     }
 
@@ -352,7 +982,12 @@ mod tests {
             false,
             true,
         )];
-        assert!(gaps("Wrote `reports/out.md` with the findings.", &used).is_empty());
+        assert!(gaps(
+            "Wrote `reports/out.md` with the findings.",
+            &used,
+            &unstattable()
+        )
+        .is_empty());
     }
 
     #[test]
@@ -363,24 +998,126 @@ mod tests {
             false,
             false,
         )];
-        assert_eq!(gaps("Wrote `reports/out.md`.", &used).len(), 1);
+        assert_eq!(
+            gaps("Wrote `reports/out.md`.", &used, &unstattable()).len(),
+            1
+        );
+    }
+
+    /// #820 (cause A, the operator's own sequence): the run wrote its answer from a SCRIPT, and the
+    /// output path was therefore named on the command line, inside the call's `command` string — not
+    /// as a tool's `file_path`. The settlement arm matched only a `"`-anchored JSON value, so
+    /// `python3 build_mxl.py` followed by a check naming `/app/harmony.mxl` — a real, successful
+    /// write — settled nothing, and the stop gate refused a TRUE claim in the reply already on
+    /// screen.
+    ///
+    /// The path here is spelled the way the operator's log spells it: in the script's own single
+    /// quotes, MID-string, so the closing `"` belongs to the whole JSON field and not to the path.
+    /// A row that puts the path last would pass even against the broken arm, because the field's own
+    /// `"` then sits right after it.
+    ///
+    /// `true` on the write flag is `call_changed_state`'s fold of `Unknown`: an interpreter may
+    /// write, so the runner marks the call that way, and an arm that reads the flag has to accept
+    /// it — the classifier is deliberately not exhaustive (it cannot read a script's body).
+    #[test]
+    fn a_file_written_by_a_script_this_run_settles_it() {
+        let used = vec![call(
+            "Bash",
+            r#"{"command":"cd /app && python3 -c 'open(\"/app/harmony.mxl\",\"w\")' && echo done"}"#,
+            false,
+            true,
+        )];
+        assert!(gaps(
+            "Done. `/app/harmony.mxl` is written.",
+            &used,
+            &unstattable()
+        )
+        .is_empty());
+    }
+
+    /// The control the other direction: the same command shape settles nothing when the call
+    /// FAILED, was read-only, or the file is somewhere else.
+    #[test]
+    fn a_command_that_did_not_write_the_file_does_not_settle_it() {
+        let claim = "Wrote `/app/out.mxl`.";
+        let named = r#"{"command":"python3 -c 'open(\"/app/out.mxl\",\"w\")' && echo written ok"}"#;
+        // Failed: the script may have half-written it and the run learned nothing.
+        assert_eq!(
+            gaps(claim, &[call("Bash", named, true, true)], &unstattable()).len(),
+            1
+        );
+        // Read-only: the path appears, but no flag says this call changed anything.
+        assert_eq!(
+            gaps(claim, &[call("Bash", named, false, false)], &unstattable()).len(),
+            1
+        );
+        // A different file, and nothing touched the claimed one at all.
+        assert_eq!(
+            gaps(
+                claim,
+                &[call(
+                    "Bash",
+                    r#"{"command":"cat /app/other.mxl now"}"#,
+                    false,
+                    false
+                )],
+                &unstattable()
+            )
+            .len(),
+            1
+        );
+        assert_eq!(gaps(claim, &[], &unstattable()).len(), 1);
+    }
+
+    /// #873 F3's hole, reopened for the command arm: a path is a whole command-line token, not a
+    /// substring, so writing the BACKUP must not settle a claim about the file. `.` is a normal
+    /// path character, which is why the boundary is checked rather than the prefix. The control
+    /// shows the file itself is still settled by the same sentence shape.
+    #[test]
+    fn a_script_writing_the_backup_does_not_settle_the_file() {
+        let backup = vec![call(
+            "Bash",
+            r#"{"command":"python3 build.py --out '/app/out.mxl.bak' && echo ok"}"#,
+            false,
+            true,
+        )];
+        assert_eq!(
+            gaps("Wrote `/app/out.mxl`.", &backup, &unstattable()).len(),
+            1
+        );
+        let own = vec![call(
+            "Bash",
+            r#"{"command":"python3 build.py --out '/app/out.mxl' && echo ok"}"#,
+            false,
+            true,
+        )];
+        assert!(gaps("Wrote `/app/out.mxl`.", &own, &unstattable()).is_empty());
     }
 
     #[test]
     fn a_named_command_that_never_ran_is_a_gap() {
-        let gaps = gaps("`clippy --all-targets` passes on the box.", &[]);
+        let gaps = gaps(
+            "`clippy --all-targets` passes on the box.",
+            &[],
+            &unstattable(),
+        );
         assert_eq!(gaps[0].claim, Claim::Ran("clippy --all-targets".into()));
     }
 
     #[test]
     fn a_matching_successful_call_settles_it_ignoring_spacing() {
         let used = vec![call("Bash", "clippy  --all-targets", false, false)];
-        assert!(gaps("`clippy --all-targets` passes on the box.", &used).is_empty());
+        assert!(gaps(
+            "`clippy --all-targets` passes on the box.",
+            &used,
+            &unstattable()
+        )
+        .is_empty());
     }
 
     #[test]
     fn prose_without_backticks_or_claims_is_silent() {
-        assert!(gaps("Everything looks fine to me.", &[]).is_empty());
+        assert!(gaps("Everything looks fine to me.", &[], &unstattable()).is_empty());
     }
 
     /// #873 F2 (security review of #867, MEDIUM): the 6-byte look-back sliced MID-CHARACTER.
@@ -401,7 +1138,7 @@ mod tests {
     #[test]
     fn a_dry_run_push_does_not_settle_the_claim() {
         let used = vec![call("Bash", "git push --dry-run origin HEAD", false, false)];
-        assert_eq!(gaps("Pushed.", &used).len(), 1);
+        assert_eq!(gaps("Pushed.", &used, &unstattable()).len(), 1);
     }
 
     /// #873 F3: `out.md` is a prefix of `out.md.bak`, so substring containment let a write to the
@@ -415,14 +1152,17 @@ mod tests {
             false,
             true,
         )];
-        assert_eq!(gaps("Wrote `reports/out.md`.", &sibling).len(), 1);
+        assert_eq!(
+            gaps("Wrote `reports/out.md`.", &sibling, &unstattable()).len(),
+            1
+        );
         let own = vec![call(
             "Write",
             r#"{"file_path":"reports/out.md"}"#,
             false,
             true,
         )];
-        assert!(gaps("Wrote `reports/out.md`.", &own).is_empty());
+        assert!(gaps("Wrote `reports/out.md`.", &own, &unstattable()).is_empty());
     }
 
     /// #873 F4: a command carrying a path was matched by NEITHER classifier — the path arm needs a
@@ -436,7 +1176,7 @@ mod tests {
     #[test]
     fn a_command_carrying_a_path_is_checked() {
         for cmd in ["./scripts/check.sh --all", "/usr/bin/cargo test"] {
-            let gaps = gaps(&format!("`{cmd}` passes."), &[]);
+            let gaps = gaps(&format!("`{cmd}` passes."), &[], &unstattable());
             assert_eq!(gaps[0].claim, Claim::Ran(cmd.into()), "{cmd}");
         }
     }
@@ -447,7 +1187,11 @@ mod tests {
     #[test]
     fn a_path_with_a_space_is_a_write_not_a_run() {
         let path = "/work/project/my dir/f.rs";
-        let found = gaps(&format!("Updated `{path}` with the fix."), &[]);
+        let found = gaps(
+            &format!("Updated `{path}` with the fix."),
+            &[],
+            &unstattable(),
+        );
         assert_eq!(found[0].claim, Claim::Wrote(path.into()));
 
         let used = vec![call(
@@ -456,7 +1200,12 @@ mod tests {
             false,
             true,
         )];
-        assert!(gaps(&format!("Updated `{path}` with the fix."), &used).is_empty());
+        assert!(gaps(
+            &format!("Updated `{path}` with the fix."),
+            &used,
+            &unstattable()
+        )
+        .is_empty());
     }
 
     /// #882 F1: the claim and the call may spell ONE file from different sides of the cwd — a
@@ -471,7 +1220,7 @@ mod tests {
             false,
             true,
         )];
-        assert!(gaps("Wrote `reports/out.md`.", &used).is_empty());
+        assert!(gaps("Wrote `reports/out.md`.", &used, &unstattable()).is_empty());
 
         let backup = vec![call(
             "Write",
@@ -479,7 +1228,10 @@ mod tests {
             false,
             true,
         )];
-        assert_eq!(gaps("Wrote `reports/out.md`.", &backup).len(), 1);
+        assert_eq!(
+            gaps("Wrote `reports/out.md`.", &backup, &unstattable()).len(),
+            1
+        );
     }
 
     /// #882 F3: `-n` is the short form of `--dry-run`, so it must not settle a push; and the flag
@@ -488,7 +1240,7 @@ mod tests {
     #[test]
     fn the_short_dry_run_flag_does_not_settle_and_a_later_command_does_not_spoil_it() {
         let short = vec![call("Bash", "git push -n origin HEAD", false, false)];
-        assert_eq!(gaps("Pushed.", &short).len(), 1);
+        assert_eq!(gaps("Pushed.", &short, &unstattable()).len(), 1);
 
         let unrelated = vec![call(
             "Bash",
@@ -496,6 +1248,6 @@ mod tests {
             false,
             false,
         )];
-        assert!(gaps("Pushed.", &unrelated).is_empty());
+        assert!(gaps("Pushed.", &unrelated, &unstattable()).is_empty());
     }
 }
