@@ -1767,12 +1767,30 @@ mod tests {
         std::fs::read_to_string(&env).expect("the pick writes the number it chose")
     }
 
+    /// Seed a REAL unix socket at `at`, as an X server leaves one behind. The listener is dropped
+    /// immediately, but the socket inode stays on disk — which is exactly the stale socket the arm
+    /// has to recognise, and why `-S` can tell it from a plain file at the same name.
+    fn seed_socket(at: &std::path::Path) {
+        use std::os::unix::fs::FileTypeExt as _;
+        use std::os::unix::net::UnixListener;
+        let _ = std::fs::remove_file(at);
+        let listener = UnixListener::bind(at).expect("bind a stand-in socket");
+        drop(listener);
+        assert!(
+            std::fs::metadata(at)
+                .expect("stat it")
+                .file_type()
+                .is_socket(),
+            "the seed must really be a socket"
+        );
+    }
+
     /// L2 (v3) — our own socket with NO lock. A crashed server whose lock a cleaner took (or one
     /// whose lock write never landed) leaves a socket the ready-wait still honours, so skipping it
     /// forever is not merely the loss of a number. Ownership is asked of the socket, there being no
     /// lock; the foreign half is what stops the arm stealing another user's display.
     #[test]
-    fn a_socket_of_our_own_without_a_lock_is_reclaimed_but_a_foreign_one_is_not() {
+    fn pick_reclaims_our_own_socket_without_a_lock_but_steps_over_a_foreign_one() {
         use std::os::unix::fs::MetadataExt as _;
         if pick_script().is_none() {
             eprintln!("SKIP #835: ops/systemd is absent (public export) or xauth is missing");
@@ -1781,7 +1799,7 @@ mod tests {
         // (a) a foreign socket with no lock: step over it and leave it alone.
         let (foreign_base, _) = pick_base("sock-foreign");
         let foreign_sock = foreign_base.join("socks").join("X99");
-        std::fs::write(&foreign_sock, "").expect("seed a foreign socket");
+        seed_socket(&foreign_sock);
         let owner = std::fs::metadata(&foreign_sock).expect("stat it").uid();
         let stepped = run_pick(&foreign_base, &(owner + 1).to_string());
         assert_eq!(
@@ -1793,7 +1811,7 @@ mod tests {
         // (b) our OWN socket with no lock: reclaim the number, clearing the stale socket with it.
         let (own_base, _) = pick_base("sock-own");
         let own_sock = own_base.join("socks").join("X99");
-        std::fs::write(&own_sock, "").expect("seed our own stale socket");
+        seed_socket(&own_sock);
         let own_uid = std::fs::metadata(&own_sock).expect("stat it").uid();
         let reclaimed = run_pick(&own_base, &own_uid.to_string());
         assert_eq!(
@@ -1803,8 +1821,46 @@ mod tests {
         assert!(!own_sock.exists(), "so it is cleared");
     }
 
+    /// An entry of ours at the socket name that is NOT a socket. The L2 arm reclaimed the number
+    /// with a bare `rm -f "$sock"`, which is non-zero for a DIRECTORY, and under `set -eu` that
+    /// ended the picker: no env file, no cookie, no display — where a skip was wanted. Anything at
+    /// the name that is not a socket is not a stale socket to clear, so it is taken and the walk
+    /// goes on; the entry is left standing either way.
     #[test]
-    fn a_lock_owned_by_another_user_is_refused_not_removed() {
+    fn pick_steps_over_a_non_socket_of_our_own_at_the_socket_name_and_leaves_it() {
+        use std::os::unix::fs::MetadataExt as _;
+        if pick_script().is_none() {
+            eprintln!("SKIP #835: ops/systemd is absent (public export) or xauth is missing");
+            return;
+        }
+
+        // (a) a directory of our own where the socket would be.
+        let (dir_base, _) = pick_base("sock-dir");
+        let own_dir = dir_base.join("socks").join("X99");
+        std::fs::create_dir_all(&own_dir).expect("seed our own directory at the socket name");
+        let dir_uid = std::fs::metadata(&own_dir).expect("stat it").uid();
+        let past_dir = run_pick(&dir_base, &dir_uid.to_string());
+        assert_eq!(
+            past_dir, "DISPLAY_NUMBER=100\nDISPLAY=:100\n",
+            "a directory is not a stale socket to remove, so step over it: {past_dir}"
+        );
+        assert!(own_dir.is_dir(), "and the directory must still stand");
+
+        // (b) the same with an own regular FILE at the socket name.
+        let (file_base, _) = pick_base("sock-file");
+        let own_file = file_base.join("socks").join("X99");
+        std::fs::write(&own_file, "").expect("seed our own regular file at the socket name");
+        let file_uid = std::fs::metadata(&own_file).expect("stat it").uid();
+        let past_file = run_pick(&file_base, &file_uid.to_string());
+        assert_eq!(
+            past_file, "DISPLAY_NUMBER=100\nDISPLAY=:100\n",
+            "a regular file is not a socket either: {past_file}"
+        );
+        assert!(own_file.is_file(), "and it must still stand");
+    }
+
+    #[test]
+    fn pick_refuses_a_lock_owned_by_another_user() {
         use std::os::unix::fs::MetadataExt as _;
         if pick_script().is_none() {
             eprintln!("SKIP #835: ops/systemd is absent (public export) or xauth is missing");
@@ -1831,7 +1887,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_whose_holder_is_alive_is_refused_not_removed() {
+    fn pick_refuses_a_lock_whose_holder_is_alive() {
         use std::os::unix::fs::MetadataExt as _;
         if pick_script().is_none() {
             eprintln!("SKIP #835: ops/systemd is absent (public export) or xauth is missing");
@@ -1869,7 +1925,7 @@ mod tests {
     /// The reclaim arm. Without it, a pick that refused EVERY lock would still pass both tests
     /// above, and a crashed display would never get its number back — the loop the M1 fix was for.
     #[test]
-    fn our_own_lock_with_a_dead_holder_is_reclaimed_with_its_stale_socket() {
+    fn pick_reclaims_our_own_lock_with_a_dead_holder_and_its_stale_socket() {
         use std::os::unix::fs::MetadataExt as _;
         if pick_script().is_none() {
             eprintln!("SKIP #835: ops/systemd is absent (public export) or xauth is missing");
@@ -1905,7 +1961,7 @@ mod tests {
     ///
     /// A read-only socket directory stands in for the sticky one: we cannot remove inside it.
     #[test]
-    fn a_socket_that_resists_removal_is_skipped_not_fatal() {
+    fn pick_skips_a_socket_that_resists_removal_instead_of_dying() {
         use std::os::unix::fs::MetadataExt as _;
         use std::os::unix::fs::PermissionsExt as _;
         if pick_script().is_none() {
