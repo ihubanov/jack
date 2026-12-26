@@ -238,7 +238,6 @@ pub(crate) fn decide(
 ///
 /// Bounded, oldest-first: a busy pair of lanes must not grow this without limit. A hit REFRESHES
 /// the entry, so a slow ping-pong stays caught rather than expiring and re-waking on a period.
-
 #[derive(Debug, Default)]
 pub(crate) struct RepeatGuard {
     seen: Vec<(String, String, Instant)>,

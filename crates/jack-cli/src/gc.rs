@@ -1,4 +1,8 @@
-//! `jack gc` — reclaim the two kinds of litter Jack leaves behind itself (#604).
+//! `jack gc` — reclaim the litter Jack leaves behind itself (#604).
+//!
+//! Three classes: git worktrees, session scratch directories, and (#923) memory nodes whose
+//! `SAGE_HOME` has been deleted. The first two are path classes over fixed roots; the third is a
+//! process scan of the whole machine, so it runs after the sweep and takes no [`Roots`].
 //!
 //! Operator ruling (issue #604, note 32356): Jack litters the cwd and `/tmp`. Stages 1 and 2
 //! contain that (the session scratch directory, the cwd snapshot); this stage is the reclamation
@@ -191,6 +195,10 @@ pub(crate) fn run(args: &GcArgs) -> ExitCode {
         eprintln!("gc: {err}");
         return ExitCode::from(2);
     }
+    // After the path classes, and outside `sweep`: this class is a scan of the machine, not of
+    // `roots`. It runs even when the sweep failed above only where the failure was fatal — a repo
+    // error returns early, and stopping nodes is not worth doing against a plan that never ran.
+    nodes(&plan, &mut summary);
 
     if plan.delete {
         eprintln!(
@@ -318,10 +326,77 @@ struct Entry {
 /// The sweep over both classes. The worktree half is the only one that can fail the whole run: a
 /// `repo` that is not a repository is an operator error, not "nothing to do". An unreadable temp
 /// root is not — a machine may simply have no scratch tree.
+///
+/// `nodes` is deliberately not part of this: it scans the whole machine rather than `roots`, and a
+/// sweep that also stopped nodes would make every worktree and scratch row's counts depend on
+/// whether another test happened to have a stand-in node running at that instant.
 fn sweep(roots: &Roots, plan: &Plan, live: &Live, summary: &mut Summary) -> Result<(), String> {
     worktrees(roots, plan, live, summary)?;
     scratch(roots, plan, live, summary);
     Ok(())
+}
+
+// --- class 3: memory nodes whose home is gone (#923) ---------------------------------------
+
+/// The `--verbose` lines for the processes a scan looked at and spared, with the reason each time.
+///
+/// Kept out of the print loop so a row can assert the wording without capturing stdout.
+fn spared_lines(scan: &crate::sage_node::Scan) -> Vec<String> {
+    scan.spared
+        .iter()
+        .map(|(pid, reason)| format!("SPARED {pid} ({reason})"))
+        .collect()
+}
+
+/// Stop `sage-gui serve` processes an older build stranded when their `SAGE_HOME` was deleted.
+///
+/// Not a path class like the other two: a leftover is found by scanning `/proc`, not by walking a
+/// root, so it takes no [`Roots`]. The candidate rule is entirely `sage_node`'s ([`leftover_nodes`]
+/// — the home is gone, and no client can be attached to a home that no longer exists), and so is
+/// the stop ([`stop_leftover`], which re-checks the pid's start time before signalling).
+///
+/// The operator's own node is never a candidate: its home is `~/.jack/sage` (or wherever their
+/// `SAGE_HOME` points) and that directory exists, so it spares on the same rule as any other live
+/// node — there is no special case to get wrong.
+fn nodes(plan: &Plan, summary: &mut Summary) {
+    let Some(scan) = crate::sage_node::leftover_nodes() else {
+        // `/proc` unreadable. Unlike the path classes there is nothing to spare entry by entry, so
+        // say so once rather than reporting a clean sweep of a machine we could not read.
+        eprintln!("gc: nodes: /proc could not be read — sparing every leftover node");
+        return;
+    };
+    // Every spared process is named with its reason under `--verbose`: a node that looks like a
+    // leftover and is not is exactly what an operator asks about after a surprising sweep.
+    if plan.verbose {
+        for line in spared_lines(&scan) {
+            println!("{line}");
+        }
+    }
+    for leftover in scan.candidates {
+        summary.candidates += 1;
+        let reason = format!(
+            "SAGE_HOME {} is gone and no client is attached",
+            leftover.home.display()
+        );
+        if !plan.delete {
+            if !plan.quiet {
+                println!("DRYRUN would-stop {} ({reason})", leftover.pid);
+            }
+            continue;
+        }
+        if crate::sage_node::stop_leftover(leftover.pid, leftover.starttime) {
+            summary.removed += 1;
+            if !plan.quiet {
+                println!("STOPPED {} ({reason})", leftover.pid);
+            }
+        } else {
+            // Already gone, or the pid was recycled between the scan and now.
+            summary.spared += 1;
+            if plan.verbose {
+                println!("SPARED {} (spared: gone or recycled)", leftover.pid);
+            }
+        }
+    }
 }
 
 // --- class 1: git worktrees ----------------------------------------------------------------
@@ -1219,6 +1294,518 @@ mod tests {
                 .collect();
         paths.sort();
         paths
+    }
+
+    // ---- class 3: leftover memory nodes (#923) ----
+
+    /// Serialises the three node rows against EACH OTHER.
+    ///
+    /// Unlike the path classes, these rows share the whole machine: the scan lists every leftover
+    /// process, so the `--delete` row stops a sibling row's stand-in and its own listing changes
+    /// under it. The lock is over these three rows only — the worktree and scratch rows no longer
+    /// need it, because `nodes` is out of `sweep` and they never touch a process.
+    #[cfg(unix)]
+    fn node_rows_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        // A row that panicked while holding it has already failed its own assertions, so a
+        // poisoned lock is not worth propagating: take the guard back and carry on.
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A stand-in for `sage-gui serve` with `SAGE_HOME` set to `home`.
+    ///
+    /// `exec -a` gives it the argv the scan looks for without needing a real node binary, and
+    /// `sleep` keeps it alive long enough to be listed and signalled. The child is returned so the
+    /// row can kill it whatever path the assertions take.
+    ///
+    /// `bash`, not `sh`: `exec -a` is a bashism, and `/bin/sh` is dash on Debian/Ubuntu. Under dash
+    /// it is not an error the shell reports usefully — `exec: -a: not found` — so the stand-in died
+    /// at once and every row failed at its first assertion for a reason nothing pointed at.
+    #[cfg(unix)]
+    fn stand_in_node(home: &Path) -> std::process::Child {
+        Command::new("bash")
+            .arg("-c")
+            .arg("exec -a 'sage-gui serve' sleep 300")
+            .env("SAGE_HOME", home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a stand-in node")
+    }
+
+    /// Whether the scan currently lists `pid` as a leftover.
+    fn listed_pid(pid: u64) -> bool {
+        crate::sage_node::leftover_nodes()
+            .expect("a readable /proc")
+            .candidates
+            .iter()
+            .any(|leftover| leftover.pid == pid)
+    }
+
+    /// A scratch home that does NOT exist: the leftover shape the issue reports.
+    fn deleted_home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("jack-923-gone-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        home
+    }
+
+    /// `SAGE_HOME` gone is the candidate; a node whose home still exists is not.
+    ///
+    /// This is the whole classifier, and the reason it is the home rather than a live-attacher
+    /// list: the sentinel that holds `attachers` lives inside the home, so a deleted home has no
+    /// attacher list left to read. Both halves run against real processes, because argv and
+    /// environ are read from `/proc` — a fabricated pid would prove nothing about the scan.
+    #[cfg(unix)]
+    #[test]
+    fn a_node_whose_home_is_gone_is_a_candidate_and_one_whose_home_exists_is_not() {
+        let _guard = node_rows_lock();
+        let gone = deleted_home("scan-gone");
+        let kept = deleted_home("scan-kept");
+        std::fs::create_dir_all(&kept).expect("kept home");
+        let mut stray = stand_in_node(&gone);
+        let mut live = stand_in_node(&kept);
+        // The scan reads `/proc`, so let both children exist before it is asked anything.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        assert!(
+            listed_pid(u64::from(stray.id())),
+            "a node whose SAGE_HOME is gone must be listed"
+        );
+        assert!(
+            !listed_pid(u64::from(live.id())),
+            "a node whose SAGE_HOME exists must be spared"
+        );
+
+        let _ = stray.kill();
+        let _ = stray.wait();
+        let _ = live.kill();
+        let _ = live.wait();
+        let _ = std::fs::remove_dir_all(&kept);
+    }
+
+    /// `--delete` stops the leftover and reaps it; the report run stops nothing.
+    ///
+    /// `nodes` is driven directly rather than through `sweep`, because the other two classes want
+    /// a git repository and this one is entirely process-shaped.
+    #[cfg(unix)]
+    #[test]
+    fn the_node_class_reports_first_and_only_stops_on_delete() {
+        let _guard = node_rows_lock();
+        let gone = deleted_home("stop");
+        let mut stray = stand_in_node(&gone);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let pid = u64::from(stray.id());
+
+        // A report run counts it and leaves it running.
+        let plan = Plan {
+            delete: false,
+            verbose: false,
+            quiet: true,
+            min_age: None,
+        };
+        let mut summary = Summary::default();
+        nodes(&plan, &mut summary);
+        // The host may already hold leftovers of its own, so the assertions name this pid rather
+        // than counting the machine.
+        assert_eq!(summary.removed, 0, "a report run stops nothing");
+        assert!(
+            listed_pid(pid),
+            "the node must still be running after a report run"
+        );
+
+        // With --delete it is stopped and reaped.
+        let plan = Plan {
+            delete: true,
+            ..plan
+        };
+        let mut summary = Summary::default();
+        nodes(&plan, &mut summary);
+        assert_eq!(summary.failures, 0, "a SIGTERM'd `sleep` is not a failure");
+        assert!(!listed_pid(pid), "the node must be gone after --delete");
+        let _ = stray.wait();
+        let _ = stray.kill();
+    }
+
+    /// A pid whose recorded start time no longer matches is not signalled.
+    ///
+    /// Pids are reused, so between the scan and the stop the number may belong to something else.
+    /// A wrong start time stands in for exactly that, and the process must survive.
+    #[cfg(unix)]
+    #[test]
+    fn a_recycled_pid_is_not_signalled() {
+        let _guard = node_rows_lock();
+        let home = deleted_home("recycled");
+        let mut stray = stand_in_node(&home);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let pid = u64::from(stray.id());
+
+        assert!(
+            !crate::sage_node::stop_leftover(pid, Some(1)),
+            "a start time that is not this process's must be refused"
+        );
+        assert!(
+            stray.try_wait().expect("probe the child").is_none(),
+            "the process must still be running"
+        );
+
+        let _ = stray.kill();
+        let _ = stray.wait();
+    }
+
+    /// A stand-in whose cwd is `cwd`, for a relative `SAGE_HOME`.
+    ///
+    /// The variable must stay relative: `stand_in_node` would pass whatever string it is given and
+    /// the point of the row is that the scan resolves it through the process's own cwd.
+    #[cfg(unix)]
+    fn stand_in_node_in_cwd(home: &Path, cwd: &Path) -> std::process::Child {
+        Command::new("bash")
+            .arg("-c")
+            .arg("exec -a 'sage-gui serve' sleep 300")
+            .env("SAGE_HOME", home)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a stand-in node")
+    }
+
+    /// The reason the scan spared `pid`, or `None` when it did not spare it at all.
+    fn spared_reason(pid: u64) -> Option<String> {
+        crate::sage_node::leftover_nodes()
+            .expect("a readable /proc")
+            .spared
+            .into_iter()
+            .find(|(spared, _)| *spared == pid)
+            .map(|(_, reason)| reason)
+    }
+
+    /// A process in ANOTHER mount namespace is spared, even though its home is missing here.
+    ///
+    /// A node in a container is visible in the host's `/proc` under the same uid, and its
+    /// `SAGE_HOME` (`/data/…`) does not exist outside the container. The naive rule stopped it.
+    ///
+    /// A private mount namespace needs an unprivileged user namespace to hold it, which not every
+    /// host allows; where `unshare` refuses, the row skips rather than pretending to have covered
+    /// it, and says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_in_another_mount_namespace_is_spared() {
+        use std::io::Read;
+
+        fn userns_works() -> bool {
+            Command::new("unshare")
+                .args(["-Umr", "true"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        if !userns_works() {
+            eprintln!("skip: no unprivileged user namespace on this host");
+            return;
+        }
+
+        let _guard = node_rows_lock();
+        let home = deleted_home("container");
+        let mut child = Command::new("unshare")
+            .args([
+                "-Umr",
+                "bash",
+                "-c",
+                // The `sleep` inherits stdout, so the pipe would only close when it ends. The pid
+                // is printed first and stdout then redirected away, so the read returns at once.
+                "echo $$; exec >/dev/null 2>&1; exec -a 'sage-gui serve' sleep 300",
+            ])
+            .env("SAGE_HOME", &home)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a namespaced stand-in");
+
+        // `unshare` forks the child that holds the namespace, so the pid to look at is the one it
+        // prints, not `child.id()` — the latter is the namespace-creating wrapper.
+        let mut out = String::new();
+        child
+            .stdout
+            .take()
+            .expect("piped stdout")
+            .read_to_string(&mut out)
+            .expect("read the child pid");
+        let pid: u64 = out.trim().parse().expect("a pid on the first line");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        assert!(
+            spared_reason(pid).is_some_and(|reason| reason.contains("mount namespace")),
+            "a node in another mount namespace must be spared, got {:?}",
+            spared_reason(pid)
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// A home whose DIRECT parent is gone is spared, even though `exists()` is false.
+    ///
+    /// `exists()` is false for an unmounted mount point and for a permission error, so "gone" must
+    /// be an `Ok(false)` from `try_exists()` plus a parent that proves it. An empty directory
+    /// stands in: the deleted home is inside it, and removing the directory takes the only thing
+    /// that could show the subtree is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_home_whose_parent_is_gone_is_spared_and_an_empty_parent_is_not() {
+        let _guard = node_rows_lock();
+        let tag = std::process::id().to_string();
+
+        // The negative half: parent exists, so the missing child is a real leftover.
+        let parent = std::env::temp_dir().join(format!("jack-923-empty-{tag}"));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir_all(&parent).expect("parent");
+        let mut leftover = stand_in_node(&parent.join("gone-home"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            listed_pid(u64::from(leftover.id())),
+            "a missing home inside an existing parent is a leftover"
+        );
+
+        // The positive half, on its own parent so the two halves cannot interfere: the parent is
+        // taken away, so nothing at all proves the subtree was ever there.
+        let doomed = std::env::temp_dir().join(format!("jack-923-doomed-{tag}"));
+        let _ = std::fs::remove_dir_all(&doomed);
+        std::fs::create_dir_all(&doomed).expect("doomed parent");
+        let mut orphan = stand_in_node(&doomed.join("gone-home"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            listed_pid(u64::from(orphan.id())),
+            "the parent must exist at scan time or the half proves nothing"
+        );
+
+        std::fs::remove_dir_all(&doomed).expect("remove the whole tree");
+        let reason = spared_reason(u64::from(orphan.id()));
+        assert!(
+            reason.as_deref()
+                .is_some_and(|r| r.contains("parent")),
+            "a home whose parent is gone must be spared with the parent as the reason, got {reason:?}"
+        );
+
+        for child in [&mut leftover, &mut orphan] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// A relative `SAGE_HOME` is resolved through THAT process's cwd.
+    ///
+    /// A relative value is relative to the process's working directory, not to ours. Read naively
+    /// it points nowhere from here, so every relative-home node would look like a leftover.
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_home_is_resolved_through_the_process_cwd() {
+        let _guard = node_rows_lock();
+        let base = std::env::temp_dir().join(format!("jack-923-rel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("live-cwd")).expect("cwd");
+
+        // The home is there, relative to the child's own cwd — and NOT from ours.
+        let mut kept = stand_in_node_in_cwd(Path::new("rel-home"), &base.join("live-cwd"));
+        std::fs::create_dir_all(base.join("live-cwd").join("rel-home")).expect("live home");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            !listed_pid(u64::from(kept.id())),
+            "a relative home that exists under the child's cwd must not be a candidate"
+        );
+
+        // The same relative value with no home under it IS a leftover.
+        let mut gone = stand_in_node_in_cwd(Path::new("also-rel-home"), &base.join("live-cwd"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(
+            listed_pid(u64::from(gone.id())),
+            "a relative home that is missing under the child's cwd is a leftover"
+        );
+
+        for child in [&mut kept, &mut gone] {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A leftover with no recorded start time is spared, not signalled.
+    ///
+    /// With no start time, `process_matches` falls back to bare liveness, so any process that has
+    /// since taken the pid reads as the node. The scan always records one, so reaching the stop
+    /// without it means an unreadable shape — and an identity we cannot check is not one to kill.
+    #[cfg(unix)]
+    #[test]
+    fn a_leftover_without_a_starttime_is_spared() {
+        let _guard = node_rows_lock();
+        let home = deleted_home("no-starttime");
+        let mut stray = stand_in_node(&home);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let pid = u64::from(stray.id());
+        assert!(listed_pid(pid), "the stand-in must be a candidate first");
+
+        assert!(
+            !crate::sage_node::stop_leftover(pid, None),
+            "no start time means no identity to check, so nothing is signalled"
+        );
+        assert!(
+            stray.try_wait().expect("probe the child").is_none(),
+            "the process must still be running"
+        );
+
+        // The same pid WITH its real start time does stop, so the refusal is the missing one.
+        let start = crate::sage_node::leftover_nodes()
+            .expect("a readable /proc")
+            .candidates
+            .into_iter()
+            .find(|leftover| leftover.pid == pid)
+            .and_then(|leftover| leftover.starttime);
+        assert!(start.is_some(), "the scan records a start time");
+        assert!(
+            crate::sage_node::stop_leftover(pid, start),
+            "with its start time the same pid stops"
+        );
+
+        let _ = stray.wait();
+    }
+
+    /// A node of another uid is spared.
+    ///
+    /// `/proc` lists the whole machine, and a node owned by another user cannot be signalled by
+    /// this one, so reaping it is a refusal rather than a cleanup.
+    ///
+    /// Another uid needs `sudo`; where it is unavailable the row skips and says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_node_of_another_uid_is_spared() {
+        fn other_uid_works() -> bool {
+            Command::new("sudo")
+                .args(["-n", "true"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        if !other_uid_works() {
+            eprintln!("skip: no passwordless sudo on this host");
+            return;
+        }
+
+        let _guard = node_rows_lock();
+        let home = deleted_home("other-uid");
+        let mut child = Command::new("sudo")
+            .args(["-n", "env"])
+            .arg(format!("SAGE_HOME={}", home.display()))
+            .args([
+                "bash",
+                "-c",
+                "echo $$; exec >/dev/null 2>&1; exec -a 'sage-gui serve' sleep 300",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a root-owned stand-in");
+
+        // ONE line, not to EOF. `bash` redirects its own stdout away, but `sudo` stays alive as the
+        // parent and keeps the write end open for the stand-in's whole life, so a read-to-EOF
+        // would return only at the 300 s sleep and the pid would be gone by the time we scanned.
+        use std::io::{BufRead, BufReader};
+        let mut out = String::new();
+        BufReader::new(child.stdout.take().expect("piped stdout"))
+            .read_line(&mut out)
+            .expect("read the child pid");
+        let pid: u64 = out.trim().parse().expect("a pid on the first line");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+
+        let reason = spared_reason(pid);
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("uid")),
+            "a node of another uid must be spared with the uid as the reason, got {reason:?}"
+        );
+
+        let _ = Command::new("sudo")
+            .args(["-n", "kill", &pid.to_string()])
+            .status();
+        let _ = child.wait();
+    }
+
+    /// `--verbose` names each spared process with its reason; a quiet run does not.
+    ///
+    /// A non-node is silent: `classify` asks [`is_a_node`] first, so the hundreds of other
+    /// processes on the machine never reach `spared`. Before that, `--verbose` printed a line for
+    /// every process on the box ("not a node", "another uid") and buried the node that mattered.
+    ///
+    /// Scoped to OUR pid: another session's healthy node is legitimately spared on a live host, so
+    /// the claim is "our stand-in is named, and nothing that is not a node is".
+    #[cfg(unix)]
+    #[test]
+    fn a_verbose_run_names_the_spared_node_and_no_other_process() {
+        let _guard = node_rows_lock();
+        let parent = std::env::temp_dir().join(format!("jack-923-verb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        let home = parent.join("gone");
+        std::fs::create_dir_all(&parent).expect("parent");
+        let mut stray = stand_in_node(&home);
+        let pid = stray.id() as u64;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = std::fs::remove_dir_all(&parent);
+
+        let scan = crate::sage_node::leftover_nodes().expect("a readable /proc");
+        let reason = scan
+            .spared
+            .iter()
+            .find(|(spared, _)| *spared == pid)
+            .map(|(_, reason)| reason.clone());
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("parent")),
+            "the spared process must carry a printable reason, got {reason:?}"
+        );
+        // The stray's home is gone, so its reason must be the refusal, not a healthy home.
+        assert_ne!(
+            reason.as_deref(),
+            Some("SAGE_HOME exists"),
+            "our gone home must be spared for a reason, not as a healthy home"
+        );
+
+        let not_nodes: Vec<u64> = scan
+            .spared
+            .iter()
+            .map(|(spared, _)| *spared)
+            .filter(|spared| *spared != pid && !is_a_node(*spared))
+            .collect();
+        assert!(
+            not_nodes.is_empty(),
+            "a process that is not a node must not be reported at all, these were: {not_nodes:?}"
+        );
+
+        let _ = stray.kill();
+        let _ = stray.wait();
+    }
+
+    /// Whether `pid`'s argv is a node, by the same rule the scan uses.
+    ///
+    /// `/proc/<pid>/cmdline` is NUL-separated, so the split must be on `\0` — a whitespace split
+    /// leaves the separators embedded and every real node reads as "not a node".
+    #[cfg(unix)]
+    fn is_a_node(pid: u64) -> bool {
+        let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+            return false;
+        };
+        let argv = String::from_utf8_lossy(&raw).replace('\0', " ");
+        let words: Vec<&str> = argv.split_whitespace().collect();
+        let Some(i) = words
+            .iter()
+            .position(|word| Path::new(word).file_name().is_some_and(|n| n == "sage-gui"))
+        else {
+            return false;
+        };
+        words.get(i + 1).is_some_and(|word| *word == "serve")
     }
 
     /// A `Live` with no live cwds and no live sessions, for tests that do not care about liveness.
