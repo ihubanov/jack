@@ -3221,6 +3221,15 @@ mod tests {
         // and the summary is still what it does, so both are asserted rather than the whole string:
         // building the exact prompt here would make this row fail on every wording change to the
         // brief and say nothing about the seam it exists to protect.
+        //
+        // #948 (2): NO CELL IS READ AFTER THE RUN. The brief is process-wide, so `session_brief()`
+        // here could be a brief an `agent::tests` row installed mid-flight — those rows write the
+        // cell as a side effect of `run_with` and cannot hold `brief_guard` (it is private to this
+        // module's tests) — and this row then compared the child's prompt against a brief the prompt
+        // was never built from. The rows that DO assert the request reaches a child
+        // (`a_subtask_prompt_carries_the_operators_request_and_the_folder` and the three beside it)
+        // install their own brief and hold the guard across the whole body; the property is covered
+        // there, and what is left here must not depend on when the run happened to sample the cell.
         let sent = prompts.into_inner().expect("lock");
         assert_eq!(sent.len(), 1, "one row, one prompt");
         assert!(
@@ -3228,13 +3237,6 @@ mod tests {
             "the summary is the row's part: {:?}",
             sent[0]
         );
-        if let Some(brief) = session_brief() {
-            assert!(
-                sent[0].contains(&brief.request),
-                "the live brief is carried into the child: {:?}",
-                sent[0]
-            );
-        }
         // #930: the rule, not the host's speed. The recorded time is the executor's own figure with
         // the measured one as a floor (#1229-1232), so an executor that takes longer than it admits
         // can only ever push the column UP. `== 7` held only while the host beat the reported 7;

@@ -2030,6 +2030,19 @@ impl Session {
     /// the `^D exit` hint row, which a STOPPED turn replaces with its own footer ("the turn is
     /// waiting on the operator"), so all four rows blocked at its deadline. Either footer is that
     /// turn at rest, so either one answers this.
+    ///
+    /// The footer alone is NOT the turn's end (#948). The stop draws that footer the moment the child
+    /// is stopped, and the lead is then still running a command of its own, so a message typed there
+    /// is `path=queued turn=1` and folds into the *lead's* round instead. The CI log for the red
+    /// gate221 is exact: `input-submit: path=queued turn=1` at 18:39:24.429, the lead's own command
+    /// not ending until 18:39:39, `gate932 … delivered=Some(2)`, and the scripted body the row meant
+    /// to ask for handed to the operator's message instead.
+    ///
+    /// So the marker callers pass is the keyed round's **own end** text (the fixture's `_END` body,
+    /// drawn after that round's command has finished), not its opening tool-use text: it cannot be on
+    /// screen while the round is still open, which is what makes the footer below mean "at rest"
+    /// rather than "a child just died". No `╭` card check — the card scrolls out of the grid on a
+    /// long transcript, and the marker already carries the fact the card was standing in for.
     fn settle_after_key(&self, marker: &str) -> String {
         if !self.wait_until(|s| s.grid_text().contains(marker)) {
             fail_blocked(&format!(
@@ -7828,6 +7841,27 @@ fn request_json(raw: &[u8]) -> Option<serde_json::Value> {
 /// still-running child never blocks the lead's next request (the `status?` and stall rows need
 /// both in flight at once).
 fn serve_gateway(script: GatewayScript) -> (String, Arc<Mutex<GatewayLog>>) {
+    serve_gateway_routed(script, Vec::new())
+}
+
+/// [`serve_gateway`] with CONTENT routes for LEAD requests (#948).
+///
+/// A report row's answer to its own autonomous relay turn is scripted as "the next lead reply",
+/// which makes it depend on WHERE in the lead's sequence that turn lands — and the relay turn's
+/// position is not a number the row can rely on. It is raised by the idle drain, and anything that
+/// changes how many requests the dispatch turn makes (a tool round, a retried call) moves it.
+/// `routes` answers by CONTENT before the sequence is consulted: the first `(needle, reply)` whose
+/// needle the request carries wins, and its reply is used WITHOUT consuming the sequence, so it
+/// stands for the request it names rather than for a position. This is the same idiom as
+/// `serve_seq_capturing_delayed`'s routes on the other stub, and the same reason: a row whose point
+/// is one particular answer must not red for a reason with no relation to what it tests.
+///
+/// The needle is matched against the WHOLE request, so a folded report is a usable one: the fold
+/// injects `[background subagent …` / `[background shell …`, which no other request carries.
+fn serve_gateway_routed(
+    script: GatewayScript,
+    routes: Vec<(&'static str, GatewayReply)>,
+) -> (String, Arc<Mutex<GatewayLog>>) {
     assert!(
         !script.lead.is_empty(),
         "a gateway script needs at least one lead reply"
@@ -7892,9 +7926,19 @@ fn serve_gateway(script: GatewayScript) -> (String, Arc<Mutex<GatewayLog>>) {
                     (reply, Some(model))
                 }
                 None => {
-                    let index = lead_i.min(script.lead.len() - 1);
-                    lead_i += 1;
-                    let reply = script.lead[index].clone();
+                    // #948: a route answers by CONTENT before the sequence is consulted, and — as
+                    // on `serve_seq_capturing_delayed` — is served WITHOUT consuming the script, so
+                    // it stands for the request it names rather than for a position in the order.
+                    // `head` is already the whole lossy-decoded request (the models probe above
+                    // needs it), so the needle is matched against that rather than a second decode.
+                    let reply = match routes.iter().find(|(needle, _)| head.contains(needle)) {
+                        Some((_, reply)) => reply.clone(),
+                        None => {
+                            let index = lead_i.min(script.lead.len() - 1);
+                            lead_i += 1;
+                            script.lead[index].clone()
+                        }
+                    };
                     hits.lock().unwrap().lead.push(body);
                     (reply, None)
                 }
@@ -8305,22 +8349,32 @@ const RESULT_B: &str = "CI is green on job build";
 #[test]
 fn accept_306_report_is_relayed_with_no_user_input() {
     let _serial = pty_lock();
-    let (url, log) = serve_gateway(GatewayScript {
-        lead: vec![
-            GatewayReply::now(agent_call(
-                "agent-a",
-                BRIEF_A,
-                "Find why the parser drops empty input.",
-                "child-a",
-            )),
-            GatewayReply::now(text_turn_body("Explore is on it; I will report back.")),
+    let (url, log) = serve_gateway_routed(
+        GatewayScript {
+            lead: vec![
+                GatewayReply::now(agent_call(
+                    "agent-a",
+                    BRIEF_A,
+                    "Find why the parser drops empty input.",
+                    "child-a",
+                )),
+                GatewayReply::now(text_turn_body("Explore is on it; I will report back.")),
+            ],
+            children: vec![(
+                "child-a".to_string(),
+                vec![GatewayReply::now(text_turn_body(RESULT_A))],
+            )],
+        },
+        // #948: the relay turn's answer follows the folded report, not a position. The relay turn
+        // is raised by the idle drain, so a stray request before it would otherwise take this
+        // reply and the row would red for a reason with no relation to relaying. The needle is the
+        // fold MARKER rather than `RESULT_A`: only a relay request carries a fold, while the
+        // report's own text can also appear in an earlier request's tool result.
+        vec![(
+            "[background subagent",
             GatewayReply::now(text_turn_body(RESULT_A)),
-        ],
-        children: vec![(
-            "child-a".to_string(),
-            vec![GatewayReply::now(text_turn_body(RESULT_A))],
         )],
-    });
+    );
     let home = private_home("306-relay");
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "find the parser bug and report back to me");
@@ -8349,28 +8403,36 @@ fn accept_306_report_is_relayed_with_no_user_input() {
 #[test]
 fn accept_306_report_arriving_while_user_types_is_not_lost() {
     let _serial = pty_lock();
-    let (url, log) = serve_gateway(GatewayScript {
-        lead: vec![
-            GatewayReply::now(agent_call(
-                "agent-a",
-                BRIEF_A,
-                "Find why the parser drops empty input.",
-                "child-a",
-            )),
-            GatewayReply::now(text_turn_body("Explore is on it.")),
-            GatewayReply::now(text_turn_body("Lexer check queued after the current turn.")),
-            GatewayReply::now(text_turn_body(RESULT_A)),
-        ],
-        children: vec![(
-            "child-a".to_string(),
-            // Held past the typing window: the report must arrive WHILE the user's text is
-            // unsent, so the row tests the queue rather than a relay that already happened.
-            vec![GatewayReply::held(
-                text_turn_body(RESULT_A),
-                Duration::from_millis(5000),
+    let (url, log) = serve_gateway_routed(
+        GatewayScript {
+            lead: vec![
+                GatewayReply::now(agent_call(
+                    "agent-a",
+                    BRIEF_A,
+                    "Find why the parser drops empty input.",
+                    "child-a",
+                )),
+                GatewayReply::now(text_turn_body("Explore is on it.")),
+                GatewayReply::now(text_turn_body("Lexer check queued after the current turn.")),
+            ],
+            children: vec![(
+                "child-a".to_string(),
+                // Held past the typing window: the report must arrive WHILE the user's text is
+                // unsent, so the row tests the queue rather than a relay that already happened.
+                vec![GatewayReply::held(
+                    text_turn_body(RESULT_A),
+                    Duration::from_millis(5000),
+                )],
             )],
+        },
+        // #948: the RELAY turn's answer, keyed on the fold MARKER. The user's own turn is
+        // `lead[2]`, which the fallback still serves; routing the relay means the ORDER assertion
+        // below is about the two turns, not about a request index either of them happens to take.
+        vec![(
+            "[background subagent",
+            GatewayReply::now(text_turn_body(RESULT_A)),
         )],
-    });
+    );
     let home = private_home("306-typing");
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "find the parser bug and report back to me");
@@ -8510,36 +8572,44 @@ fn accept_332_steer_typed_during_a_tool_call_reaches_the_same_turn() {
 #[test]
 fn accept_306_two_reports_are_relayed_in_one_turn() {
     let _serial = pty_lock();
-    let (url, log) = serve_gateway(GatewayScript {
-        lead: vec![
-            GatewayReply::now(agent_call(
-                "agent-a",
-                BRIEF_A,
-                "Find why the parser drops empty input.",
-                "child-a",
-            )),
-            GatewayReply::now(agent_call(
-                "agent-b",
-                BRIEF_B,
-                "Watch the CI pipeline and report the outcome.",
-                "child-b",
-            )),
-            GatewayReply::now(text_turn_body("Both are working; I will report back.")),
+    let (url, log) = serve_gateway_routed(
+        GatewayScript {
+            lead: vec![
+                GatewayReply::now(agent_call(
+                    "agent-a",
+                    BRIEF_A,
+                    "Find why the parser drops empty input.",
+                    "child-a",
+                )),
+                GatewayReply::now(agent_call(
+                    "agent-b",
+                    BRIEF_B,
+                    "Watch the CI pipeline and report the outcome.",
+                    "child-b",
+                )),
+                GatewayReply::now(text_turn_body("Both are working; I will report back.")),
+            ],
+            children: vec![
+                (
+                    "child-a".to_string(),
+                    vec![GatewayReply::now(text_turn_body(RESULT_A))],
+                ),
+                (
+                    "child-b".to_string(),
+                    vec![GatewayReply::now(text_turn_body(RESULT_B))],
+                ),
+            ],
+        },
+        // #948: the ONE relay turn's answer, keyed on the fold MARKER rather than on the position
+        // it lands in — the single relay is the property, not request index 3. (The frozen string
+        // is safe here: the route index is not advanced, so nothing downstream shifts.)
+        vec![(
+            "[background subagent",
             GatewayReply::now(text_turn_body(&format!(
                 "Explore A: {RESULT_A}. Explore B: {RESULT_B}."
             ))),
-        ],
-        children: vec![
-            (
-                "child-a".to_string(),
-                vec![GatewayReply::now(text_turn_body(RESULT_A))],
-            ),
-            (
-                "child-b".to_string(),
-                vec![GatewayReply::now(text_turn_body(RESULT_B))],
-            ),
-        ],
-    });
+        )],
+    );
     let home = private_home("306-two");
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser and watch CI, then report back");
@@ -8582,23 +8652,29 @@ fn accept_306_report_back_gate_blocks_bookkeeping_only_final_message() {
         }
         serde_json::json!({ "results": results })
     });
-    let (url, log) = serve_gateway(GatewayScript {
-        lead: vec![
-            GatewayReply::now(agent_call(
-                "agent-a",
-                BRIEF_A,
-                "Find why the parser drops empty input.",
-                "child-a",
-            )),
-            GatewayReply::now(text_turn_body("Explore is on it.")),
-            GatewayReply::now(text_turn_body("Standing by — no action needed.")),
-            GatewayReply::now(text_turn_body(RESULT_A)),
-        ],
-        children: vec![(
-            "child-a".to_string(),
-            vec![GatewayReply::now(text_turn_body(RESULT_A))],
-        )],
-    });
+    let (url, log) = serve_gateway_routed(
+        GatewayScript {
+            lead: vec![
+                GatewayReply::now(agent_call(
+                    "agent-a",
+                    BRIEF_A,
+                    "Find why the parser drops empty input.",
+                    "child-a",
+                )),
+                GatewayReply::now(text_turn_body("Explore is on it.")),
+                GatewayReply::now(text_turn_body("Standing by — no action needed.")),
+            ],
+            children: vec![(
+                "child-a".to_string(),
+                vec![GatewayReply::now(text_turn_body(RESULT_A))],
+            )],
+        },
+        // #948: the GATE'S CONTINUATION, keyed on the nudge the harness injects into it. Not on
+        // the folded report: the continuation's body still carries that fold, so keying on the
+        // report would serve the outcome to the RELAY turn and never let the bookkeeping answer
+        // above be the one the gate rejects.
+        vec![("[report-back]", GatewayReply::now(text_turn_body(RESULT_A)))],
+    );
     let home = private_home("306-gate");
     let sess = boot_accept(
         &url,
@@ -9410,29 +9486,37 @@ fn accept_387_cycle_chords_reach_the_composer_with_a_dialog_open() {
 fn accept_306_milestone_is_posted_without_a_prompt() {
     let _serial = pty_lock();
     let milestone = "opened MR !999";
-    let (url, log) = serve_gateway(GatewayScript {
-        lead: vec![
-            GatewayReply::now(agent_call(
-                "agent-a",
-                BRIEF_A,
-                "Survey the parser.",
-                "child-a",
-            )),
-            GatewayReply::now(text_turn_body("Explore is on it.")),
-            GatewayReply::now(text_turn_body("Explore finished; see the notice above.")),
-        ],
-        children: vec![(
-            "child-a".to_string(),
-            vec![
-                GatewayReply::now(tool_use_turn_body(
-                    "msg-1",
-                    "SendMessage",
-                    &serde_json::json!({ "to": "lead", "message": milestone }).to_string(),
+    let (url, log) = serve_gateway_routed(
+        GatewayScript {
+            lead: vec![
+                GatewayReply::now(agent_call(
+                    "agent-a",
+                    BRIEF_A,
+                    "Survey the parser.",
+                    "child-a",
                 )),
-                GatewayReply::now(text_turn_body("done")),
+                GatewayReply::now(text_turn_body("Explore is on it.")),
             ],
+            children: vec![(
+                "child-a".to_string(),
+                vec![
+                    GatewayReply::now(tool_use_turn_body(
+                        "msg-1",
+                        "SendMessage",
+                        &serde_json::json!({ "to": "lead", "message": milestone }).to_string(),
+                    )),
+                    GatewayReply::now(text_turn_body("done")),
+                ],
+            )],
+        },
+        // #948: the relay turn's answer, keyed on the milestone the fold carries. The row's whole
+        // subject is that the milestone ARRIVES; when it lands is the relay's business, not this
+        // sequence's.
+        vec![(
+            milestone,
+            GatewayReply::now(text_turn_body("Explore finished; see the notice above.")),
         )],
-    });
+    );
     let home = private_home("306-milestone");
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "survey the parser");
@@ -13002,17 +13086,25 @@ fn accept_431_a_monitored_script_wakes_the_lead_while_it_is_still_running() {
         "timeoutSeconds": 60,
     })
     .to_string();
-    let (url, log) = serve_gateway(GatewayScript {
-        lead: vec![
-            GatewayReply::now(tool_use_turn_body("call-431", "Monitor", &monitor_input)),
-            GatewayReply::now(text_turn_body("Watching it; I will report the ready line.")),
-            // The relay turn: its request body must carry the window the monitor delivered.
+    let (url, log) = serve_gateway_routed(
+        GatewayScript {
+            lead: vec![
+                GatewayReply::now(tool_use_turn_body("call-431", "Monitor", &monitor_input)),
+                GatewayReply::now(text_turn_body("Watching it; I will report the ready line.")),
+            ],
+            children: vec![],
+        },
+        // #948: the relay turn's answer, keyed on the FOLD MARKER. The needle cannot be the
+        // script's own bytes — req 1's body echoes the `Monitor` call, whose input carries
+        // `READY-431`, so routing on those bytes would answer the dispatch turn instead. Only a
+        // folded report starts `[background shell`, and only the relay turn's body has one.
+        vec![(
+            "[background shell",
             GatewayReply::now(text_turn_body(
                 "MONITORED-431: the script printed READY-431.",
             )),
-        ],
-        children: vec![],
-    });
+        )],
+    );
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(
         &sess,
@@ -13232,17 +13324,24 @@ fn accept_552_a_finished_monitor_wakes_an_idle_lane() {
         "timeoutSeconds": 60,
     })
     .to_string();
-    let (url, log) = serve_gateway(GatewayScript {
-        lead: vec![
-            GatewayReply::now(tool_use_turn_body("call-552", "Monitor", &monitor_input)),
-            GatewayReply::now(text_turn_body(
-                "Watching it; I will report when it finishes.",
-            )),
-            // The relay turn: its request body must carry the FINISH the terminal event reported.
+    let (url, log) = serve_gateway_routed(
+        GatewayScript {
+            lead: vec![
+                GatewayReply::now(tool_use_turn_body("call-552", "Monitor", &monitor_input)),
+                GatewayReply::now(text_turn_body(
+                    "Watching it; I will report when it finishes.",
+                )),
+            ],
+            children: vec![],
+        },
+        // #948: the relay turn's answer, keyed on the FOLD MARKER — the only thing in a request
+        // body that says a report was folded into it. `true` as the command prints nothing, so the
+        // route cannot be keyed on the script's bytes.
+        vec![(
+            "[background shell",
             GatewayReply::now(text_turn_body("MONITORED-552: the watch finished.")),
-        ],
-        children: vec![],
-    });
+        )],
+    );
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(&sess, "watch that script and tell me when it finishes");
 
@@ -13403,7 +13502,7 @@ fn accept_491_a_spawned_child_can_arm_a_monitor_the_lead_is_woken_by() {
         "timeoutSeconds": 60,
     })
     .to_string();
-    let (url, log) = serve_gateway(GatewayScript {
+    let script = GatewayScript {
         lead: vec![
             GatewayReply::now(tool_use_turn_body(
                 "lead-monitor-491",
@@ -13419,8 +13518,6 @@ fn accept_491_a_spawned_child_can_arm_a_monitor_the_lead_is_woken_by() {
                 "child-491",
             )),
             GatewayReply::now(text_turn_body("Both watches are armed.")),
-            // Relay turns: their request bodies carry the folded windows under test.
-            GatewayReply::now(text_turn_body("Relaying the watch output.")),
         ],
         children: vec![(
             "child-491".to_string(),
@@ -13433,7 +13530,18 @@ fn accept_491_a_spawned_child_can_arm_a_monitor_the_lead_is_woken_by() {
                 GatewayReply::now(text_turn_body("Child watch armed.")),
             ],
         )],
-    });
+    };
+    // #948: the relay turn's answer, keyed on the FOLD MARKER. TWO watches wake the lead here (its
+    // own and the child's), so the number of relay turns is not a fixed index and a positional
+    // reply would be taken by whichever request happened to come next. Only a folded report starts
+    // `[background shell`; the dispatch bodies carry the `Monitor` inputs instead.
+    let (url, log) = serve_gateway_routed(
+        script,
+        vec![(
+            "[background shell",
+            GatewayReply::now(text_turn_body("Relaying the watch output.")),
+        )],
+    );
     let sess = boot_accept(&url, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
     submit(
         &sess,
@@ -13709,7 +13817,43 @@ fn gate78_mcp_resource_tools_are_advertised_and_read_a_real_server() {
 /// Like [`serve_seq`], but every request body is also recorded, so a gate can assert what the model
 /// was SENT (not just what the screen showed).
 fn serve_seq_capturing(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
-    serve_seq_capturing_delayed(bodies, None, Vec::new())
+    let (base, seen, _answers) = serve_seq_capturing_delayed(bodies, None, Vec::new());
+    (base, seen)
+}
+
+/// The `G932_` marker the round a request is about carries (newest when `from_end`), or the marker a
+/// scripted answer serves, for the answer trace (#948).
+///
+/// A marker rather than a text excerpt, because an answer always OPENS with an empty `"text":""`
+/// block — so the first text value in a body is blank for every script — and because the markers are
+/// what the script's own `vec!` is written in. A reader matches them against that list and sees at
+/// once which answer went where.
+fn marker_tag(text: &str, from_end: bool) -> String {
+    const TAG: &str = "G932_";
+    let at_from = |from: usize| {
+        let at = text[from..].find(TAG)? + from;
+        let end = text[at..]
+            .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+            .map_or(text.len(), |i| at + i);
+        Some((at, end))
+    };
+    let found = if from_end {
+        // The LAST marker in the request: it is the newest round (a tool result, or the operator's
+        // message), where the FIRST is only ever the oldest thing still in the transcript.
+        let mut last = at_from(0);
+        let mut at = last.map_or(0, |(a, _)| a + 1);
+        while let Some((a, end)) = at_from(at) {
+            last = Some((a, end));
+            at = a + 1;
+        }
+        last
+    } else {
+        at_from(0)
+    };
+    match found {
+        Some((at, end)) => text[at..end].to_string(),
+        None => "(no G932 marker)".to_string(),
+    }
 }
 
 /// Like [`serve_seq_capturing`], but every answer is held back by `hold` BEFORE it is written (#948).
@@ -13730,7 +13874,7 @@ fn serve_seq_capturing_delayed(
     bodies: Vec<String>,
     hold: Option<Duration>,
     routes: Vec<(&'static str, String)>,
-) -> (String, Arc<Mutex<Vec<Vec<u8>>>>) {
+) -> (String, Arc<Mutex<Vec<Vec<u8>>>>, Arc<Mutex<Vec<String>>>) {
     assert!(!bodies.is_empty(), "serve_seq needs at least one body");
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
     let addr = listener.local_addr().expect("mock gateway addr");
@@ -13746,6 +13890,11 @@ fn serve_seq_capturing_delayed(
         .expect("non-blocking listener");
     let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&seen);
+    // #948: `request <- answer` in ARRIVAL order, so a failed row shows WHO took the answer meant
+    // for the operator's message instead of leaving it to be guessed from an index. Never emptied,
+    // so a request that arrives after the assertion still lands in the list a failure prints.
+    let answers: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let tracer = Arc::clone(&answers);
     std::thread::spawn(move || {
         // Model-turn counter, not the stream ordinal — see `serve_seq` (#838).
         let mut n = 0usize;
@@ -13779,6 +13928,22 @@ fn serve_seq_capturing_delayed(
                 Some((_, body)) => body.clone(),
                 None => bodies[n.min(bodies.len() - 1)].clone(),
             };
+            // #948: which request received which answer, in ARRIVAL order — a failed row then shows
+            // who took the answer meant for the operator's message instead of leaving it to be
+            // guessed from an index.
+            let via = match routed {
+                Some((needle, _)) => format!("route {needle:?}"),
+                None => format!("script #{}", n.min(bodies.len() - 1)),
+            };
+            // Newest text, not the first: the first `"text"` in a body is the system prompt, and
+            // what a failed row has to show is the latest thing the lead was sent — the operator's
+            // own words, or the tool result of the previous round. The answer side names what was
+            // actually served, which is the marker (`G932_…`) a reader can match against the script.
+            tracer.lock().unwrap().push(format!(
+                "{:?} <- {via} => {:?}",
+                marker_tag(&text, true),
+                marker_tag(&body, false)
+            ));
             // Hold every answer back, so the pane goes idle while it is still in flight (#948).
             if let Some(hold) = hold {
                 std::thread::sleep(hold);
@@ -13795,7 +13960,8 @@ fn serve_seq_capturing_delayed(
             let _ = sock.flush();
         }
     });
-    (format!("http://{addr}"), seen)
+
+    (format!("http://{addr}"), seen, answers)
 }
 
 /// GATE 79 (#431) — the model's `AskUserQuestion` reaches a human, `Enter` answers it, and the
@@ -29173,6 +29339,7 @@ fn plan_then_hold(
     common::ScratchDir,
     std::path::PathBuf,
     Arc<Mutex<Vec<Vec<u8>>>>,
+    Arc<Mutex<Vec<String>>>,
 ) {
     const TITLE: &str = "G932 hold this open";
     let home = private_home(tag);
@@ -29185,8 +29352,16 @@ fn plan_then_hold(
     })
     .to_string();
     // `serve_seq` is strict-ordered across every request, children included, so these three land in
-    // the order the turn makes them: the plan, the child's held shell, then the lead's own body
-    // once the child has been cancelled. `tail` follows, for whatever the key leaves behind.
+    // the order the turn makes them: the plan, the child's held shell, then the lead's own answer to
+    // the key. `tail` follows, for whatever the key leaves behind.
+    //
+    // The key's round carries its OWN command after the marker (#948), so it is still running when a
+    // row types the next message — the CI shape exactly. The red gate221 log is the proof: the lead's
+    // `sleep 180` ran 18:39:24 to 18:39:39 while the row submitted at 18:39:24.429 as
+    // `path=queued turn=1`, `gate932 … delivered=Some(2)` followed, and the body meant for the
+    // operator's message was spent on the keyed round instead. A tool-free body ends the turn at
+    // once, so a marker alone leaves nothing running and the row would pass without ever measuring
+    // this. Fifteen seconds is long enough to outlast the submit and short enough for the deadline.
     let mut bodies = vec![
         text_tool_body("G932_PLAN", "g932_todo", "TodoWrite", &todos),
         text_tool_body(
@@ -29195,16 +29370,27 @@ fn plan_then_hold(
             "Bash",
             "{\"command\":\"sleep 180  # jack:allow-shell\"}",
         ),
-        text_turn_body("G932_KEYED_DONE"),
+        text_tool_body(
+            "G932_KEYED_DONE",
+            "g932_keyed_sleep",
+            "Bash",
+            "{\"command\":\"sleep 15  # jack:allow-shell\"}",
+        ),
+        // …and then the round ENDS. A tool_use body alone leaves the turn open for ever after its one
+        // call, so this closes the keyed round and lets `settle_after_key` see a real turn end rather
+        // than a card that never collapses. Every `tail` therefore starts after it, not at it.
+        text_turn_body("G932_KEYED_END"),
     ];
     bodies.extend(tail);
     // Capturing, so a row can assert on the request body the lead actually sent (#932 review).
     //
-    // Body 2 is `G932_KEYED_DONE` — the answer to the key's OWN round — and it is held two seconds
-    // (#948). That is the slow CI host made reproducible: the `waiting on N subtask` line is long
-    // gone while that round is still open, so a message typed there folds into it and the scripted
-    // answer is never asked for. Every row here therefore waits for the marker and the idle footer.
-    let (base, seen) = serve_seq_capturing_delayed(bodies, Some(Duration::from_secs(3)), routes);
+    // Every body is held three seconds (#948), not just the keyed one: a hold is uniform because
+    // which request is the keyed round is not a number the test can rely on, and the hold alone makes
+    // the pane idle while an answer is still in flight. Every row therefore waits for the marker and
+    // the turn's end before typing, and routes its one reply by CONTENT so that WHERE the key landed
+    // stops deciding which body the operator's message receives.
+    let (base, seen, answers) =
+        serve_seq_capturing_delayed(bodies, Some(Duration::from_secs(3)), routes);
     let dlog = home.join("gate932.log");
     let dlog_s = dlog.to_str().expect("utf-8 debug path");
     let extra = [
@@ -29244,7 +29430,7 @@ fn plan_then_hold(
          {TITLE:?} AND the footer's `waiting on 1 subtask`:\n{}",
         sess.grid_text()
     );
-    (sess, home, sock, seen)
+    (sess, home, sock, seen, answers)
 }
 
 /// The `gate932:` / input-path lines the child wrote to `plan_then_hold`'s debug file, for a
@@ -29265,6 +29451,22 @@ fn stop_seam_lines(home: &std::path::Path) -> String {
     kept.join("\n")
 }
 
+/// Which request received which answer, in arrival order, for a failure message (#948).
+///
+/// This is the half a grid assertion cannot give: it names the request that took the answer meant
+/// for the operator's message, instead of leaving that to be inferred from a script index.
+fn answer_trace(answers: &Arc<Mutex<Vec<String>>>) -> String {
+    let list = answers.lock().unwrap();
+    if list.is_empty() {
+        return "(no requests reached the gateway)".to_string();
+    }
+    list.iter()
+        .enumerate()
+        .map(|(i, line)| format!("  {}: {line}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// #932 security F1, the RED row: `ctrl+k` at a SETTLED turn, then the operator's next request.
 ///
 /// The message typed while idle never goes through the queue — the idle `rx.recv()` hands the
@@ -29278,20 +29480,37 @@ fn gate221_ctrl_k_then_a_new_request_writes_a_new_list_and_only_that_row_runs() 
         "todos": [{"content": NEXT, "status": "pending", "activeForm": "holding again"}]
     })
     .to_string();
-    let (sess, home, _sock, _seen) = plan_then_hold(
+    // Named so ONE body answers both the sequence and the content route (#948): the route wins if
+    // the operator's message reaches the wire, and the sequence still has it for the case where it
+    // does not.
+    let plan2 = text_tool_body("G932_PLAN2", "g932_todo2", "TodoWrite", &todos);
+    let (sess, home, _sock, _seen, answers) = plan_then_hold(
         "932f1",
         vec![
-            text_tool_body("G932_PLAN2", "g932_todo2", "TodoWrite", &todos),
             text_tool_body(
                 "G932_HOLD2",
                 "g932_sleep2",
                 "Bash",
+                // The lead's own command on the round after the new plan. The pool dispatches from
+                // the plan while this runs, so the child appears on the frame underneath it.
+                "{\"command\":\"sleep 15  # jack:allow-shell\"}",
+            ),
+            text_tool_body(
+                "G932_HOLD3",
+                "g932_sleep3",
+                "Bash",
+                // The child the new plan dispatches hangs on this, so `waiting on 1 subtask` is a
+                // STABLE thing to await rather than a line that clears under the assertion.
                 "{\"command\":\"sleep 180  # jack:allow-shell\"}",
             ),
             text_turn_body("G932_DONE"),
             text_turn_body("G932_DONE_AGAIN"),
         ],
-        Vec::new(),
+        // The request that lifts the stop, by CONTENT (#948): whichever round the operator's message
+        // reaches the wire on — folded into the lead's round or queued behind it — the NEW plan is
+        // what answers it, and a routed answer does not consume the sequence. So the tail above starts
+        // at the plan's own RESULT round, which is where the pool dispatches from.
+        vec![("now do the plan again", plan2)],
     );
 
     sess.send(&[0x0b]);
@@ -29302,7 +29521,7 @@ fn gate221_ctrl_k_then_a_new_request_writes_a_new_list_and_only_that_row_runs() 
     );
     // Settled: the operator is the next actor again, which is the state F1 lives in — the key's own
     // answer in AND the pane idle, or the message folds into the keyed round instead (#948).
-    sess.settle_after_key("G932_KEYED_DONE");
+    sess.settle_after_key("G932_KEYED_END");
 
     // #944 (2): the operator has to SEE the stop. `stopped_end_reason` builds "Stopped by you: N
     // items open. Write to go on." and sends it through `observer.notice`, and it is in the debug log
@@ -29336,9 +29555,11 @@ fn gate221_ctrl_k_then_a_new_request_writes_a_new_list_and_only_that_row_runs() 
         }),
         "a request typed at an idle prompt after `ctrl+k` did not restart the pool (#932 F1) — the \
          stop was never lifted by the operator's own words, so it would stay shut for the whole \
-         session:\n{}\n--- gate/input log:\n{}",
+         session:\n{}\n--- gate/input log:\n{}\n--- requests, in arrival order, and the answer \
+         each received:\n{}",
         sess.grid_text(),
-        stop_seam_lines(&home)
+        stop_seam_lines(&home),
+        answer_trace(&answers)
     );
     // The row the operator left out of the new list must not have been dispatched either.
     assert!(
@@ -29366,12 +29587,13 @@ fn gate221_ctrl_k_then_a_new_request_writes_a_new_list_and_only_that_row_runs() 
 fn gate223_ctrl_k_then_a_request_with_no_plan_starts_nothing() {
     let _serial = pty_lock();
     // No tail plan: the model simply answers, which is the shape of "stop that, do X instead".
-    let (sess, home, _sock, seen) = plan_then_hold(
+    let no_plan = text_turn_body("G932_NO_NEW_PLAN");
+    let (sess, home, _sock, seen, _answers) = plan_then_hold(
         "932noplan",
-        vec![text_turn_body("G932_NO_NEW_PLAN")],
-        // Routed by CONTENT, not order: whichever request carries the operator's words answers
-        // with them. Where the key lands changes how many requests precede this one (#948).
-        vec![("stop that", text_turn_body("G932_NO_NEW_PLAN"))],
+        vec![no_plan.clone()],
+        // Routed by CONTENT, not order: whichever request carries the operator's words answers with
+        // them. Where the key landed changes how many requests precede this one (#948).
+        vec![("stop that", no_plan)],
     );
 
     sess.send(&[0x0b]);
@@ -29383,7 +29605,7 @@ fn gate223_ctrl_k_then_a_request_with_no_plan_starts_nothing() {
     // The key's own answer IN and the pane idle, not just the subtask line gone: on a slow host the
     // line clears while that round is still open, the request below folds into it, and
     // `G932_NO_NEW_PLAN` is never asked for (#948 — this is the row that flaked in a shell-only PR).
-    sess.settle_after_key("G932_KEYED_DONE");
+    sess.settle_after_key("G932_KEYED_END");
 
     submit(&sess, "stop that, do something else");
     await_or_block!(
@@ -29447,10 +29669,22 @@ fn gate224_relisting_the_stopped_row_after_a_request_runs_it() {
         "todos": [{"content": "G932 hold this open", "status": "pending", "activeForm": "holding"}]
     })
     .to_string();
-    let (sess, home, _sock, _seen) = plan_then_hold(
+    // The relist is the answer to the OPERATOR's message, so it is routed by content and is NOT in
+    // the sequence either: a route does not consume the index, and leaving a copy in the tail would
+    // serve the same TodoWrite twice — the second time on the tool-result round, under a tool id the
+    // lead has already answered.
+    let relist = text_tool_body("G932_RELIST", "g932_todo3", "TodoWrite", &todos);
+    let (sess, home, _sock, _seen, answers) = plan_then_hold(
         "932go-on",
         vec![
-            text_tool_body("G932_RELIST", "g932_todo3", "TodoWrite", &todos),
+            text_tool_body(
+                "G932_HOLD_GO",
+                "g932_sleep_go",
+                "Bash",
+                // The lead's own command on the round after the relist, so the pool dispatches the
+                // row while it runs.
+                "{\"command\":\"sleep 15  # jack:allow-shell\"}",
+            ),
             text_tool_body(
                 "G932_HOLD3",
                 "g932_sleep3",
@@ -29459,7 +29693,8 @@ fn gate224_relisting_the_stopped_row_after_a_request_runs_it() {
             ),
             text_turn_body("G932_RELISTED_DONE"),
         ],
-        Vec::new(),
+        // By CONTENT (#948): the "go on" must get the relist wherever in the order it lands.
+        vec![("go on", relist)],
     );
 
     sess.send(&[0x0b]);
@@ -29470,7 +29705,7 @@ fn gate224_relisting_the_stopped_row_after_a_request_runs_it() {
     );
     // The key's own answer IN and the pane idle (#948): otherwise the "go on" below folds into the
     // keyed round and the relist is never asked for.
-    sess.settle_after_key("G932_KEYED_DONE");
+    sess.settle_after_key("G932_KEYED_END");
 
     submit(&sess, "go on");
     await_or_block!(
@@ -29481,9 +29716,11 @@ fn gate224_relisting_the_stopped_row_after_a_request_runs_it() {
             }) && grid.contains("waiting on 1 subtask")
         }),
         "re-sending the list with the stopped row in it did not start it again (#932) — the lead \
-         asked to carry on, so the row it named has to run:\n{}\n--- gate/input log:\n{}",
+         asked to carry on, so the row it named has to run:\n{}\n--- gate/input log:\n{}\n--- \
+         requests, in arrival order, and the answer each received:\n{}",
         sess.grid_text(),
-        stop_seam_lines(&home)
+        stop_seam_lines(&home),
+        answer_trace(&answers)
     );
     witness(&format!(
         "relisting the stopped row starts it — the frame drew {}",
@@ -29499,7 +29736,7 @@ fn gate224_relisting_the_stopped_row_after_a_request_runs_it() {
 #[test]
 fn gate222_an_idle_peer_wake_does_not_lift_the_stop() {
     let _serial = pty_lock();
-    let (sess, home, sock, _seen) = plan_then_hold(
+    let (sess, home, sock, _seen, _answers) = plan_then_hold(
         "932peer",
         vec![text_turn_body("G932_PEER_ANSWER")],
         Vec::new(),
@@ -29512,7 +29749,7 @@ fn gate222_an_idle_peer_wake_does_not_lift_the_stop() {
         sess.grid_text()
     );
     // The key's own answer IN and the pane idle (#948), so the peer wake lands on an idle prompt.
-    sess.settle_after_key("G932_KEYED_DONE");
+    sess.settle_after_key("G932_KEYED_END");
 
     // A real peer message over the session's own inbox socket, the way another Jack would send one.
     let reply = format!("uds:{}", home.join("932-reply.sock").display());
