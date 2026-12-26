@@ -15117,13 +15117,15 @@ impl Agent {
         //
         // Lifting a ctrl+k hold is no longer done here (#932): the dispatch seam owns that, and
         // only after the lead has read a message that came after the key.
+        // #952 (2): BOTH cells, through one seam. They used to be written apart — this install set the
+        // brief and then cleared only the ask cell on a turn with no task — so after one "do it
+        // yourself in the main thread" the brief cell kept that request for the rest of the session
+        // and `brief_keeps_rows_in_the_lead` answered yes on every later turn, including a scheduled
+        // or peer-opened one that planned rows, and the pool stayed shut on an ask long finished.
         if self.config.agent_id.is_none() {
-            if let Some((ask, source)) = latest_task_and_source(messages) {
-                crate::graph_workers::install_session_brief(&ask, source);
-                jack_graph::workers::set_current_ask(&ask, source.label());
-            } else {
-                jack_graph::workers::clear_current_ask();
-            }
+            // The pair is taken OWNED (#955): `set_turn_brief` takes `(String, AskSource)`, so the
+            // closure may move the request out instead of borrowing a `String` it then drops.
+            crate::graph_workers::set_turn_brief(latest_task_and_source(messages));
         }
         if replan.take_arrival(messages) {
             self.plan_gate.lock_ok().arm_arrival();
