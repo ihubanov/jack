@@ -2778,11 +2778,11 @@ fn request_path_tokens(tool: &str, input: &serde_json::Value) -> Vec<String> {
     tokens
 }
 
-/// Split `text` into shell-ish tokens, keeping quoted/parenthesised fragments as separate tokens.
 fn trim_terminal_punct(token: &str) -> &str {
     token.trim_end_matches(['.', ',', ';', ':', ')', ']', '}'])
 }
 
+/// Split `text` into shell-ish tokens, keeping quoted/parenthesised fragments as separate tokens.
 fn scan_tokens(text: &str) -> Vec<String> {
     scan_tokens_with_offsets(text)
         .into_iter()

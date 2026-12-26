@@ -1614,9 +1614,7 @@ fn copy_remote_operands(
         // DESTINATION only. As a SOURCE, `host:path` with a bare path is the ordinary remote form —
         // `scp build:notes /tmp/y` means "fetch `~/notes` off `build`" — so applying it to sources
         // loses the source entirely. The destination is the last operand.
-        let is_destination = !segment.words[(position + 1)..]
-            .iter()
-            .any(|later| !later.text.starts_with('-'));
+        let is_destination = !has_later_operand(program, &segment.words, position);
         if let Some(host) = remote_host_of_spec(&word.text) {
             // A LOOPBACK target runs on this machine (`scp localhost:/x /tmp/y`), exactly as a
             // loopback `ssh` destination does, so its path is a LOCAL path.
@@ -1627,6 +1625,50 @@ fn copy_remote_operands(
         }
         position += 1;
     }
+}
+
+/// Whether a non-option OPERAND follows `position`, skipping options and the values they consume.
+///
+/// #890 L2: "no later word that is not an option" counted an option's VALUE as an operand, so a
+/// trailing option after the destination (`scp a:/x b:notes -o Foo`) made the destination read as a
+/// SOURCE and ranged a local path. An option is skipped together with the value it consumes, and
+/// the shared [`copy_option_takes_value`] rule keeps "consumes" agreeing with the operand walk
+/// above — one rule, the same one that decides whether a word after an option is a value.
+///
+/// #907 M1: that VALUE SKIP is `rsync`, which permutes — real `scp` stops option parsing at the
+/// first operand, so a trailing `-o Foo` after the destination is itself an OPERAND and the word
+/// before it is still a SOURCE. So for `scp` a later word of ANY shape proves a later operand and
+/// nothing is skipped: skipping `-o`'s value there ran past the real source and dropped its host
+/// from the ranges (`scp build:/x build2:notes -o Foo` ranged only `build:/x`). Measured on
+/// OpenSSH_8.9p1 versus rsync 3.2.7: `scp f1 abs4 --max-size 1000000` never creates `abs4`, every
+/// rsync spelling creates its destination.
+///
+/// #907 M2: after `--` a word is an operand whatever it starts with, for BOTH programs, so the
+/// test below must not happen at all — the old `continue` on `--` walked straight back into it and
+/// skipped a dash-named destination (`scp build:notes -- -dir` ranged nothing).
+fn has_later_operand(program: &str, words: &[WordSpan], position: usize) -> bool {
+    // `scp` stops parsing here: the first later word is an operand already.
+    let stops_at_operand = program == "scp";
+    let mut later = position + 1;
+    while let Some(word) = words.get(later) {
+        if word.text == "--" {
+            // The next word, if any, is an operand however it is spelled.
+            return words.get(later + 1).is_some();
+        }
+        if stops_at_operand {
+            return true;
+        }
+        if word.text.starts_with('-') && word.text.len() > 1 {
+            later += if copy_option_takes_value(program, &word.text) {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// Range one remote word, unless a substitution in it is expanded LOCALLY.
@@ -2124,6 +2166,91 @@ mod tests {
             ["build.example:/srv/x"]
         );
         let _ = std::fs::remove_file(&fixture);
+    }
+
+    /// #890 L1: `-Si /key host cmd` is getopt BUNDLING — `S` carrying the attached value `i` — so the
+    /// bundle consumes no word and the remote command behind the destination stays ranged. Pinned
+    /// because the reading before it stepped over `/key`, leaving it an operand and the destination
+    /// only one word away from being read as a source.
+    #[test]
+    fn an_attached_bundle_value_leaves_the_remote_command_ranged() {
+        assert_eq!(
+            ranged("ssh -Si /key build.example /etc/shadow"),
+            ["build.example", "/etc/shadow"]
+        );
+        // The spaced control: here `S` really DOES take the next word, so `/key` is consumed and
+        // `build.example` is the destination — only the command behind it is ranged.
+        assert_eq!(
+            ranged("ssh -S /key build.example /etc/shadow"),
+            ["/etc/shadow"]
+        );
+    }
+
+    /// #890 L2: a TRAILING option after the destination counted its VALUE as an operand, so the
+    /// destination was read as a SOURCE and F7's strict source rule ranged a local path. An option
+    /// is now skipped together with the value it consumes when looking for a later operand.
+    #[test]
+    fn a_trailing_option_value_is_not_read_as_an_operand() {
+        // #907 M1: under `scp` a trailing `-o Foo` is itself an OPERAND — parsing stopped at the
+        // first operand — so `nothere:notes` is a SOURCE, and as a source a bare colon is the
+        // ordinary remote form. Both sides range; this row could not see the old under-range
+        // because a bare fake host read as a destination either way.
+        assert_eq!(
+            ranged("scp build.example:/srv/x nothere:notes -o Foo"),
+            ["build.example:/srv/x", "nothere:notes"]
+        );
+        // `rsync` permutes, so there the trailing option really is an option, its value is skipped
+        // and `nothere:notes` stays the destination (bare colon, so local): only the source ranges.
+        assert_eq!(ranged("rsync build:/x nothere:notes -e ssh"), ["build:/x"]);
+        // Controls: an option BETWEEN the operands already worked and still does, and a plain
+        // two-operand copy keeps ranging its remote source.
+        assert_eq!(
+            ranged("scp -o Foo build.example:/srv/x nothere:notes"),
+            ["build.example:/srv/x"]
+        );
+        assert_eq!(ranged("rsync build:notes /tmp/y"), ["build:notes"]);
+    }
+
+    /// #907 M1: real `scp` stops option parsing at the FIRST operand, so a trailing `-o Foo` after
+    /// the destination is itself an OPERAND and the word before it is still a SOURCE. `rsync`
+    /// permutes, so there the same trailing option really is an option and only the source is
+    /// remote. Measured on OpenSSH_8.9p1/rsync 3.2.7: `scp f1 abs4 --max-size 1000000` never
+    /// creates `abs4` (both are operands), while every rsync spelling creates its destination.
+    ///
+    /// Under-range direction, so a wrong reading here drops the second host from the #419 latch.
+    #[test]
+    fn scp_stops_option_parsing_at_the_first_operand_but_rsync_permutes() {
+        assert_eq!(
+            ranged("scp build:/x build2:notes -o Foo"),
+            ["build:/x", "build2:notes"]
+        );
+        // The older row could not see the reading: `nothere:notes` is a bare fake host that reads
+        // as a destination either way. Here BOTH sides are remote, so skipping the value of `-o`
+        // runs past the real source and `nothere`'s path never ranges.
+        assert_eq!(
+            ranged("scp build.example:/srv/x nothere:notes -o Foo"),
+            ["build.example:/srv/x", "nothere:notes"]
+        );
+        // rsync permutes: the trailing option stays an option, so only the source is remote and
+        // `local:name` really is the destination.
+        assert_eq!(ranged("rsync build:/x local:name -e ssh"), ["build:/x"]);
+        // Control: an option BETWEEN the operands is an option for both programs.
+        assert_eq!(
+            ranged("scp -o Foo build.example:/srv/x nothere:notes"),
+            ["build.example:/srv/x"]
+        );
+    }
+
+    /// #907 M2: after `--` a word is an operand whatever it starts with, for BOTH programs. The
+    /// walk `continue`d on `--` and then tested `starts_with('-')` on what followed, so a
+    /// dash-named destination was skipped as an option and the source was read as the destination.
+    /// Real `scp f1 abs3 -- -dir` fails on `-dir: No such file`, i.e. `-dir` IS the destination.
+    #[test]
+    fn a_dash_named_operand_after_the_terminator_is_not_an_option() {
+        assert_eq!(ranged("scp build:notes -- -dir"), ["build:notes"]);
+        assert_eq!(ranged("rsync build:notes -- -dir"), ["build:notes"]);
+        // Control: an ordinary two-operand copy after the terminator is unchanged.
+        assert_eq!(ranged("scp build:/x /tmp/y -- -v"), ["build:/x"]);
     }
 
     /// #890 F2: a joined `-oKEY=value` carries its value inline, so it consumes no following word.
