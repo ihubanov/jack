@@ -476,6 +476,19 @@ impl PoolHold {
         self.read_seq.fetch_max(seq, Ordering::SeqCst);
     }
 
+    /// Forget the read watermark (#942 review F-3), for a caller reusing this cell across unrelated
+    /// work.
+    ///
+    /// [`Self::resume`] clears `stopped_at` but not this, and it only ever grows by `fetch_max`, so
+    /// it survived every reset in the tests that share one process-global cell. A row that stopped
+    /// and then wanted to prove "not liftable yet" could find the watermark already past its own new
+    /// stop, from another row's reading, and pass for the wrong reason. The rising global
+    /// `NEXT_QUEUED_SEQ` masks it most of the time, because the stop records a freshly higher number
+    /// — but the two counters are independent, so the margin is incidental rather than guaranteed.
+    pub fn forget_reads(&self) {
+        self.read_seq.store(0, Ordering::SeqCst);
+    }
+
     /// #932: has the lead read an operator message issued AFTER the stop? This is the FIRST of the
     /// two conditions a plan act must meet to lift the stop; the act is the second. A plan written
     /// before the read is a plan for text still sitting in the queue.
@@ -627,6 +640,11 @@ pub fn resume_pool() {
 /// the operator's message is genuinely read. Called from the lead's two read sites.
 pub fn note_pool_read(seq: u64) {
     PROCESS_HOLD.note_read(seq);
+}
+
+/// #942 review F-3: forget the read watermark on the process cell, for a test reusing it.
+pub fn forget_pool_reads() {
+    PROCESS_HOLD.forget_reads();
 }
 
 /// #932: may a plan act lift the stop? True only when a stop is in force AND the lead has read an
