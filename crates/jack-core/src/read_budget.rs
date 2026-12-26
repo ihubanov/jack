@@ -692,7 +692,7 @@ fn collect_segments_inner(
         let outer_words: Vec<String> = raw_words
             .iter()
             .enumerate()
-            .filter(|(i, _)| !payload_at.is_some_and(|at| *i == at + 1))
+            .filter(|(i, _)| payload_at.is_none_or(|at| *i != at + 1))
             .map(|(_, w)| w.clone())
             .collect();
         let redirects = redirect_targets(&outer_words);
