@@ -7602,6 +7602,23 @@ impl ToolRunner for PermittedRunner {
         } else {
             None
         };
+        // #945 point 4: the scratch directory can vanish under a running session — the system cleans
+        // `/tmp`, or an older Jack swept it believing nobody was here. Every later `mktemp` in that
+        // session then fails, and a git hook that uses one checks nothing without saying so. This
+        // sits BEFORE the invoke so the command being dispatched always finds a directory, and it is
+        // one `is_dir` test on the normal path.
+        //
+        // #945 review 3: the heal follows the directory this runner RESOLVED, not always the session
+        // one. `scratch_tmpdir` is a spawned child's `.tmp-*` leaf in its own tree (#743), which the
+        // session heal would never remake — a child's Bash then failed exactly as the session's did.
+        // The three paths that reach here are the interactive lead, a `-p` turn and a child's Bash
+        // (the child factory builds this same runner, `subagents.rs`); all three carry the right
+        // directory, and the child is the one that could not be walked past.
+        let scratch = self
+            .scratch_tmpdir
+            .clone()
+            .or_else(jack_core::scratch::session_scratch);
+        jack_core::scratch::ensure_scratch_for(scratch.as_deref());
         let outcome = self.runtime.invoke(tool, input.clone(), &ctx).await;
         // The refusal arms the annotation for the rest of the turn. Keyed on the prefix so no other
         // denial (a credential floor, a rules denial) can arm it — the two texts are distinct.

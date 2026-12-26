@@ -324,6 +324,174 @@ pub fn create(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The fields of an [`OWNER_FILE`] record, as `gc` reads them back.
+///
+/// #945: the record names the **process** beside the session. A registry can only speak for its own
+/// configuration home, so a start from a second home saw every other session as dead and deleted
+/// their `TMPDIR` — measured at 18 of 20 sessions on one machine, where `mktemp` then failed. The
+/// pid and its start time are the evidence that survives a foreign or absent registry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Owner {
+    /// The owning session id, or the literal `no-session`.
+    pub session: String,
+    /// The process that resolved this directory, when the record was written after #945.
+    pub pid: Option<u32>,
+    /// That process's start time in clock ticks, so a reused pid is not mistaken for the original.
+    pub started: Option<u64>,
+    /// #945 review 2: the pid namespace the number was written IN (`/proc/self/ns/pid`).
+    ///
+    /// A pid is only a proof inside its own namespace. A Jack in a container sharing `/tmp` writes a
+    /// number that, read from the host, names an entirely different process — so an agreeing
+    /// namespace is a precondition for believing the pid at all.
+    pub ns: Option<String>,
+}
+
+impl Owner {
+    /// Read a record. A record written before #945 is the bare session id, so a missing field is an
+    /// OLD record rather than an error — `gc` treats those more cautiously, never less.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        let mut owner = Self::default();
+        for (index, line) in raw.lines().map(str::trim).enumerate() {
+            if index == 0 && !line.contains('=') {
+                owner.session = line.to_string();
+            } else if let Some(value) = line.strip_prefix("pid=") {
+                owner.pid = value.trim().parse().ok();
+            } else if let Some(value) = line.strip_prefix("start=") {
+                owner.started = value.trim().parse().ok();
+            } else if let Some(value) = line.strip_prefix("ns=") {
+                owner.ns = Some(value.trim().to_string());
+            }
+        }
+        owner
+    }
+
+    /// #945 review 2: was this record written in the pid namespace we are reading it from?
+    ///
+    /// Only then does the pid mean anything here. An unreadable namespace either side is `false`
+    /// (unproven), which spares the folder — the cautious answer, and the same shape the pid gets
+    /// when `/proc` will not answer.
+    #[must_use]
+    pub fn namespace_agrees(&self) -> bool {
+        let Some(written) = self.ns.as_deref() else {
+            return false;
+        };
+        current_namespace().is_some_and(|ours| ours == written)
+    }
+
+    /// Whether the process this record names is still that same process.
+    ///
+    /// A pid alone is not enough: pids are reused, and the record outlives a reboot. Both halves
+    /// must match, so a live stranger holding the number proves nothing.
+    #[must_use]
+    pub fn process_is_the_owner(&self) -> bool {
+        let Some(pid) = self.pid else { return false };
+        match self.started {
+            Some(started) => process_start_time(pid) == Some(started),
+            // A pid with no start time is a half-written record; it still outranks the registry,
+            // because a foreign registry said nothing at all.
+            None => Path::new(&format!("/proc/{pid}")).exists(),
+        }
+    }
+}
+
+/// This process's id and start time — the pair written to the owner record.
+///
+/// Start time is field 22 of `/proc/<pid>/stat`. The `comm` field is parenthesised and may contain
+/// spaces and brackets, so the split starts after its LAST `)` rather than at a fixed offset.
+#[must_use]
+pub fn process_identity() -> Option<(u32, u64)> {
+    let pid = std::process::id();
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
+    // Field 3 (state) follows the comm, so field 22 is 19 fields further on.
+    let started = after_comm.split_whitespace().nth(19)?.parse().ok()?;
+    Some((pid, started))
+}
+
+/// One process's start time, or `None` when it does not exist or cannot be read.
+#[must_use]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.get(stat.rfind(')')? + 1..)?;
+    after_comm.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// #945 review 2: this process's pid namespace, as the kernel names it.
+///
+/// `/proc/self/ns/pid` is a symlink like `pid:[4026531836]`, and the number is the namespace's
+/// inode: equal inodes mean one namespace, so a pid written here can be read here.
+#[must_use]
+pub fn current_namespace() -> Option<String> {
+    std::fs::read_link("/proc/self/ns/pid")
+        .ok()
+        .map(|target| target.to_string_lossy().into_owned())
+}
+
+/// Write the record naming this session and the process that holds its scratch directory.
+///
+/// Best effort throughout: the directory itself is what a session needs, and a record that cannot be
+/// written costs only the extra evidence in `gc`'s hands.
+pub fn write_owner(dir: &Path, session: &str) {
+    let mut body = format!("{}\n", safe_segment(session, NO_SESSION));
+    if let Some((pid, started)) = process_identity() {
+        body.push_str(&format!("pid={pid}\nstart={started}\n"));
+    }
+    // #945 review 2: the namespace the pid belongs to. Written last so a record whose namespace
+    // cannot be read still carries the session and the pid, and reads as unproven rather than dead.
+    if let Some(ns) = current_namespace() {
+        body.push_str(&format!("ns={ns}\n"));
+    }
+    let _ = std::fs::write(dir.join(OWNER_FILE), body);
+}
+
+/// Make this session's own scratch directory again when it is gone, and rewrite its record.
+///
+/// #945: the directory can vanish under a running session — the system cleans `/tmp`, or an older
+/// Jack swept it believing nobody was here. Either way every later `mktemp` in that session fails,
+/// and a git hook using one checks nothing without saying so. One line to the debug log names it;
+/// the caller's command then runs against a directory that exists.
+pub fn ensure_session_scratch() {
+    let Some(dir) = session_scratch() else { return };
+    ensure_scratch_at(&dir, CURRENT_SESSION.get().map_or("", String::as_str));
+}
+
+/// Remake whatever scratch directory a caller RESOLVED — the session's, or a spawned child's own
+/// `.tmp-*` leaf inside its tree (#945 review 3).
+///
+/// The tool runner calls this before every dispatch, and the three paths that reach it are the
+/// interactive lead, a `-p` turn and a child's Bash. The child is the one the session-only heal
+/// could not serve: its leaf lives in its own tree, so `ensure_session_scratch` would remake a
+/// directory the child never uses.
+pub fn ensure_scratch_for(scratch: Option<&Path>) {
+    match scratch {
+        Some(dir) => ensure_scratch_at(dir, CURRENT_SESSION.get().map_or("", String::as_str)),
+        None => ensure_session_scratch(),
+    }
+}
+
+/// [`ensure_session_scratch`] with the directory injected, so a test can drive one.
+pub fn ensure_scratch_at(dir: &Path, session: &str) {
+    if dir.is_dir() {
+        return;
+    }
+    match create(dir) {
+        Ok(()) => {
+            write_owner(dir, session);
+            jack_provider::debug::log(&format!(
+                "scratch: {} was gone, remade it for session {session}",
+                dir.display()
+            ));
+        }
+        // Not fatal, and not repeated per call: the next call tries again, and the session can still
+        // run on whatever temp directory its environment already carries.
+        Err(err) => jack_provider::debug::log(&format!(
+            "scratch: could not remake {}: {err}",
+            dir.display()
+        )),
+    }
+}
+
 /// Remove **one session's own** scratch directory (#604, session end).
 ///
 /// This is the enforced half of "Jack does not litter the temp directory": what
@@ -975,9 +1143,11 @@ where
     if setting.is_on() {
         create(&dir)?;
         // #777: the leaf is a hash now, so `gc` cannot read the owning session off the path.
+        // #945: nor may it trust a registry it cannot see — the record names the process too.
         // Best effort: the session-end removal works without it, so a write failure must not cost
         // the session.
-        let _ = std::fs::write(dir.join(OWNER_FILE), safe_segment(session, NO_SESSION));
+        write_owner(&dir, session);
+        let _ = CURRENT_SESSION.set(session.to_string());
         mutate(&dir);
     }
     Ok(ScratchDir::new(dir, temp_root))
@@ -1041,6 +1211,9 @@ static CAPTURED_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 pub fn session_scratch() -> Option<PathBuf> {
     CURRENT.get().cloned().flatten()
 }
+
+/// The session id this process started with, so a self-heal can rewrite the owner record.
+static CURRENT_SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// #743: the scratch directory for a **spawned child**, inside the child's own working tree.
 ///
@@ -1643,6 +1816,75 @@ mod tests {
     ///
     /// This is the property that makes "identified by the session id" worth anything: the walk up
     /// the layout stops at the leaf, so a second live session in the same project keeps its files.
+    /// #945 point 4 — the folder deleted under a running session comes back before the next use.
+    ///
+    /// The system cleans `/tmp`, or an older Jack swept this leaf believing nobody was here. Either
+    /// way every later `mktemp` in the session fails, and a git hook using one checks nothing while
+    /// saying nothing. The repair is the pair: the directory is made again at 0700, and its owner
+    /// record is rewritten so the next sweep can still prove who lives there.
+    #[test]
+    fn a_vanished_scratch_directory_is_made_again_with_its_record() {
+        let root = scratch_root("heal");
+        let dir = root.join("jack-4242").join("-work-proj").join("abcd1234");
+        // Deliberately NOT created: this is the state after something removed it.
+        assert!(!dir.exists(), "the leaf starts gone");
+
+        ensure_scratch_at(&dir, SESSION);
+
+        assert!(dir.is_dir(), "the next command must find its directory");
+        let record = std::fs::read_to_string(dir.join(OWNER_FILE)).expect("record rewritten");
+        let owner = Owner::parse(&record);
+        assert_eq!(owner.session, SESSION, "the record still names the session");
+        assert_eq!(
+            owner.pid,
+            Some(std::process::id()),
+            "and names THIS process, so the next sweep sees it alive"
+        );
+        assert!(
+            owner.process_is_the_owner(),
+            "the rewritten record must prove liveness on its own"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #945 review 3: a spawned child's OWN `.tmp-*` leaf is remade, not the session's directory.
+    ///
+    /// The child's Bash reaches the same runner as the lead's, but its runner carries the child's
+    /// leaf in the child's tree (#743). Healing only the session scratch left the child broken: the
+    /// directory its `mktemp` uses was the one that never came back.
+    #[test]
+    fn a_child_leaf_is_remade_rather_than_the_session_directory() {
+        let root = scratch_root("heal-child");
+        let session_dir = root.join("jack-4242").join("-work-proj").join("abcd1234");
+        let child = root
+            .join("jack-4242")
+            .join("-work-proj")
+            .join("tree")
+            .join("sub");
+        std::fs::create_dir_all(session_dir.parent().expect("slug")).expect("slug");
+        std::fs::create_dir_all(child.parent().expect("tree")).expect("tree");
+        assert!(!child.exists(), "the child leaf starts gone");
+
+        ensure_scratch_for(Some(&child));
+
+        assert!(child.is_dir(), "the child's own directory must come back");
+        assert!(
+            !session_dir.exists(),
+            "and the session's directory is not the one remade in its place"
+        );
+        let record = std::fs::read_to_string(child.join(OWNER_FILE)).expect("record rewritten");
+        // The seam takes the session from the process cell, which a `cargo test` process does not
+        // necessarily fill, and `write_owner` runs it through `safe_segment` — so the expectation is
+        // that same value, not the fixture id.
+        let expected = safe_segment(CURRENT_SESSION.get().map_or("", String::as_str), NO_SESSION);
+        assert_eq!(
+            Owner::parse(&record).session,
+            expected,
+            "the child's leaf is recorded as this session's, so a sweep can still prove its owner"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn discard_removes_only_the_named_session_and_leaves_siblings() {
         let root = scratch_root("discard-scope");
