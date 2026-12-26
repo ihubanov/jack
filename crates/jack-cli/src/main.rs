@@ -1766,6 +1766,17 @@ fn begin_session() {
     // lifetime problem the two above were cleared for. A grant carried over is worse than a stale
     // created path: it stands in for an operator brief the new session never saw.
     jack_perm::peer_origin::clear_authorised_paths();
+    // #924 review (F-4): the brief's three process cells, for the same reason. They are one for
+    // the whole process, so without this a `/resume` into another session kept rendering the LEFT
+    // session's request — the row was stamped with words the new session never saw — and its
+    // folder and ask label followed too. Nothing in production ever cleared them.
+    //
+    // Both callers matter: `main` (a launch, which is also `--resume`, a new process) and the
+    // `/resume` switch that rebinds the session in THIS process. `/clear` is not one: it empties
+    // the frame and does not start a session, so the request still stands and is kept.
+    jack_core::graph_workers::clear_session_brief();
+    jack_graph::workers::clear_session_dir();
+    jack_graph::workers::clear_current_ask();
 }
 
 /// Carry out a parsed invocation.

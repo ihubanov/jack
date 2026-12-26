@@ -3447,12 +3447,18 @@ pub async fn run_interactive(
         crate::worktree_tools::EnterWorktreeTool::new(Arc::clone(&worktree_session))
             .with_cwd(Arc::clone(&session_cwd), announce.clone())
             // #492: a checkout the session enters is its own, so it joins the readable scope.
-            .with_scope(Arc::clone(&allowed_roots)),
+            .with_scope(Arc::clone(&allowed_roots))
+            // #924 review (F-2): the LEAD's instance owns the process-wide session-directory cell
+            // as well; a child's leaves it alone, or the child's entry redirects the lead's briefs.
+            .publishing_session_dir(),
     ));
     set.register(Arc::new(
         crate::worktree_tools::ExitWorktreeTool::new(Arc::clone(&worktree_session))
             .with_cwd(Arc::clone(&session_cwd), announce)
-            .with_scope(Arc::clone(&allowed_roots)),
+            .with_scope(Arc::clone(&allowed_roots))
+            // #924 review (F-2'): leaving must publish the restored folder for the same reason, and
+            // only the lead's instance may.
+            .publishing_session_dir(),
     ));
     // #164: `--disallowed-tools` removes the named bare tools from the session (the same removal
     // the `-p` path applies), so the two launch paths cannot drift.
@@ -12032,6 +12038,10 @@ impl ToolRunner for SessionRunner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
+        // #924 review (1): publish the live directory for a child's brief. This is the one place
+        // every tool call reads it, so a `cd` (and any other move) is in the cell before the next
+        // row is rendered. A plain mutex write — no `git`, no process spawn.
+        jack_graph::workers::set_session_dir(&cwd);
         let ctx = ToolContext {
             workspace_root: cwd.clone(),
             cwd,

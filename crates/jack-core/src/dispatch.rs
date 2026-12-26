@@ -778,6 +778,12 @@ pub fn explicit_self_doing(text: &str) -> bool {
         "implement that one yourself",
         "fix this one yourself",
         "fix that one yourself",
+        // #924: where the work goes, said as a PLACE rather than reflexively. "do this in the main
+        // thread" names Jack as the doer as plainly as "do it yourself" does but matched nothing
+        // here, so a request asking for the main thread still pooled its rows (the #797 case).
+        "in the main thread",
+        "in the main session",
+        "in this thread",
     ];
     // Equally explicit, but as bare substrings these also occur in ordinary requests
     // ("can you do it?" / "could you fix it?"), which must still hand off.
@@ -821,7 +827,63 @@ pub fn explicit_self_doing(text: &str) -> bool {
                 .take(3)
                 .any(|word| NOT_AN_ORDER.contains(&word))
         })
-    })
+    }) || asks_in_bulgarian(text)
+}
+
+/// Whether a request written in **Bulgarian** asks for the work in the main thread (#924).
+///
+/// The operator writes both languages, so each order is matched in both. One table, beside the
+/// English ones, so the two can never disagree about what "do it yourself" means.
+///
+/// `сам`/`сама`/`сами` are matched as WORDS, not substrings: `сам` is a prefix of `само`
+/// ("only"), which is far too common to read as an order. The `без …` ("without …") forms are
+/// matched as phrases, because that is how they occur.
+///
+/// #924 review (5): `сам` also stands in ordinary sentences — "той сам каза" ("he said it himself")
+/// is not an order to Jack — so the bare word is no longer enough by itself. It counts only when the
+/// message is aimed at Jack: beside an imperative ("направи го сам", "оправи го сам, без агенти") or
+/// inside one of the fixed `сам` phrases. `сама`/`сами`/`самостоятелно` are rarer and stay bare words.
+///
+/// Only the main-thread family is here, not every English synonym: these are the words the
+/// operator actually writes ("сам", "без агенти", "без помощници").
+#[must_use]
+pub fn asks_in_bulgarian(text: &str) -> bool {
+    const ORDERS: &[&str] = &["сама", "сами", "самостоятелно"];
+    /// The forms that make a bare `сам` an order whatever sits beside it.
+    const WITH_SAM: &[&str] = &["направи го сам", "сам го направи", "сам, без"];
+    /// The imperatives the operator actually writes at Jack. Adjacency to one is what tells
+    /// "оправи го сам" (an order) from "той сам каза" (a report).
+    const IMPERATIVES: &[&str] = &[
+        "направи",
+        "оправи",
+        "поправи",
+        "напиши",
+        "свърши",
+        "изпълни",
+        "провери",
+    ];
+    const WITHOUT: &[&str] = &[
+        "без агенти",
+        "без агент",
+        "без помощници",
+        "без помощник",
+        "без подизпълнители",
+        "без субагенти",
+    ];
+    let lower = text.to_lowercase();
+    let tokens: Vec<String> = words(&lower).collect();
+    // Within one word either side: "направи го сам" has the verb two back (`го` between), so the
+    // window is two before and one after, which covers both word orders the operator uses.
+    let sam_is_an_order = tokens.iter().enumerate().any(|(at, word)| {
+        word == "сам"
+            && ((at > 0 && IMPERATIVES.contains(&tokens[at - 1].as_str()))
+                || (at > 1 && IMPERATIVES.contains(&tokens[at - 2].as_str()))
+                || (at + 1 < tokens.len() && IMPERATIVES.contains(&tokens[at + 1].as_str())))
+    });
+    sam_is_an_order
+        || tokens.iter().any(|word| ORDERS.contains(&word.as_str()))
+        || WITH_SAM.iter().any(|phrase| lower.contains(phrase))
+        || WITHOUT.iter().any(|phrase| lower.contains(phrase))
 }
 
 /// Split into lowercase alphanumeric words, treating every non-alphanumeric as a separator.
@@ -1639,6 +1701,42 @@ mod tests {
         // ...and the same words as a question still hand off.
         assert!(!explicit_self_doing("can you do this one for me"));
         assert!(!explicit_self_doing("could you fix this one yourself"));
+    }
+
+    /// #924 (3): the operator writes Bulgarian as well, so the main-thread order is matched there
+    /// too — and "сам" must be a WORD, because it is a prefix of "само" ("only").
+    #[test]
+    fn the_main_thread_order_is_read_in_bulgarian_too() {
+        // The bare pronoun: the operator's own wording.
+        assert!(explicit_self_doing("оправи го сам, без агенти"));
+        assert!(explicit_self_doing("направи го сама"));
+        assert!(explicit_self_doing("направете го сами"));
+        // The `без …` family.
+        assert!(explicit_self_doing("поправи теста без помощници"));
+        assert!(explicit_self_doing("направи го без агенти"));
+        assert!(explicit_self_doing("пусни тестовете без подизпълнители"));
+        // No order: "само" is not "сам", and an English-only request stays as it was.
+        assert!(!explicit_self_doing("само да питам какво става"));
+        assert!(!explicit_self_doing("поправи падащия тест"));
+        // A word boundary is what keeps `само` out even where `сам` is embedded.
+        assert!(!asks_in_bulgarian("само да питам"));
+        assert!(asks_in_bulgarian("направи го сам"));
+    }
+
+    /// #924 review (5): `сам` also stands in ORDINARY sentences — "той сам каза" ("he said it
+    /// himself") — so the bare word is not enough. Three wordings where it IS the operator ordering
+    /// Jack, and three where it is only the pronoun in a report.
+    #[test]
+    fn sam_is_an_order_only_when_it_is_aimed_at_jack() {
+        // For: beside an imperative, before one, and in the `сам, без …` form.
+        assert!(asks_in_bulgarian("оправи го сам"));
+        assert!(asks_in_bulgarian("направи го сам, моля"));
+        assert!(asks_in_bulgarian("сам го направи"));
+        assert!(asks_in_bulgarian("провери сам, без агенти"));
+        // Against: the pronoun in a report, in a question, and a bare `сам` with no imperative.
+        assert!(!asks_in_bulgarian("той сам каза да поправим"));
+        assert!(!asks_in_bulgarian("знаеш ли кой го е направил сам"));
+        assert!(!asks_in_bulgarian("той сам"));
     }
 
     #[test]
