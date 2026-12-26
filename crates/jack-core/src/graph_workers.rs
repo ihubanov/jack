@@ -3239,11 +3239,9 @@ mod tests {
         // the measured one as a floor (#1229-1232), so an executor that takes longer than it admits
         // can only ever push the column UP. `== 7` held only while the host beat the reported 7;
         // on a slower host the same healthy code reads 9 and the row went red.
-        assert!(
-            report.spent().wall_ms >= 7,
-            "the recorded wall time never falls below what the executor reported (got {})",
-            report.spent().wall_ms
-        );
+        // One assertion, not two: a `>= 7` can never fail while this `>= 20` passes, since anything
+        // that pulls the column under 7 pulls it under 20 too. Asserting both read as two claims
+        // where there is one.
         assert!(
             report.spent().wall_ms >= 20,
             "a 20 ms executor must be measured, not taken at its reported 7 (got {})",
