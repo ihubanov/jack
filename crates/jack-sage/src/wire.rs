@@ -3698,7 +3698,7 @@ impl HttpSageTransport {
                     .map(str::to_string)
             })
             .unwrap_or_default();
-        let precondition = match self.get_memory(old_id) {
+        let mut precondition = match self.get_memory(old_id) {
             Ok((200, old)) => {
                 if matches!(
                     old.get("status").and_then(Value::as_str).unwrap_or(""),
@@ -3716,6 +3716,23 @@ impl HttpSageTransport {
             // Any remaining status is the node's clear verdict (400, 401, 403, …).
             Ok(_) => Precondition::Refuted,
         };
+        // #871 L1: a read that never answers must not defer for ever. `Err`, 408, 429 and 5xx are
+        // worth another try, but a record whose old record can never be read otherwise waits behind
+        // every other one and asks the node for a lifetime. The failed drains already count toward
+        // `OUTBOX_UNCLASSIFIED_MAX`, so at that ceiling the precondition is given up: the fact is
+        // delivered as a plain insert — nothing is lost — with ONE notice. 401 and 403 are already a
+        // clear no above, not slowness: the old record is another signer's or another domain's.
+        let mut capped = false;
+        if precondition == Precondition::Unmeasured
+            && crate::outbox::attempts(&record.path) >= OUTBOX_UNCLASSIFIED_MAX
+        {
+            capped = true;
+            jack_provider::diag::emit(&format!(
+                "sage-remember: replacement of {old_id} delivered as an insert — the old record \
+                 could not be read after {OUTBOX_UNCLASSIFIED_MAX} drains, so it stays live"
+            ));
+            precondition = Precondition::Refuted;
+        }
         // An unmeasured precondition leaves the record QUEUED, BEFORE the submit, so nothing is
         // written at all and the next drain asks again from the top. The old fact must not be left
         // live for ever beside the new one just because one read was slow.
@@ -3770,23 +3787,20 @@ impl HttpSageTransport {
         // only skips the deprecation — the old record stays live rather than being deprecated on
         // the strength of an id nobody re-read.
         if precondition == Precondition::Refuted {
-            jack_provider::diag::emit(&format!(
-                "sage-remember: replacement of {old_id} replayed as an insert — the old record is \
-                 not replacable (missing, not committed/challenged, or another domain)"
-            ));
+            // #871 L1: a capped record already said why it is being inserted, so a second line
+            // here would report the same thing twice from one drain.
+            if !capped {
+                jack_provider::diag::emit(&format!(
+                    "sage-remember: replacement of {old_id} replayed as an insert — the old record \
+                     is not replacable (missing, not committed/challenged, or another domain)"
+                ));
+            }
             return Some(());
         }
-        // An unmeasured precondition leaves the record QUEUED, before the challenge. The new fact is
-        // already stored and the `.replacing` marker means the next drain resumes here without a
-        // second insert, so the deprecation is retried instead of being lost — otherwise one slow
-        // read left the outdated fact live for ever beside the new one and nothing asked again.
-        if precondition == Precondition::Unmeasured {
-            jack_provider::diag::emit(&format!(
-                "sage-remember: replacement of {old_id} could not be confirmed (the old record \
-                 answered neither way); it stays queued for the next drain"
-            ));
-            return None;
-        }
+        // A `Refuted` precondition has already returned above and an `Unmeasured` one never reaches
+        // here: it is decided before the submit (and, at the ceiling, turned into `Refuted` there).
+        // So the only state left is `Replacable`, and the old record is now challenged (#871 L4:
+        // this used to be a second `Unmeasured` guard, which could not be reached).
         let reason = format!("superseded by memory {new_id}");
         match self.challenge_memory(old_id, &reason) {
             // #928 security 3: a 2xx is not the witness. `run_replacement` reads the OLD record
@@ -6639,7 +6653,7 @@ fn lesson_row_is_this_write(
         }
     }
     let agent = row.submitting_agent.trim();
-    !(!agent.is_empty() && agent != own_agent.trim())
+    agent.is_empty() || agent == own_agent.trim()
 }
 
 /// #397: how many lesson-domain rows one read asks the node for. A scope's lesson domain holds a
@@ -10706,6 +10720,134 @@ mod egress_tests {
             seen.iter()
                 .any(|r| r.contains("challenge") && r.contains("/mem-old")),
             "the old record is challenged once the read answers: {seen:?}"
+        );
+    }
+
+    /// #871 L1: a `403` (or `401`) on the precondition read is a CLEAR no, not slowness. The old
+    /// record cannot be read now and will not become readable by waiting — it belongs to another
+    /// signer or another domain — so deferring asks a question whose answer cannot change and the
+    /// record waits behind every other one for ever.
+    ///
+    /// The fact is still DELIVERED, as a plain insert; only the deprecation is skipped. That is the
+    /// state a refused challenge already left behind, reached without the wrong challenge first.
+    #[test]
+    fn a_forbidden_precondition_read_delivers_the_fact_as_a_plain_insert() {
+        let refused = http_response("403 Forbidden", r#"{"error":"domain_claim_restricted"}"#);
+        let submitted = http_response("200 OK", r#"{"memory_id":"mem-new"}"#);
+        let committed = http_response("200 OK", r#"{"status":"committed"}"#);
+        let (endpoint, seen) = serve_scripted(vec![refused, submitted, committed]);
+        let dir = outbox_scratch("replacement-forbidden");
+        let mut t = transport_with_outbox(&endpoint, &dir);
+        t.config.replaces = true;
+        crate::outbox::spool_with(
+            &dir,
+            "sage_remember",
+            Some(t.signer.agent_id()),
+            br#"{"content":"the replacement fact"}"#,
+            false,
+            crate::outbox::Extras {
+                evidence: None,
+                supersedes: Some("mem-old"),
+            },
+        )
+        .expect("the record spools");
+
+        t.drain_outbox_now();
+
+        assert_eq!(
+            crate::outbox::count(&dir),
+            0,
+            "a 403 read is a clear no, so the fact is delivered instead of being asked for ever"
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.iter().filter(|r| r.contains(SUBMIT_PATH)).count(),
+            1,
+            "the fact is inserted exactly once: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|r| r.contains("challenge")),
+            "nothing is challenged on the strength of a record nobody could read: {seen:?}"
+        );
+    }
+
+    /// #871 L1: the other way out — a read that never answers at all. `Err`, `408`, `429` and `5xx`
+    /// are genuinely worth another try, but not for ever: each failed drain counts toward the same
+    /// ceiling the queue already uses, and AT the ceiling the record is delivered as a plain insert
+    /// with ONE notice. Both halves matter — nothing is lost, and nothing waits for ever.
+    ///
+    /// Uncapped, the record is merely deferred: it stops being visible as work and asks the node
+    /// every retry interval for a lifetime, which is the shape `OUTBOX_UNCLASSIFIED_MAX` exists to
+    /// end.
+    #[test]
+    fn a_precondition_read_that_never_answers_is_capped_and_delivered_with_one_notice() {
+        let unwell = http_response("503 Service Unavailable", r#"{"error":"unwell"}"#);
+        // `MAX + 1` non-answers: one per deferred drain, and one for the ceiling drain's own read,
+        // which must also be a genuine non-answer — a 200 there would refute the record and the
+        // ceiling would never be what delivered it.
+        let mut script = vec![unwell; usize::try_from(OUTBOX_UNCLASSIFIED_MAX + 1).unwrap()];
+        script.push(http_response("200 OK", r#"{"memory_id":"mem-new"}"#));
+        script.push(http_response("200 OK", r#"{"status":"committed"}"#));
+        let (endpoint, seen) = serve_scripted(script);
+        let dir = outbox_scratch("replacement-ceiling");
+        let mut t = transport_with_outbox(&endpoint, &dir);
+        t.config.replaces = true;
+        crate::outbox::spool_with(
+            &dir,
+            "sage_remember",
+            Some(t.signer.agent_id()),
+            br#"{"content":"the replacement fact"}"#,
+            false,
+            crate::outbox::Extras {
+                evidence: None,
+                supersedes: Some("mem-old"),
+            },
+        )
+        .expect("the record spools");
+        let notices: Seen = Default::default();
+        let sink = Arc::clone(&notices);
+        let _ = jack_provider::diag::install(Arc::new(move |line: &str| {
+            sink.lock().unwrap().push(line.to_owned());
+            true
+        }));
+
+        // One drain per unmeasured answer, up to the ceiling.
+        for _ in 0..OUTBOX_UNCLASSIFIED_MAX {
+            t.drain_outbox_now();
+            assert_eq!(
+                crate::outbox::count(&dir),
+                1,
+                "below the ceiling the record keeps its grace"
+            );
+        }
+        // At the ceiling it is delivered, never asked again.
+        t.drain_outbox_now();
+
+        assert_eq!(
+            crate::outbox::count(&dir),
+            0,
+            "at the ceiling the fact is delivered, not deferred for ever"
+        );
+        let seen_lines = seen.lock().unwrap();
+        assert_eq!(
+            seen_lines
+                .iter()
+                .filter(|r| r.contains(SUBMIT_PATH))
+                .count(),
+            1,
+            "the fact is inserted exactly once: {seen_lines:?}"
+        );
+        assert!(
+            !seen_lines.iter().any(|r| r.contains("challenge")),
+            "the unreadable old record is not challenged blind: {seen_lines:?}"
+        );
+        let said = notices.lock().unwrap();
+        assert_eq!(
+            said.iter()
+                .filter(|line| line.contains("could not be read after"))
+                .count(),
+            1,
+            "exactly ONE notice, so the operator learns it once: {said:?}"
         );
     }
 
