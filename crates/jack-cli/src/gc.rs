@@ -741,7 +741,11 @@ fn sweep_stale_scratch_with_roots(
     let mut summary = Summary::default();
     // The sweep's rule: an unprovable check is not a licence to delete. Silent here — `jack gc` is
     // where an operator asks to be told, and a session start is not.
-    if live.unknown {
+    // #945: an unknown registry is not a stop by itself. A record naming a process can prove that
+    // process dead even when the registry is silent, and that is what lets a start from another
+    // configuration home still reclaim what is genuinely gone. Only `/proc` being unreadable stops
+    // the sweep, because then nothing about a process can be proved either way.
+    if live.unknown && !proc_readable() {
         return summary;
     }
     let roots = Roots {
@@ -863,10 +867,15 @@ fn decide_scratch(
     // #777: the leaf is an 8-character hash of (project, session), so the owner is read from the
     // record the resolver wrote. A tree from before #777 has no record and its leaf IS the session
     // id, so the leaf name is the fallback rather than an error — both shapes must be sweepable.
-    let session = std::fs::read_to_string(dir.join(jack_core::scratch::OWNER_FILE))
+    // #945: the record may also name the owning PROCESS. That is the one fact a foreign registry
+    // cannot contradict, so it is read here and outranks everything below.
+    let owner = std::fs::read_to_string(dir.join(jack_core::scratch::OWNER_FILE))
         .ok()
-        .map(|owner| owner.trim().to_string())
-        .filter(|owner| !owner.is_empty())
+        .map(|raw| jack_core::scratch::Owner::parse(&raw))
+        .filter(|owner| !owner.session.is_empty());
+    let session = owner
+        .as_ref()
+        .map(|owner| owner.session.clone())
         .unwrap_or_else(|| {
             dir.file_name()
                 .and_then(|n| n.to_str())
@@ -876,21 +885,62 @@ fn decide_scratch(
 
     let why = if !dir.is_dir() {
         Some("not a directory".to_string())
+    // #945 review 1: these two are properties of the PATH, not of the owner, so they belong in
+    // front of every arm that can prove an owner dead — including the pid arm below, which returns
+    // `None` as a decision rather than falling through to them. A dead owner in a leaf whose chain
+    // runs through a symlink was being removed through that symlink.
+    } else if !no_symlink_between(dir, temp_root) {
+        Some("path chain contains a symlink".to_string())
+    } else if session == NO_SESSION || !jack_core::session::is_valid_session_id(&session) {
+        // No session id to check, so no evidence it is stale. A fallback name is spared.
+        Some(format!("unidentifiable session `{session}`"))
     } else if own.is_some_and(|own| own == dir) {
         // This process's own scratch tree. Exact, not inferred: the resolver already published it.
         Some("this session's own scratch directory".to_string())
-    } else if min_age.is_some_and(|min| younger_than(dir, min)) {
-        // #671: the leaf is created BEFORE the registry entry that proves its owner is running
-        // (`turn.rs` 2249 vs 1469, `interactive.rs` 751 vs 1854), so "not registered" can mean
-        // "not registered yet". Too young to tell apart means spared.
-        Some("younger than the grace window".to_string())
-    } else if live.unknown {
-        Some("liveness unprovable".to_string())
+    } else if owner.as_ref().is_some_and(|owner| owner.pid.is_some()) {
+        // #945 point 1: the record names a PROCESS, so the registry is not consulted at all - that
+        // is the whole point of it. A pid alone is not enough (a pid is reused, a record outlives a
+        // reboot), so `process_is_the_owner` compares the start time as well. A pid is also only a
+        // proof inside its OWN pid namespace (review 2): a Jack in a container sharing `/tmp` writes
+        // a number that means a different process outside, so the namespace is compared first.
+        owner.as_ref().and_then(|owner| {
+            if !owner.namespace_agrees() {
+                Some("record was written in another pid namespace".to_string())
+            } else if owner.process_is_the_owner() {
+                Some(format!(
+                    "owner process {} is running",
+                    owner.pid.unwrap_or_default()
+                ))
+            } else if proc_readable() {
+                None
+            } else {
+                // The record names a process and `/proc` will not answer: that is unproven, not
+                // dead, so the folder stays and the next start with a readable `/proc` decides.
+                Some("record names a process, but `/proc` could not be read".to_string())
+            }
+        })
+    } else if live.unknown && owner.as_ref().is_none_or(|owner| owner.pid.is_none()) {
+        // #945 point 3: an absent or foreign registry proves nothing, and the record has no pid to
+        // say otherwise, so the folder is spared rather than read as "nobody lives here". This arm
+        // sits AFTER the pid one on purpose: a dead process's record still lets a private home
+        // sweep its folder, which is what makes this a narrowing of the old behaviour and not a
+        // total stop.
+        Some("no pid in the record, and the registry is unreadable or not this home's".to_string())
     } else if session == NO_SESSION || !jack_core::session::is_valid_session_id(&session) {
         // No session id to check, so no evidence it is stale. A fallback name is spared.
         Some(format!("unidentifiable session `{session}`"))
     } else if live.sessions.contains(&session) {
         Some(format!("session {session} is live"))
+    } else if let Some(spared) = old_record_sparing(dir, owner.as_ref(), live) {
+        // #945 point 2: a record written before #945 carries no pid, so the registry is all that is
+        // left - and this home's registry has said it does not know the session. One hop out: a live
+        // process standing in the folder, or carrying it as `TMPDIR`, keeps it.
+        Some(spared)
+    } else if min_age.is_some_and(|min| younger_than(dir, min)) {
+        // #671: the leaf is created BEFORE the registry entry that proves its owner is running
+        // (`turn.rs` 2249 vs 1469, `interactive.rs` 751 vs 1854), so "not registered" can mean
+        // "not registered yet". Too young to tell apart means spared.
+        Some("younger than the grace window".to_string())
     } else if !no_symlink_between(dir, temp_root) {
         Some("path chain contains a symlink".to_string())
     } else {
@@ -913,6 +963,9 @@ fn decide_scratch(
                 }
                 return;
             }
+            // #945 point 5: the start-up sweep prints only a count, so which start took which
+            // folder was unprovable. Every removal is named here, with the reason that allowed it.
+            jack_provider::debug::log(&format!("gc: removing {} — {reason}", dir.display()));
             match remove_locked_down(dir) {
                 Ok(()) => {
                     summary.removed += 1;
@@ -1053,6 +1106,89 @@ impl Live {
             .iter()
             .any(|cwd| *cwd == here || cwd.starts_with(&here))
     }
+
+    /// Whether a live process has `path` as its `TMPDIR` — or stands inside it.
+    ///
+    /// `None` when not one process's environment could be read: the answer is then unprovable, and
+    /// the caller spares rather than reading silence as "nobody".
+    ///
+    /// `TMPDIR` is the environment's word, so it survives the folder being outside any checkout —
+    /// the case a cwd scan cannot see. Both are asked because a session's children carry the
+    /// variable, not the session's own shell.
+    fn owns_tmpdir(&self, path: &Path) -> Option<bool> {
+        if self.owns_cwd(path) {
+            return Some(true);
+        }
+        let here = canonical(path);
+        let mut answered = false;
+        for proc_dir in proc_dirs() {
+            let Ok(environ) = std::fs::read(proc_dir.join("environ")) else {
+                continue;
+            };
+            let mut hit = false;
+            for entry in environ.split(|byte| *byte == 0) {
+                let Some(value) = entry.strip_prefix(b"TMPDIR=") else {
+                    continue;
+                };
+                if canonical(Path::new(&String::from_utf8_lossy(value).into_owned())) == here {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                return Some(true);
+            }
+            answered = true;
+        }
+        answered.then_some(false)
+    }
+}
+
+/// Whether `/proc` answers at all — the one read a sweep needs before it may call anything dead.
+///
+/// `false` means every process check in this run is unprovable, so nothing may be removed.
+fn proc_readable() -> bool {
+    Path::new("/proc/self/stat").exists()
+}
+
+/// Every numeric `/proc` entry.
+fn proc_dirs() -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .map(|e| e.path())
+        .collect()
+}
+
+/// #945 point 2 — what to do with a directory whose record carries no pid.
+///
+/// A record written before #945 names only its session, so the registry is the only thing left, and
+/// a registry of ANOTHER home may simply never have heard of it. The owner is not lost, it is one
+/// hop away: a live process is standing in the folder or has it as `TMPDIR`. Only when neither holds
+/// is the folder dead — and an unreadable `/proc` is not "neither".
+fn old_record_sparing(
+    dir: &Path,
+    owner: Option<&jack_core::scratch::Owner>,
+    live: &Live,
+) -> Option<String> {
+    // This arm is only for the old shape; a record carrying a pid was already decided.
+    if owner.is_some_and(|owner| owner.pid.is_some()) {
+        return None;
+    }
+    match live.owns_tmpdir(dir) {
+        Some(true) => Some(
+            "old record (no pid), but a process still stands in it or has it as TMPDIR".to_string(),
+        ),
+        Some(false) => None,
+        None => Some("old record (no pid), and no process environment could be read".to_string()),
+    }
 }
 
 /// Every process's cwd from `/proc`, or `None` when the read was blocked.
@@ -1081,15 +1217,14 @@ fn live_cwds() -> Option<Vec<PathBuf>> {
 /// The session ids of registry entries whose pid is running.
 ///
 /// `None` — unknown — when the directory exists but cannot be read or one of its entries will not
-/// parse. An absent directory is `Some(empty)`: entries are written before the first turn and
-/// never removed, so no directory means no session has ever registered here.
+/// parse, **and also when the directory is absent** (#945). A registry speaks only for its own
+/// configuration home: a start with a private `JACK_CONFIG_DIR`/`HOME` (a test, a probe, a second
+/// profile) sees an absent directory, and reading that as "nobody is running here" made it delete
+/// the `TMPDIR` of every other session of the user — measured at 18 of 20 sessions on one machine.
+/// So the registry may now only ever ADD liveness; the owner record's pid is what proves it.
 fn live_sessions(config_home: &Path) -> Option<BTreeSet<String>> {
     let dir = jack_peer::registry::sessions_dir(config_home);
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(BTreeSet::new()),
-        Err(_) => return None,
-    };
+    let entries = std::fs::read_dir(&dir).ok()?;
     let mut sessions = BTreeSet::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -1947,6 +2082,19 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
     }
 
+    /// #945 review 2: this process's pid namespace, for records that must be believable here.
+    ///
+    /// Written into a record, a pid means nothing without it — a container's number names another
+    /// process outside. Tests that expect a DEAD process to be believed therefore always write this.
+    fn ns_here() -> String {
+        jack_core::scratch::current_namespace().expect("this process has a pid namespace")
+    }
+
+    /// A record of the post-#945 shape naming a process that cannot be running.
+    fn dead_record() -> String {
+        format!("{DEAD_SESSION}\npid=4294967\nstart=1\nns={}\n", ns_here())
+    }
+
     // ---- requirement 1: default mode deletes nothing ----
 
     /// The whole safety property of the default invocation, asserted the way an operator would
@@ -2301,6 +2449,220 @@ mod tests {
         );
         assert_eq!(summary.removed, 1, "exactly the dead leaf is removed");
 
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// #945 — two configuration homes, one shared temp root, a live session in the FIRST.
+    ///
+    /// A start in home B (a test, a probe, a second profile) sweeps the SHARED roots but asks home
+    /// B's registry, which is absent. Today an absent registry answers `Some(empty)` — "nobody is
+    /// running here" — so the live session's leaf is deleted under it. That is the measured
+    /// 18-of-20 outage: `mktemp` failing inside every one of those sessions.
+    #[test]
+    fn a_start_from_another_config_home_keeps_a_live_sessions_scratch() {
+        let base = std::env::temp_dir().join(format!("jack-945-homes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home_a = base.join("home-a");
+        let home_b = base.join("home-b");
+        let temp_root = base.join("tmp");
+        let leaf = temp_root
+            .join("jack-4242")
+            .join("-work-proj")
+            .join("abcd1234");
+        std::fs::create_dir_all(&leaf).expect("the live session's leaf");
+        std::fs::create_dir_all(&home_b).expect("the second home");
+
+        // The session is alive in home A, and its OWN record says which process it is.
+        let pid = std::process::id();
+        jack_peer::registry::write_entry(
+            &home_a,
+            &jack_peer::registry::RegistryEntry {
+                pid,
+                session_id: LIVE_SESSION.to_string(),
+                cwd: "/work/proj".to_string(),
+                started_at: 0,
+                kind: "interactive".to_string(),
+                entrypoint: "cli".to_string(),
+                messaging_socket_path: "/tmp/not-a-socket.sock".to_string(),
+                name: None,
+                agent_id: None,
+                status: None,
+                peer_protocol: None,
+                dense: None,
+                embed: None,
+            },
+        )
+        .expect("register the session in home A");
+        // Today's record shape: the bare session id. The owning process is what point 1 adds, and
+        // only then can a foreign registry's silence be overruled.
+        std::fs::write(leaf.join(jack_core::scratch::OWNER_FILE), LIVE_SESSION)
+            .expect("owner record");
+
+        let summary = sweep_stale_scratch_with_roots(
+            vec![temp_root.clone()],
+            &home_b,
+            std::time::Duration::ZERO,
+            &Live::discover(&home_b),
+        );
+
+        assert!(
+            leaf.is_dir(),
+            "a live session registered in ANOTHER config home must keep its TMPDIR"
+        );
+        assert_eq!(
+            summary.removed, 0,
+            "a start from a foreign home removes nothing"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #945 — the same two homes, but the owning process is DEAD.
+    ///
+    /// The other half of the pair: a start from a foreign home must still reclaim what is genuinely
+    /// gone, or the fix trades the outage for unpicked litter. The record names a pid that no longer
+    /// exists, so the folder is proved dead even though the registry of home B never heard of it.
+    #[test]
+    fn a_start_from_another_config_home_removes_a_dead_sessions_scratch() {
+        let base = std::env::temp_dir().join(format!("jack-945-dead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home_b = base.join("home-b");
+        let temp_root = base.join("tmp");
+        let leaf = temp_root
+            .join("jack-4242")
+            .join("-work-proj")
+            .join(DEAD_SESSION);
+        std::fs::create_dir_all(&leaf).expect("the dead session's leaf");
+        std::fs::create_dir_all(&home_b).expect("the second home");
+
+        // A pid that is certainly not running, in a record of the NEW shape.
+        std::fs::write(leaf.join(jack_core::scratch::OWNER_FILE), dead_record())
+            .expect("owner record naming a dead process");
+
+        let summary = sweep_stale_scratch_with_roots(
+            vec![temp_root.clone()],
+            &home_b,
+            std::time::Duration::ZERO,
+            &Live::discover(&home_b),
+        );
+
+        assert_eq!(summary.removed, 1, "a dead owner's leaf is still reclaimed");
+        assert!(!leaf.exists(), "the dead leaf goes");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #945 — a pid is reused, so the number alone must not keep a folder alive.
+    ///
+    /// The pid named here IS running (this process), but the start time is not its own: after a
+    /// reboot that number belongs to some stranger. A record storing only the pid would spare this
+    /// folder forever.
+    #[test]
+    fn a_reused_pid_with_another_start_time_is_dead() {
+        let temp_root =
+            std::env::temp_dir().join(format!("jack-945-reused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let leaf = temp_root
+            .join("jack-4242")
+            .join("-work-proj")
+            .join(DEAD_SESSION);
+        std::fs::create_dir_all(&leaf).expect("leaf");
+        std::fs::write(
+            leaf.join(jack_core::scratch::OWNER_FILE),
+            format!(
+                "{DEAD_SESSION}\npid={}\nstart=1\nns={}\n",
+                std::process::id(),
+                ns_here()
+            ),
+        )
+        .expect("owner record with a reused pid");
+
+        let summary = sweep_stale_scratch_with_roots(
+            vec![temp_root.clone()],
+            Path::new("/nonexistent-config-home"),
+            std::time::Duration::ZERO,
+            &nothing_live(),
+        );
+
+        assert_eq!(
+            summary.removed, 1,
+            "a live pid with a different start time is a different process"
+        );
+        assert!(!leaf.exists());
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// #945 review 1 (RED): a DEAD owner in a leaf whose path chain runs through a symlink.
+    ///
+    /// The pid arm answers `None` as a DECISION, so in the old chain order it short-circuited past
+    /// `no_symlink_between` and the leaf was removed through the link. The path checks are now in
+    /// front of every arm that can prove an owner dead: the leaf is spared AND the target stands.
+    #[test]
+    fn a_dead_owner_behind_a_symlink_is_spared_and_its_target_stands() {
+        let temp_root =
+            std::env::temp_dir().join(format!("jack-945-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let target = temp_root.join("elsewhere");
+        std::fs::create_dir_all(target.join("inner")).expect("the symlink's target");
+        std::fs::write(target.join("payload"), "x").expect("a file in the target");
+        let project = temp_root.join("jack-4242").join("s");
+        std::fs::create_dir_all(&project).expect("the project dir");
+        // The leaf IS a symlink, and its record proves a dead owner.
+        let leaf = project.join(DEAD_SESSION);
+        std::os::unix::fs::symlink(&target, &leaf).expect("plant the symlink");
+        std::fs::write(leaf.join(jack_core::scratch::OWNER_FILE), dead_record())
+            .expect("owner record naming a dead process");
+
+        let summary = sweep_stale_scratch_with_roots(
+            vec![temp_root.clone()],
+            Path::new("/nonexistent-config-home"),
+            std::time::Duration::ZERO,
+            &nothing_live(),
+        );
+
+        assert_eq!(
+            summary.removed, 0,
+            "a dead owner behind a symlink is spared, the path check outranks it"
+        );
+        assert!(leaf.is_symlink(), "the link itself is untouched");
+        assert!(
+            target.join("inner").is_dir() && target.join("payload").is_file(),
+            "the target and its contents stand"
+        );
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    /// #945 review 2: a pid means nothing outside its own namespace.
+    ///
+    /// A Jack in a container sharing `/tmp` writes a pid that names a different process out here, so
+    /// the namespace is compared first and a foreign one spares the folder even though the pid looks
+    /// dead. The record here carries a made-up namespace and a pid that cannot be running.
+    #[test]
+    fn a_record_from_another_pid_namespace_is_spared() {
+        let temp_root = std::env::temp_dir().join(format!("jack-945-ns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let leaf = temp_root
+            .join("jack-4242")
+            .join("-work-proj")
+            .join(DEAD_SESSION);
+        std::fs::create_dir_all(&leaf).expect("leaf");
+        std::fs::write(
+            leaf.join(jack_core::scratch::OWNER_FILE),
+            format!("{DEAD_SESSION}\npid=4294967\nstart=1\nns=pid:[999999]\n"),
+        )
+        .expect("owner record from a foreign namespace");
+
+        let summary = sweep_stale_scratch_with_roots(
+            vec![temp_root.clone()],
+            Path::new("/nonexistent-config-home"),
+            std::time::Duration::ZERO,
+            &nothing_live(),
+        );
+
+        assert_eq!(
+            summary.removed, 0,
+            "a pid written in another namespace is no proof here, so the folder stays"
+        );
+        assert!(leaf.is_dir());
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
