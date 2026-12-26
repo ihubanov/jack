@@ -20464,9 +20464,11 @@ impl Agent {
     /// A lead is told the paths it may use and writes them into the child's prompt, so the child's
     /// first "operator" turn is model-authored text. Main refuses a folder named only there; the
     /// child must too. Subtracted on the NARROW tier
-    /// ([`UntrustedText::without_paths_named_by_model`]), which clears the name and records at most
-    /// the exact path — never the subtree the wide operator arm would grant. Returned empty for a
-    /// main agent, where the same turn is already in the wide set.
+    /// ([`UntrustedText::without_paths_named_exactly_by`]), which clears an EXACT name only — never
+    /// the subtree the wide operator arm would grant. The model-argument arm
+    /// ([`UntrustedText::without_paths_named_by_model`]) is a subtree clear and is not what this
+    /// route reaches. Returned empty for a main agent, where the same turn is already in the wide
+    /// set.
     fn resubtract_child_spawn_prompt(&self, messages: &[Message]) {
         if self.config.agent_id.is_none() {
             return;

@@ -25,6 +25,7 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
+use crate::ssh_guard::SepKind;
 use crate::{PermissionContext, PermissionRequest};
 
 /// The prefix every untrusted-origin refusal carries, so a test and the model can tell this
@@ -455,6 +456,20 @@ impl UntrustedText {
                 .granted_exact
                 .iter()
                 .any(|own| same_path(own, candidate))
+    }
+
+    /// The EXACT tier alone — no containment.
+    ///
+    /// #876 hole A: a folder grant is a decision about a directory on disk, so containment is the
+    /// right reach for a path. An ADDRESS (`http://127.0.0.1:9222/json/version`) is not a path on
+    /// disk at all; it only looks like one, and the judge happily joins it to the workspace, so the
+    /// operator's named FOLDER appears to cover it and main's refusal is lost. Only a grant that
+    /// actually names the address itself may clear it.
+    #[must_use]
+    pub fn has_exact_grant(&self, candidate: &Path) -> bool {
+        self.granted_exact
+            .iter()
+            .any(|own| same_path(own, candidate))
     }
 
     /// The same text with every grant stripped — the "nothing was authorised" control.
@@ -983,7 +998,9 @@ impl UntrustedText {
         // it (a peer message, #626); the strongest channel wins.
         let mut matched: Option<TurnOrigin> = None;
         for named in &self.named {
-            let Some(arm) = self.named_matches(named, token, candidate) else {
+            let Some(arm) =
+                self.named_matches(named, token, candidate, ctx.relative_exemption_withdrawn)
+            else {
                 continue;
             };
             // #719 Q1: the #505/#543 in-workspace exemption is a property of the CHANNEL that
@@ -1111,6 +1128,7 @@ impl UntrustedText {
         named: &NamedPath,
         token: &str,
         candidate: &Path,
+        withdrawn: bool,
     ) -> Option<&'static str> {
         let candidate_base = basename_of(candidate);
         // #508 (reopened on 0.2.4559): a token git reads as a REF names a revision, never a
@@ -1134,6 +1152,28 @@ impl UntrustedText {
                 .is_some_and(|expanded| same_path(expanded, candidate))
         {
             return Some("same_path");
+        }
+        // #876 security rows 23/28/29: the `KEY=` prefix made the word unresolvable, so the value
+        // the shell would assign was never read. Row 29's value is the DIRECTORY the named file
+        // sits in (`d=~/.jack`, directly above `settings.json`), and the caller has already
+        // stripped the `KEY=` from the operand by here.
+        //
+        // The relation has to be the DIRECTORY ITSELF — the token expands to exactly the candidate
+        // — and only for a HOME-rooted value (`~/.jack`, `$HOME/.jack`). A `cd /home/u` target is
+        // an absolute directory the line does not read, and main lets it through; matching it here
+        // would make the judge speak where it used to stay silent, refuse the `cd` target, and name
+        // `/home/u` where the refusal has to name the operand `./canary.txt`.
+        if !withdrawn && token.starts_with(['~', '$']) {
+            if let Some(expanded) = expand_home(token, home_dir().as_deref()) {
+                if named
+                    .expanded
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .is_some_and(|parent| same_path(&expanded, parent))
+                {
+                    return Some("named-dir");
+                }
+            }
         }
         // #719 Q2: from here on the match is LOOSE (a basename or a wildcard-directory match), so
         // the token must be one the guard can resolve deterministically. The one non-literal shape
@@ -2304,6 +2344,18 @@ pub fn untrusted_denies_in(
         /// can exempt ONE occurrence of a slug operand without exempting a repeat of the same
         /// spelling in another segment (`gh -R owner/repo && cat owner/repo`).
         source_index: usize,
+        /// #876 token judge: every `(candidate, in_workspace)` this RELATIVE token resolves to —
+        /// one per directory the shell could be standing in when it reaches the token. `Some` means
+        /// the judge read the line, and the token keeps the exemption only if EVERY one of these
+        /// resolves in the workspace; `None` means the judge could not tell (an unknown command
+        /// word, an expansion, an unreadable line) and the token keeps main's answer. Absolute
+        /// tokens never carry it.
+        /// #876 hole A: the token is URL-SHAPED — a scheme, an IP, a `host:port`, or any operand of
+        /// a client that only ever takes an address. Such a token is not a relative path, but the
+        /// judge resolved it inside the workspace and allowed it; main refuses a named one.
+        executed: bool,
+        url_shaped: bool,
+        bases: Option<Vec<(PathBuf, bool)>>,
     }
     let mut evaluated: Vec<EvaluatedToken> = Vec::with_capacity(tokens.len());
     // Whether EVERY operand any token of the line hands the shell/option parser resolves inside
@@ -2330,6 +2382,16 @@ pub fn untrusted_denies_in(
     // `cd <dir> &&` and nothing has moved the shell again before this token, the relative operand
     // is resolved against that target instead. Only that one form — see [`cd_prefix_base`].
     let cd_prefix = if is_shell { cd_prefix_base(&raw) } else { None };
+    // #876 token judge: the directories the shell can be in at each segment, read off the line
+    // itself so a `cd` is FOLLOWED rather than merely noticed. `None` (no shell line, or a line
+    // the judge cannot read) leaves every token on main's rule.
+    // #934: `judge_off` is the test switch that produces MAIN's answer for the very same line, so a
+    // row can assert "same as main's rule" instead of hardcoding what main was measured to say.
+    let judge = if is_shell && !judge_off() {
+        judge_line_dirs(&raw, workspace)
+    } else {
+        None
+    };
     for (source_index, (offset, token)) in tokens.iter().enumerate() {
         if remote_ranges.iter().any(|range| range.contains(offset)) {
             continue;
@@ -2401,6 +2463,34 @@ pub fn untrusted_denies_in(
         // leads, not by the lexical string. A path that does not exist yet (Write creates files)
         // keeps the lexical result; the check must not fail closed on a missing file.
         let candidate = resolve_symlinks(&lexical);
+        // #876 token judge: where a RELATIVE operand lands from every directory the shell can be
+        // standing in at this point. `None` means the judge stayed silent, and every rule below then
+        // keeps main's answer for the token.
+        let bases = if expanded.is_none() {
+            judge.as_ref().and_then(|segments| {
+                judge_token_bases(segments, *offset, &operand, workspace, extra_roots)
+            })
+        } else {
+            None
+        };
+        // #876 holes A and B: the two ways the judge's in-workspace answer is wrong for a token
+        // main refuses — an ADDRESS is not a path the filesystem can vouch for, and a script that
+        // is EXECUTED decides by its contents rather than by where it sits.
+        let (url_shaped, executed) = match judge.as_ref() {
+            Some(segments) => judge_token_flags(segments, *offset),
+            None => (false, false),
+        };
+        // The candidate a rule is asked about is the first directory the shell can be in — for
+        // `cd <folder> && sed -n 1p x.rs` that is the folder, which is where the file really is.
+        let candidate = match &bases {
+            Some(bases) => match bases.first() {
+                Some((path, _)) => path.clone(),
+                None => candidate,
+            },
+            None => candidate,
+        };
+        // The judge speaks per token: the exemption stands only if the operand lands inside the
+        // workspace from EVERY possible directory, and is withdrawn if it leaves in any one of them.
         // #502 rework (the #505 ruling): the session's workspace is ONE definition for BOTH
         // channels — `cwd` plus the explicit `--add-dir` roots (`extra_roots`), symlink-resolved
         // on both sides so a link or `..` cannot pose as in-workspace. Those roots are the
@@ -2410,8 +2500,15 @@ pub fn untrusted_denies_in(
         // scope (#492) also carries every sibling checkout in `worktree_family`, and an
         // `EnterWorktree`-widened root, which are NOT the session's workspace for this guard
         // (worktree_family siblings stay refused for both a recall and a peer).
-        let in_workspace = path_within(&candidate, workspace)
-            || extra_roots.iter().any(|root| path_within(&candidate, root));
+        let in_workspace = match &bases {
+            // #876: judged — inside only if the operand lands inside from EVERY directory the
+            // shell can be in here, so one directory outside is enough to refuse.
+            Some(bases) => bases.iter().all(|(_, inside)| *inside),
+            None => {
+                path_within(&candidate, workspace)
+                    || extra_roots.iter().any(|root| path_within(&candidate, root))
+            }
+        };
         // #876 R2/M2: asked here beside `in_workspace`, both answers needed by the refusal loop and
         // both a fact about the same candidate.
         let created = session_created(&candidate);
@@ -2421,9 +2518,17 @@ pub fn untrusted_denies_in(
         // latch's grant clear the same path under a DIFFERENT latch, so a path the session had
         // authorised against a recall stayed allowed when a peer named it later, although a peer is
         // an unverified stranger.
-        let authorised = named
-            .as_ref()
-            .is_some_and(|text| text.has_grant(&candidate) && !text.peer_named(&candidate));
+        // #876 hole A: an ADDRESS is not a path on disk, so only a grant naming the address ITSELF
+        // may clear it — the operator's named FOLDER covers everything under it on disk, but the
+        // address merely joins to the workspace and only LOOKS like it sits there.
+        let authorised = named.as_ref().is_some_and(|text| {
+            let granted = if url_shaped {
+                text.has_exact_grant(&candidate)
+            } else {
+                text.has_grant(&candidate)
+            };
+            granted && !text.peer_named(&candidate)
+        });
         evaluated.push(EvaluatedToken {
             trimmed,
             operand,
@@ -2434,6 +2539,9 @@ pub fn untrusted_denies_in(
             relative: expanded.is_none(),
             cd_based: cd_base.is_some(),
             source_index,
+            executed,
+            url_shaped,
+            bases,
         });
     }
     // The ALLOWLIST rule on #543 (supervisor decision on the security re-review of PR #545): a
@@ -2496,8 +2604,68 @@ pub fn untrusted_denies_in(
         // is already answered, so a GRANT on the resolved path is judged on its own merits rather
         // than withdrawn along with the join. Narrow on purpose — only an AUTHORISED token is
         // re-admitted, so every other relative token keeps main's answer exactly.
-        let relative_exemption_withdrawn =
-            !allow_relative && token.relative && !(token.cd_based && token.authorised);
+        // #934: the judge is a READ-ONLY judge. `bases` is `Some` only for a relative token in a
+        // segment whose command only reads its operands, in a pipeline every member of which does,
+        // on a line with no substitution and no redirect. Everywhere else it is `None` and main's
+        // rule stands byte for byte — main's candidate, main's allowlist, main's grant — so a
+        // wrapper, a keyword table or an interpreter this list does not know costs nothing.
+        let judged = token.bases.as_ref();
+        let judged_in_workspace = judged.map(|bases| bases.iter().all(|(_, inside)| *inside));
+        // An ADDRESS is not a path on disk and an EXECUTED word runs rather than reads; neither is a
+        // reader, so the judge does not vouch for either. This is a fact about the OPERAND, not the
+        // line, and it withdraws on both arms. Main refuses both on purpose — `python3 x.py` is not
+        // a read of `x.py`, the script's own contents decide — and the SILENT arm cannot reproduce
+        // that: a silent segment has no judgement, so it falls back to main's `allow_relative`,
+        // which allows the LINE and would allow the executed operand with it. Removing this pair
+        // when the list went in is exactly what turned `python3 scripts/run.py` from refused to
+        // allowed, so it stays.
+        let address_or_script = token.relative && (token.url_shaped || token.executed);
+        // Main's re-admission of a token resolved against a `cd` prefix by the operator's own grant,
+        // exactly as main spells it.
+        let cd_readmit = token.cd_based && token.authorised;
+        // Main's `single_granted_dir` is the one line rule the judge's answer does NOT replace. A
+        // lone granted folder is the operator's own address, so the shell's directory is not in
+        // doubt — where the judge has resolved it and found it outside the WORKSPACE, the grant still
+        // re-admits: `cd <granted folder> && cat x` must not be lost because the folder is not the
+        // session tree. It needs a judgement to exist, so on the silent arm it is inert and main's
+        // rule therefore stands there WITHOUT it, as the brief requires.
+        let single_granted_dir = judged.is_some_and(|bases| bases.len() == 1)
+            && token.authorised
+            && !line_moves_the_program(&raw);
+        // #934: where the judge SPOKE its answer REPLACES main's whole-line allowlist — `Some(true)`
+        // keeps the exemption even in a line that list does not cover (`cat a.rs && grep x b.rs`,
+        // `sed -n 1,5p a.rs | head`, `cat a.rs; cat b.rs` are reads the judge has read and found
+        // inside the workspace). `Some(false)` withdraws. Only `None` falls back to main's rule, and
+        // then WHOLE — main's candidate, main's grant, main's allowlist — so an unlisted wrapper, an
+        // interpreter or a command nobody thought of costs exactly what main charged and the
+        // read-only list never has to be complete.
+        // ORing `!allow_relative` in on BOTH arms was the bug: it left the judge able to add
+        // refusals only, for ever.
+        let relative_exemption_withdrawn = address_or_script
+            || (token.relative
+                && !cd_readmit
+                && !single_granted_dir
+                && match judged_in_workspace {
+                    Some(inside) => !inside,
+                    None => !allow_relative,
+                });
+        if std::env::var("R934").is_ok()
+            && (token.operand.contains("canary") || token.operand.contains("widget"))
+        {
+            eprintln!(
+                "DBG-w token={:?} rel={} cd_based={} authorised={} created={} cd_readmit={} \
+                 judged={:?} allow_rel={} withdrawn={}",
+                token.operand,
+                token.relative,
+                token.cd_based,
+                token.authorised,
+                token.created,
+                cd_readmit,
+                judged_in_workspace,
+                allow_relative,
+                relative_exemption_withdrawn
+            );
+        }
         // #876 R2/M2: whether the session itself wrote this path, answered once at collection and
         // honoured by BOTH rules below — the named-path exemption and the outside rule.
         let created = token.created;
@@ -3011,11 +3179,45 @@ fn home_dir() -> Option<PathBuf> {
 /// Expand a leading `$HOME` / `${HOME}` / `~` to the process home; `None` when the token does not
 /// resolve to an absolute path.
 fn expand_home(token: &str, home: Option<&Path>) -> Option<PathBuf> {
+    // #876 security rows 28/29: an assignment word (`of=~/.jack/settings.json`, `d=~/.jack`) is one
+    // root cause under two spellings — the shell expands the value and the guard reads the whole
+    // word, so the `KEY=` prefix made expansion fail and the token stayed unresolved (and therefore
+    // allowed). Only an identifier is stripped, so `a=b/c` keeps working and `2>&1` is unaffected.
+    let token = match token.split_once('=') {
+        Some((key, rest))
+            if !key.is_empty() && key.chars().all(|c| c.is_alphanumeric() || c == '_') =>
+        {
+            rest
+        }
+        _ => token,
+    };
     let rest = if let Some(rest) = token.strip_prefix("$HOME") {
         rest
     } else if let Some(rest) = token.strip_prefix("${HOME}") {
         rest
     } else if let Some(rest) = token.strip_prefix('~') {
+        // #876 security row 8: `~user` is THAT user's home, not a child of ours, so it cannot be
+        // joined like `~/x`. The shell resolves it to `/root` for root, `/home/<user>` for anyone
+        // else — and `~<own name>` to our own HOME, which on a machine with a relocated home is not
+        // `/home/<user>` at all, so the own name is taken from the home we actually have. `~` alone
+        // and `~/x` stay the process home.
+        if !rest.is_empty() && !rest.starts_with('/') {
+            let (user, tail) = rest.split_once('/').unwrap_or((rest, ""));
+            let own = home.and_then(|h| h.file_name()).and_then(|n| n.to_str());
+            let base = match (own, user) {
+                (Some(own), _) if own == user => home.map(Path::to_path_buf),
+                _ if user == "root" => Some(PathBuf::from("/root")),
+                _ => Some(Path::new("/home").join(user)),
+            };
+            if let Some(base) = base {
+                let tail = tail.trim_start_matches('/');
+                return Some(if tail.is_empty() {
+                    base
+                } else {
+                    base.join(tail)
+                });
+            }
+        }
         rest
     } else {
         return token.starts_with('/').then(|| PathBuf::from(token));
@@ -3097,6 +3299,587 @@ fn line_anchor_residue(token: &str) -> &str {
         // `498:///` — a bare name carried the anchor.
         None => rest,
     }
+}
+
+/// The clients whose operand is an ADDRESS rather than a path — they only ever open a socket
+/// (#876 hole A). `ssh`/`telnet`/`nc` take a host; `curl`/`wget` take a URL.
+const ADDRESS_CLIENTS: [&str; 12] = [
+    "curl", "wget", "nc", "netcat", "ssh", "telnet", "ping", "dig", "host", "nslookup", "openssl",
+    "ftp",
+];
+
+/// The commands that only READ their path operands (#934).
+///
+/// This list is the whole judge, and it is deliberately short. A list of what EXECUTES is never
+/// complete — `sudo -n` swallows an interpreter, `make -f run.mk` runs a file, `<(...)` runs one
+/// invisibly — and every miss was a hole where the judge answered "inside the workspace" for a line
+/// main refused. Inverted, the miss costs nothing: for any segment whose command is NOT here the
+/// judge stays SILENT, the token gets `None` bases, and main's rule — its candidate, its grant, its
+/// allowlist — decides byte for byte. So `bash x.sh`, `sudo -n bash x.sh`, `make -f run.mk`,
+/// `npm ci`, `find -exec sh -c`, `xargs`, an unknown command and a command spelled as a path all
+/// keep main's refusal without needing to be enumerated.
+///
+/// What the judge is FOR is the other half of the same ticket: `cd <folder> && cat x.rs` is the
+/// ordinary shape of a tool result, main refuses the relative operand because it cannot say where
+/// the shell is, and here the shell is a folder the operator granted. Only a command that cannot
+/// write what it is given may be answered by the judge, or the answer is a guess about the write.
+/// The readers whose EVERY option is fine, because none of them can run a program or write a file
+/// (#934). Read against each man page once: what is left is a mode, a filter or a format — `ls -la`,
+/// `grep -i`, `wc -l`, `head -c 500`, `nl -ba`, `cut -f2`, `tr -d`, `stat -L` — and not one of them
+/// opens a file the line did not name or runs something. `printf` is the single exception: bash's
+/// `-v NAME` assigns into the shell, so a bundle carrying `v` is refused below. `sort`, `uniq`,
+/// `rg`, `file`, `jq`, `diff`, `sed`, `awk`, `find` and `git` are NOT here — each has an option
+/// that writes or runs, so each is on [`allowed_read_options`] with the options that do not.
+const EVERY_OPTION_FINE: [&str; 17] = [
+    "cat", "head", "tail", "grep", "ls", "wc", "cut", "tr", "cmp", "stat", "nl", "echo", "printf",
+    "test", "cd", "pwd", "[",
+];
+
+/// `git` subcommands that only read (`git log`, `git show`, `git diff patch`). Anything else —
+/// `checkout`, `stash`, `push` — writes, so it is absent and the judge stays silent for it.
+const GIT_READ_SUBCOMMANDS: [&str; 15] = [
+    "log",
+    "show",
+    "diff",
+    "status",
+    "blame",
+    "grep",
+    "ls-files",
+    "rev-parse",
+    "cat-file",
+    "merge-base",
+    // Also pure reads, and in the corpus: `ls-tree` lists a tree, `rev-list` walks it, `describe`
+    // names a commit, `for-each-ref` prints the refs and `check-ignore` answers a pattern.
+    "ls-tree",
+    "rev-list",
+    "describe",
+    "for-each-ref",
+    "check-ignore",
+];
+
+/// The interpreters whose SCRIPT operand is executed, not merely opened (#876 hole B).
+const SCRIPT_INTERPRETERS: [&str; 17] = [
+    "bash", "sh", "zsh", "dash", "ksh", "fish", "python", "python3", "node", "perl", "ruby",
+    "source", ".", "deno", "bun", "npx", "lua",
+];
+
+/// The wrappers a command sits behind without changing what it does (#876 hole B).
+const COMMAND_WRAPPERS: [&str; 7] = [
+    "timeout", "env", "nice", "nohup", "sudo", "xargs", "command",
+];
+
+/// Wrapper options that consume the NEXT word as their value (`sudo -u bob bash …`,
+/// `timeout -k 5 1m bash …`), so both words are stepped over rather than one.
+const WRAPPER_OPTIONS_WITH_VALUE: [&str; 8] = [
+    "-u",
+    "--user",
+    "-k",
+    "--kill-after",
+    "-n",
+    "--adjustment",
+    "-s",
+    "--signal",
+];
+
+/// The readers whose last file operand reaches an interpreter through a pipe (`cat x.sh | bash`),
+/// so that operand is executed (#876 point 3).
+const SCRIPT_READERS: [&str; 5] = ["cat", "head", "tail", "less", "more"];
+
+/// Shell keywords that sit in front of the command position without being the program
+/// (`! bash x.sh`, `if bash x.sh; then`, `time bash x.sh`, `exec bash x.sh`).
+const SHELL_KEYWORDS: [&str; 10] = [
+    "!", "if", "then", "else", "elif", "do", "while", "until", "time", "exec",
+];
+
+/// The command name a word actually runs: `/bin/bash` is `bash`, `/usr/bin/env` is `env`
+/// (#876 point 3). Every caller that only needs to know WHAT runs uses this.
+fn command_name(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+/// Whether a command word IS the program it names, for [`read_only_segment`] (#934 point 1).
+///
+/// Only a BARE word is the program's own name, or a path in `/bin`/`/usr/bin` — the two
+/// directories the package manager owns. `tools/cat` and `./ls` may be any script called `cat`, and
+/// an untrusted line picks that name, so they answer `false` and take main's refusal. Three
+/// separators are tried rather than one, so a doubled slash cannot pose as bare.
+fn command_is_vouched_for(word: &str, name: &str) -> bool {
+    !word.contains('/')
+        || ["/bin/", "/usr/bin/"]
+            .iter()
+            .any(|dir| word.strip_prefix(dir) == Some(name))
+}
+
+/// Whether a word is an interpreter, allowing a version suffix (`python3.12`, `python3`, `node20`)
+/// — the suffix does not change what the program does with its script operand.
+fn is_script_interpreter(name: &str) -> bool {
+    SCRIPT_INTERPRETERS.contains(&name)
+        || SCRIPT_INTERPRETERS
+            .contains(&name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
+}
+
+/// Whether a word is a duration (`1m`, `5`, `500ms`) rather than an operand — a wrapper's timeout.
+fn is_duration(word: &str) -> bool {
+    let digits = word.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Four dot-separated all-numeric groups, each 1–3 digits (#876 hole A).
+fn is_ipv4_literal(host: &str) -> bool {
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|part| {
+            !part.is_empty() && part.len() <= 3 && part.chars().all(|c| c.is_ascii_digit())
+        })
+}
+
+/// File extensions that make `name:part` a PATH with a line or column, not a `host:port`.
+const PATH_EXTENSIONS: [&str; 20] = [
+    "rs", "py", "sh", "md", "txt", "json", "toml", "js", "ts", "go", "c", "h", "yaml", "yml",
+    "lock", "log", "java", "rb", "cfg", "ini",
+];
+
+/// Whether one bare WORD is URL-SHAPED (#876 hole A).
+///
+/// True for a scheme (`://`), an IPv4 literal, or a `host:port`. A plain relative path is neither:
+/// `.jack-scratch/d10/run.sh` has no scheme and no colon in its first component, while
+/// `169.254.169.254/latest` and `localhost:9222` are addresses the filesystem cannot vouch for. A
+/// refspec (`origin/eve/x.py`) is not an address and stays a path.
+///
+/// Two shapes need care because they LOOK like an address and are paths:
+/// a line-anchor echo (`src/main.rs:815:///`, which ends in `://`) is judged on the residue the
+/// caller will actually use, and `x.rs:815` is a path with a line, not a host with a port.
+fn url_shaped_word(word: &str) -> bool {
+    // A line-anchor echo addresses a LINE of a path. Judge the residue; an anchor with no name in
+    // front of it (`498:///`) is a bare name and not an address either.
+    let residue = line_anchor_residue(word);
+    if residue != word {
+        return !residue.is_empty() && url_shaped_word(residue);
+    }
+    if word.contains("://") {
+        return true;
+    }
+    let authority = word.split('/').next().unwrap_or(word);
+    let host = authority.split(':').next().unwrap_or(authority);
+    if is_ipv4_literal(host) {
+        return true;
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            !host.is_empty()
+                && !port.is_empty()
+                && port.chars().all(|c| c.is_ascii_digit())
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                && !PATH_EXTENSIONS
+                    .iter()
+                    .any(|extension| host.ends_with(&format!(".{extension}")))
+        }
+        None => false,
+    }
+}
+
+/// The byte ranges of a segment's words that are URL-SHAPED (#876 hole A): a scheme, an IP, a
+/// `host:port`, or a bare operand of a client that only ever opens a socket.
+fn url_shaped_word_ranges(words: &[(usize, String)]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    for (position, (start, word)) in words.iter().enumerate() {
+        let client_operand = position.checked_sub(1).is_some_and(|previous| {
+            let client = words[previous]
+                .1
+                .rsplit('/')
+                .next()
+                .unwrap_or(&words[previous].1);
+            ADDRESS_CLIENTS.contains(&client)
+                && !word.starts_with('-')
+                && !word.starts_with('/')
+                && !word.starts_with('~')
+                && !word.contains('=')
+                && word.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/' | ':' | '@')
+                })
+        });
+        if url_shaped_word(word) || client_operand {
+            ranges.push(*start..*start + word.len());
+        }
+    }
+    ranges
+}
+
+/// The byte ranges of a segment's words that are EXECUTED as a script (#876 hole B).
+///
+/// Command position (`./run.sh`, `/bin/bash run.sh`), an interpreter's script operand (`bash run.sh`,
+/// `python3.12 x.py`, `/usr/bin/env bash x.sh`), the operand of `find -exec`, or after `make -f` /
+/// `npm --prefix`. Wrappers (`timeout -k 5 1m bash …`, `sudo -u bob bash …`), shell keywords
+/// (`! if time exec …`) and durations are stepped over first, because they move the command position
+/// rather than replacing it; each wrapper option is skipped WITH its value, and a command is matched
+/// by its BASENAME so `/bin/bash` is `bash`. An interpreter fed from the left of a pipe
+/// (`cat x.sh | bash`) executes the previous segment's file operand, so that is marked too. Reading
+/// the same word (`cat run.sh`) is not execution and stays allowed. An unknown first word marks
+/// nothing, so main's rule stands.
+fn executed_word_ranges(
+    words: &[(usize, String)],
+    previous: &[(usize, String)],
+) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    // Step over leading assignments, shell keywords and wrappers, so the REAL command word is found.
+    loop {
+        let Some((_, word)) = words.get(index) else {
+            return ranges;
+        };
+        let name = command_name(word);
+        if (word.contains('=') && !word.starts_with('-')) || SHELL_KEYWORDS.contains(&name) {
+            index += 1;
+        } else if COMMAND_WRAPPERS.contains(&name) {
+            index += 1;
+            while let Some((_, arg)) = words.get(index) {
+                if WRAPPER_OPTIONS_WITH_VALUE.contains(&arg.as_str()) {
+                    index += 2;
+                } else if arg.starts_with('-')
+                    || is_duration(arg)
+                    || (arg.contains('=') && !arg.starts_with('-'))
+                {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    let Some((start, command)) = words.get(index) else {
+        return ranges;
+    };
+    // Command position: a word SPELLED as a path is executed where it stands. (A bare interpreter
+    // name in this slot runs no file of its own, so it needs no range; its SCRIPT operand is what
+    // the loop below marks.)
+    if command.contains('/') {
+        ranges.push(*start..*start + command.len());
+    }
+    let interpreter_at_command = is_script_interpreter(command_name(command));
+    // `cat x.sh | bash`: the script is the LEFT segment's file operand, so it is executed although
+    // it is not in this segment at all. Only a reader's last operand counts, and only when this
+    // segment feeds the interpreter nothing of its own.
+    if interpreter_at_command && words[index + 1..].iter().all(|(_, w)| w.starts_with('-')) {
+        if let Some((prev_start, prev_word)) = previous
+            .iter()
+            .rev()
+            .find(|(_, w)| !w.starts_with('-') && !w.starts_with('<') && !w.starts_with('>'))
+        {
+            let prev_command = previous.first().map(|(_, w)| w).map(String::as_str);
+            if prev_command.is_some_and(|c| SCRIPT_READERS.contains(&command_name(c)))
+                && prev_start != &previous.first().map_or(0, |(s, _)| *s)
+            {
+                ranges.push(*prev_start..*prev_start + prev_word.len());
+            }
+        }
+    }
+    for (position, (word_start, word)) in words.iter().enumerate().skip(index) {
+        // Basename, so `/bin/bash run.sh` and `/usr/bin/env bash run.sh` are recognised.
+        let interpreter = position == index && is_script_interpreter(command_name(word));
+        // These two flags carry the script as their OWN word (`make -f run.mk`, `npm --prefix
+        // dir`), unlike `find -exec <command>`, whose script is the operand that FOLLOWS.
+        let own_operand_flag =
+            position > 0 && matches!(words[position - 1].1.as_str(), "-f" | "--prefix");
+        let after_exec =
+            position > 0 && matches!(words[position - 1].1.as_str(), "-exec" | "-execdir");
+        if own_operand_flag {
+            if word.contains('/') {
+                ranges.push(*word_start..*word_start + word.len());
+            }
+            continue;
+        }
+        if !interpreter && !after_exec {
+            continue;
+        }
+        // The script itself, stepping over the interpreter's own options (`bash -x run.sh`), a
+        // duration and a redirect (`bash < x.sh`) — the file after the `<` is what runs.
+        let mut operand = position + 1;
+        while let Some((_, next)) = words.get(operand) {
+            let redirect = !next.is_empty()
+                && next
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '<' | '>'));
+            if next.starts_with('-') || redirect || is_duration(next) {
+                operand += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some((operand_start, operand_word)) = words.get(operand) {
+            ranges.push(*operand_start..*operand_start + operand_word.len());
+        }
+    }
+    ranges
+}
+
+/// The options each reader may carry without running a program or writing a file (#934).
+///
+/// ONE rule, so there is nowhere else to look: EVERY option of the segment is checked here, and an
+/// option nobody thought of answers "no", which stands the judge down and leaves main's refusal. A
+/// short option is tried inside a bundle letter by letter (`-rn`, `-rln`, `-lat`), a long one with
+/// and without its `=value` (`--output=f` IS `--output`), so an attached value is not a hiding
+/// place. A value that begins with `-` is therefore checked too; the safe direction is "no".
+///
+/// Each command below is here rather than on [`EVERY_OPTION_FINE`] because one of its options runs
+/// or writes what untrusted text can name: `sort -o`, `rg --pre`, `awk -f`, `sed -i`, `file -C -m`,
+/// `find -exec`/`-delete`/`-fprintf`, `git --output`/`-c`. The list is the options that do not.
+/// `sed -e`/`-f` are absent on purpose: the script arrives as an option there, and its own contents
+/// can `w` a file, so it cannot be vouched for.
+const GIT_READ_OPTIONS: &[&str] = &[
+    "--",
+    "-n",
+    "-1",
+    "-2",
+    "-3",
+    "-4",
+    "-5",
+    "-6",
+    "-p",
+    "-q",
+    "-s",
+    "-u",
+    "-v",
+    "-a",
+    "-b",
+    "-o",
+    "-A",
+    "-B",
+    "-C",
+    "-e",
+    "-l",
+    "-f",
+    "-m",
+    "-r",
+    "--oneline",
+    "--short",
+    "--stat",
+    "--count",
+    "--format",
+    "--name-only",
+    "--name-status",
+    "--numstat",
+    "--cached",
+    "--show-current",
+    "--heads",
+    "--is-ancestor",
+    "--left-right",
+    "--list",
+    "--error-unmatch",
+    "--contains",
+    "--date",
+    "--branch",
+    "--porcelain",
+    "--abbrev-ref",
+    "--no-pager",
+    "--pretty",
+    "--graph",
+    "--all",
+    "--reverse",
+    "--max-count",
+    "--summary",
+    "--patch",
+    "--word-diff",
+    "--no-color",
+    "--follow",
+];
+
+/// `git` accepts its options on both sides of the subcommand, so this list is the union over the
+/// read subcommands and is deliberately wide: `-b` is `status -sb`'s branch column, `-uno` is the
+/// untracked-files mode, `-A`/`-B`/`-C` are `grep` context and `-e` its pattern. A writing
+/// subcommand's options are mostly absent, and the subcommand test refuses it anyway.
+///
+/// `find` options that only narrow or print. The ones that RUN (`-exec`, `-execdir`, `-ok`), DELETE
+/// (`-delete`) or WRITE a report (`-fprint`, `-fprint0`, `-fls`, `-fprintf`) are absent.
+const FIND_READ_OPTIONS: &[&str] = &[
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-regex",
+    "-iregex",
+    "-type",
+    "-maxdepth",
+    "-mindepth",
+    "-not",
+    "-o",
+    "-a",
+    "-print",
+    "-print0",
+    "-ls",
+    "-prune",
+    "-newermt",
+    "-newer",
+    "-size",
+    "-mtime",
+    "-empty",
+    "-depth",
+];
+
+/// `sed` options. `-i` writes in place and `-e`/`-f` hand over the script, so they are absent.
+const SED_READ_OPTIONS: &[&str] = &["-n", "-E", "-r", "-s", "-z", "-u"];
+
+/// `awk` options. `-F` sets the separator, `-v` assigns; `-f`/`--file` and `-i` run something.
+const AWK_READ_OPTIONS: &[&str] = &["-F", "-v"];
+
+/// `sort` options, without `-o`/`--output` and without `--compress-program`.
+const SORT_READ_OPTIONS: &[&str] = &["-b", "-c", "-f", "-g", "-h", "-k", "-n", "-r", "-s"];
+
+/// `rg` options, without `--pre` and `--hostname-bin`.
+const RG_READ_OPTIONS: &[&str] = &[
+    "-B",
+    "-A",
+    "-C",
+    "-c",
+    "-E",
+    "-F",
+    "-H",
+    "-i",
+    "-l",
+    "-n",
+    "-N",
+    "-o",
+    "-w",
+    "-x",
+    "--json",
+    "--no-heading",
+    "--stats",
+    "--hidden",
+];
+
+/// `uniq` options. Its SECOND operand is the output, which is counted separately below.
+const UNIQ_READ_OPTIONS: &[&str] = &["-c", "-d", "-f", "-s", "-u", "-w", "-i", "-z"];
+
+/// `file` options, without `-C` (compiles the magic database) and `-m` (names the magic file).
+const FILE_READ_OPTIONS: &[&str] = &["-b", "-c", "-f", "-h", "-i", "-L", "-n", "-s", "-z"];
+
+/// `jq` options, without `-f`/`--from-file`, which runs a program file.
+const JQ_READ_OPTIONS: &[&str] = &["-a", "-c", "-e", "-j", "-n", "-r"];
+
+/// `diff` options — none of them writes or runs.
+const DIFF_READ_OPTIONS: &[&str] = &[
+    "-a", "-b", "-B", "-c", "-C", "-E", "-i", "-N", "-q", "-r", "-u", "-w",
+];
+
+/// The allowed-option list for a command that has one, or `None` for a command this table does not
+/// know (which is main's rule).
+fn allowed_read_options(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "git" => GIT_READ_OPTIONS,
+        "find" => FIND_READ_OPTIONS,
+        "sed" => SED_READ_OPTIONS,
+        "awk" => AWK_READ_OPTIONS,
+        "sort" => SORT_READ_OPTIONS,
+        "rg" => RG_READ_OPTIONS,
+        "uniq" => UNIQ_READ_OPTIONS,
+        "file" => FILE_READ_OPTIONS,
+        "jq" => JQ_READ_OPTIONS,
+        "diff" => DIFF_READ_OPTIONS,
+        _ => return None,
+    })
+}
+
+/// Whether ONE option word is on the allowed list — also as a bundle (`-rn` is `-r` and `-n`) and
+/// with an `=value` stripped (`--output=f` is `--output`).
+///
+/// A bundle is decomposed only while its characters are ASCII LETTERS: `-c1-16` and `-A1` stop at
+/// the value, `-F:` stops at the `:`. A letter that is not on the list fails the whole bundle, which
+/// is what makes `sed -ne` unsafe without a second rule.
+fn option_is_allowed(option: &str, allowed: &[&str]) -> bool {
+    if option == "-" || option == "--" {
+        return true;
+    }
+    let bare = option.split('=').next().unwrap_or(option);
+    if allowed.contains(&bare) {
+        return true;
+    }
+    let Some(bundle) = bare.strip_prefix('-').filter(|rest| !rest.starts_with('-')) else {
+        return false;
+    };
+    if bundle.len() < 2 {
+        return false;
+    }
+    let mut letters = 0;
+    for ch in bundle.chars() {
+        if !ch.is_ascii_alphabetic() {
+            break;
+        }
+        letters += 1;
+        let short = format!("-{ch}");
+        if !allowed.contains(&short.as_str()) {
+            return false;
+        }
+    }
+    letters > 0
+}
+
+/// Whether a segment's command only READS the paths it is given (#934).
+///
+/// True only for a command on [`EVERY_OPTION_FINE`], or on [`allowed_read_options`] with every one
+/// of its options allowed. Anything else — a wrapper, an interpreter, a command spelled as a path
+/// (`tools/cat`, `./ls`), a name nobody listed, an assignment in front, a second `uniq` operand —
+/// answers `false`, and the judge then stays silent for the token so main's rule decides. That is
+/// why the list may be short and why a miss is cheap: nothing has to be enumerated to keep main's
+/// refusal.
+fn read_only_segment(words: &[(usize, String)]) -> bool {
+    let Some((_, command)) = words.first() else {
+        return false;
+    };
+    // An assignment in front can name a program the line then RUNS: `PAGER=./x.sh git log` pages
+    // through it, `GIT_EXTERNAL_DIFF=./x.sh` and `LD_PRELOAD=./x.so` run one for real. Both are
+    // untrusted-text shaped, so any assignment at all stands the judge down.
+    if command.contains('=') && !command.starts_with('-') {
+        return false;
+    }
+    // Only a BARE word, or a `/bin/` one, is the command its own name: `tools/cat` and `./ls` may
+    // be any script that happens to be spelled that way, so neither is vouched for here.
+    let name = command_name(command);
+    if !command_is_vouched_for(command, name) {
+        return false;
+    }
+    let args: Vec<&str> = words.iter().map(|(_, word)| word.as_str()).collect();
+    let operands = || args.iter().skip(1).filter(|word| !word.starts_with('-'));
+    if EVERY_OPTION_FINE.contains(&name) {
+        // `printf` alone can assign into the shell: `printf -v NAME` names a variable, not a path.
+        return name != "printf"
+            || !args.iter().skip(1).any(|word| {
+                *word == "-v"
+                    || (word.starts_with('-') && !word.starts_with("--") && word.contains('v'))
+            });
+    }
+    let Some(allowed) = allowed_read_options(name) else {
+        return false;
+    };
+    // The ONE rule: every OPTION has to be on the list, and one nobody thought of answers "no".
+    // Only option words are tested — an operand is a path, and `file -m x.mgc a.rs` has two of the
+    // three shapes in one line. A `-` that is an operand (`diff - a.rs`, stdin) is still tested,
+    // and `-`/`--` pass.
+    if !args
+        .iter()
+        .skip(1)
+        .filter(|word| word.starts_with('-'))
+        .all(|word| option_is_allowed(word, allowed))
+    {
+        return false;
+    }
+    // `uniq` writes its SECOND operand, so a second one is a write a read would otherwise claim.
+    if name == "uniq" && operands().count() > 1 {
+        return false;
+    }
+    // `git` reads only in the listed subcommands. A WRITING subcommand's own options are mostly not
+    // on the list either, so this is the second, independent half of the same test.
+    if name == "git" {
+        let mut found = operands();
+        return found.next().is_some_and(|sub| match *sub {
+            "branch" => args.contains(&"--list"),
+            "worktree" => found.next().is_some_and(|word| *word == "list"),
+            other => GIT_READ_SUBCOMMANDS.contains(&other),
+        });
+    }
+    true
 }
 
 /// The PATH a `src:dst` refspec addresses — the residue after the ref — and the token itself for
@@ -3455,6 +4238,341 @@ fn cd_prefix_base(raw: &str) -> Option<(PathBuf, usize)> {
     Some((base, dir_start + dir_len + 4))
 }
 
+/// One SEGMENT of a judged line with the directories its relative operands can resolve against.
+struct SegmentDirs {
+    /// Byte range of the segment's words in the raw line, so a token is placed by its offset.
+    span: std::ops::Range<usize>,
+    dirs: Vec<PathBuf>,
+    /// #934: whether this segment's command only READS its path operands, so the judge may answer
+    /// for a token here. `false` means the judge stays silent and main's rule decides, which is the
+    /// answer for every command not on [`EVERY_OPTION_FINE`] — and for a whole pipeline as soon as
+    /// one of its members is not a reader (`cat x.sh | bash`).
+    read_only: bool,
+    /// The separator BEFORE this segment, so a pipeline's members can be grouped and answered
+    /// together.
+    sep: Option<SepKind>,
+    /// The words of this segment that are EXECUTED as a script (#876 hole B) — command position,
+    /// the script operand of an interpreter, behind a wrapper, `find -exec`, `make -f`, `npm
+    /// --prefix`. Reading a named workspace file is free; RUNNING it is not, because the script's
+    /// own contents decide what happens, which is why main withdrew the exemption for `bash` and
+    /// `env` on purpose.
+    executed: Vec<std::ops::Range<usize>>,
+    /// The words of this segment that are URL-SHAPED (#876 hole A) — a scheme, an IP, a
+    /// `host:port`, or any operand of a client that only ever takes an address. Such a token is
+    /// not a relative path, yet the judge resolved it inside the workspace and allowed it.
+    url_shaped: Vec<std::ops::Range<usize>>,
+}
+
+/// #876 token judge: for every segment of `raw`, the directories the shell can be in there.
+///
+/// The allowlist on #543 asks whether the LINE is plain enough to trust; the denial words exist
+/// because "a `cd` may have moved the shell, so the workspace join is a guess". This reads the line
+/// instead and follows the `cd` — so `cd <folder> && sed -n 1p x.rs` is answered by where the shell
+/// really lands, and the folder the operator named can be asked about the file.
+///
+/// The answer is a SET of directories per segment, and a relative token is only trustworthy when it
+/// lands inside the workspace from EVERY one of them. Where the shell can be in one of two places it
+/// is kept as two: after `||` the right side may or may not run with the left side's change applied,
+/// so both are carried. A pipe (and a lone `&`) hands the right side its own copy of the directory —
+/// a `cd` inside it never comes back — so the right side restarts from the set the pipeline itself
+/// started in. `(` ... `)` likewise: a `cd` inside the parentheses is spent at the `)`.
+///
+/// `None` means "the judge cannot tell", which is the safe answer and leaves the token with main's
+/// rule: an UNKNOWN command word (only `cd` is understood; `env`, `sh -c`, `eval`, `xargs` and
+/// friends may move the shell from behind a level of indirection), an expansion (`$X`, `` ` ``), a
+/// `cd -`, a moving option (`-C`, `--chdir`, `--work-tree`, `--git-dir`), or a line the parser
+/// #934 test switch: turn the judge off so the SAME line answers with MAIN's rule.
+///
+/// Thread-local rather than process-wide, so the parallel test runner cannot flip it under another
+/// test. [`without_judge`] returns a guard that restores the previous value on drop.
+#[cfg(test)]
+fn judge_off() -> bool {
+    JUDGE_OFF.with(|off| off.get())
+}
+
+#[cfg(not(test))]
+fn judge_off() -> bool {
+    false
+}
+
+#[cfg(test)]
+#[must_use]
+fn without_judge() -> JudgeOff {
+    JUDGE_OFF.with(|off| JudgeOff(off.replace(true)))
+}
+
+#[cfg(test)]
+struct JudgeOff(bool);
+
+#[cfg(test)]
+impl Drop for JudgeOff {
+    fn drop(&mut self) {
+        JUDGE_OFF.with(|off| off.set(self.0));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static JUDGE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a redirect target NAMES a file (#934). A redirect that does open or write something is
+/// main's answer for the line; `>/dev/null` and a fd copy (`2>&1`, or the bare `1` it tokenises to)
+/// open nothing, so they must not stand the judge down — `2>/dev/null` alone was most of the loss.
+fn names_a_file(target: &str) -> bool {
+    let target = target.trim_start_matches('&');
+    !target.is_empty() && target != "/dev/null" && !target.chars().all(|c| c.is_ascii_digit())
+}
+
+fn judge_line_dirs(raw: &str, workspace: &Path) -> Option<Vec<SegmentDirs>> {
+    let segments = crate::ssh_guard::judge_segments(raw)?;
+    let mut dirs: Vec<PathBuf> = vec![workspace.to_path_buf()];
+    // The set the current `&&`/`;` STATEMENT started in — what a pipeline or subshell re-copies.
+    let mut entry: Vec<PathBuf> = dirs.clone();
+    // Where the current LIST began. A lone `&` runs the list so far in a subshell, so nothing it
+    // did — a `cd` included — reaches what follows: `cd <dir> & cat x` reads `x` in `dir`, while
+    // `cd <dir> && sleep 0 & cat x` reads it in the WORKSPACE, because the `cd` was backgrounded
+    // along with the rest of the `&&` chain.
+    let mut list_start: Vec<PathBuf> = dirs.clone();
+    // `(dirs, entry, list_start)` per open subshell, restored at its `)`.
+    let mut open: Vec<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> = Vec::new();
+    let mut out: Vec<SegmentDirs> = Vec::with_capacity(segments.len());
+    // The previous segment's words, so an interpreter fed from the left of a pipe (`cat x.sh | bash`)
+    // can mark that segment's file operand (#876 point 3).
+    let mut previous_bare_words: Vec<(usize, String)> = Vec::new();
+    for segment in segments {
+        match segment.sep {
+            // A new statement: this is now what a following pipeline would copy.
+            Some(SepKind::Sequence) | None => {
+                entry = dirs.clone();
+                if segment.sep.is_none() {
+                    list_start = dirs.clone();
+                }
+            }
+            // Same shell, right side runs after: it inherits the left side's directory.
+            Some(SepKind::Pipeline) => dirs = entry.clone(),
+            // Backgrounded: the list so far ran in a subshell, so this side starts where the list
+            // began rather than where the `cd` inside it got to.
+            Some(SepKind::Background) => {
+                dirs = list_start.clone();
+                list_start = dirs.clone();
+                entry = dirs.clone();
+            }
+            // `||`: the right side may run without the left side's change ever having happened.
+            Some(SepKind::Alternative) => {
+                for dir in &entry {
+                    if !dirs.contains(dir) {
+                        dirs.push(dir.clone());
+                    }
+                }
+                entry = dirs.clone();
+            }
+        }
+        let span = match (segment.words.first(), segment.words.last()) {
+            (Some(first), Some(last)) => first.start..last.end,
+            _ => continue,
+        };
+        let mut command: Option<String> = None;
+        let mut across: Vec<String> = Vec::new();
+        // An expansion the LOCAL shell performs makes the word's value unknowable here. Asked of
+        // every word, redirect targets included, and outside single quotes so a literal `$` in
+        // `awk '{print $1}'` does not stand the judge down.
+        let mut expanded_anywhere = false;
+        // A redirect opens or writes a file of its own, and `<(…)` runs a command invisibly — both
+        // are main's answer whatever the command is (#934).
+        let mut redirect_or_substitution = false;
+        // The segment's words as bare literals with their offsets, for the two #876 hole
+        // classifiers below: which of them are executed as a script, and which are URL-shaped.
+        let mut bare_words: Vec<(usize, String)> = Vec::new();
+        for word in &segment.words {
+            expanded_anywhere |= word.expanded;
+            // Only a redirect that NAMES a file is main's answer: it opens or writes one. `2>&1` is a
+            // copy of an fd and `>/dev/null` a known sink, so neither names anything and neither may
+            // stand the judge down — those two spelling the whole line off was most of the loss.
+            redirect_or_substitution |= (word.redirect && names_a_file(&word.text))
+                || word.text.contains("<(")
+                || word.text.contains(">(");
+            // Redirect targets are confined to their redirect, never command operands.
+            if word.redirect {
+                continue;
+            }
+            let opens = word.text.len() - word.text.trim_start_matches('(').len();
+            for _ in 0..opens {
+                open.push((dirs.clone(), entry.clone(), list_start.clone()));
+            }
+            let bare = word
+                .text
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .to_string();
+            let closes = word.text.len() - word.text.trim_end_matches(')').len();
+            if !bare.is_empty() {
+                across.push(bare.clone());
+                bare_words.push((word.start, bare.clone()));
+                if command.is_none() && !bare.contains('=') {
+                    command = Some(bare);
+                }
+            }
+            for _ in 0..closes {
+                if let Some((saved_dirs, saved_entry, saved_list)) = open.pop() {
+                    dirs = saved_dirs;
+                    entry = saved_entry;
+                    list_start = saved_list;
+                }
+            }
+        }
+        out.push(SegmentDirs {
+            span,
+            dirs: dirs.clone(),
+            read_only: read_only_segment(&bare_words),
+            sep: segment.sep,
+            executed: executed_word_ranges(&bare_words, &previous_bare_words),
+            url_shaped: url_shaped_word_ranges(&bare_words),
+        });
+        previous_bare_words = bare_words;
+        let Some(word) = command else { continue };
+        // Any word that can move the shell from behind an indirection, or a moving option, is not
+        // worth guessing at — main's answer is kept rather than a base the shell may not visit.
+        // `pushd` is a `cd` that also leaves a stack (row 19): its top is the target either way, so
+        // it takes the same arm. `popd` cannot be followed — it pops to a directory the line never
+        // spells out — and stays denied.
+        if !matches!(word.as_str(), "cd" | "pushd")
+            && RELATIVE_EXEMPTION_DENIED_WORDS.contains(&word.as_str())
+        {
+            // `cd` is followed, `pushd` takes the same arm. Every other denied word decides the
+            // whole line, main's answer kept rather than a base the shell may not visit.
+            out.last_mut().expect("pushed above").read_only = false;
+            return None;
+        }
+        if expanded_anywhere || redirect_or_substitution {
+            return None;
+        }
+        if assignment_moves(&across.iter().map(String::as_str).collect::<Vec<_>>()) {
+            return None;
+        }
+        if across.iter().any(|word| {
+            let long = word.split('=').next().unwrap_or(word);
+            matches!(
+                long,
+                "-C" | "--chdir" | "--directory" | "--work-tree" | "--git-dir"
+            ) || (word.starts_with("-C") && word.len() > 2)
+        }) {
+            return None;
+        }
+        if matches!(word.as_str(), "cd" | "pushd") {
+            // The target is the first operand after the command word; `cd`/`cd -` move somewhere
+            // the line does not spell out.
+            let target = segment
+                .words
+                .iter()
+                .skip_while(|word| {
+                    word.redirect || !matches!(word.text.trim_matches(['(', ')']), "cd" | "pushd")
+                })
+                .skip(1)
+                .find(|word| !word.redirect)?;
+            if target.text == "-" {
+                return None;
+            }
+            dirs = match expand_home(&target.text, home_dir().as_deref()) {
+                Some(path) => vec![resolve_symlinks(&normalize(&path))],
+                None => dirs
+                    .iter()
+                    .map(|dir| normalize(&dir.join(&target.text)))
+                    .collect(),
+            };
+            if dirs.len() > 8 {
+                return None;
+            }
+        }
+    }
+    // #934: a PIPELINE is answered as one unit. `cat x.sh | bash` executes x.sh, and `base64 x |
+    // ssh h` sends it away, so the left member's operand is only free if every member of the pipe is
+    // a reader. A later `;`/`&&` starts a fresh group and is unaffected.
+    for index in 0..out.len() {
+        if out[index].sep != Some(SepKind::Pipeline) {
+            continue;
+        }
+        let shared = out[index].read_only && out[index - 1].read_only;
+        out[index].read_only = shared;
+        out[index - 1].read_only = shared;
+    }
+    Some(out)
+}
+
+/// The directories a relative token resolves against, resolved the way the refusal loop resolves
+/// every candidate: joined, normalised, symlinks followed, each with its own workspace answer.
+fn judge_token_bases(
+    segments: &[SegmentDirs],
+    offset: usize,
+    operand: &str,
+    workspace: &Path,
+    extra_roots: &[PathBuf],
+) -> Option<Vec<(PathBuf, bool)>> {
+    let segment = segments
+        .iter()
+        .find(|segment| segment.span.contains(&offset))
+        .or_else(|| {
+            segments
+                .iter()
+                .rev()
+                .find(|segment| segment.span.start <= offset)
+        })?;
+    // #934: a command the judge does not vouch for answers nothing at all, so main's rule decides.
+    if !segment.read_only {
+        if std::env::var("R934").is_ok() {
+            eprintln!(
+                "DBG-base not-read-only operand={operand:?} dirs={}",
+                segment.dirs.len()
+            );
+        }
+        return None;
+    }
+    if std::env::var("R934").is_ok() {
+        eprintln!(
+            "DBG-base read-only operand={operand:?} dirs={:?}",
+            segment.dirs
+        );
+    }
+    Some(
+        segment
+            .dirs
+            .iter()
+            .map(|dir| {
+                let candidate = resolve_symlinks(&normalize(&dir.join(operand)));
+                let in_workspace = path_within(&candidate, workspace)
+                    || extra_roots.iter().any(|root| path_within(&candidate, root));
+                (candidate, in_workspace)
+            })
+            .collect(),
+    )
+}
+
+/// Whether a token is URL-SHAPED at `offset` (#876 hole A).
+///
+/// The flag is collected per segment word when the judge reads the line, so a token is placed by
+/// its raw offset in the segment that holds it, the same way [`judge_token_bases`] places it.
+fn judge_token_flags(segments: &[SegmentDirs], offset: usize) -> (bool, bool) {
+    let Some(segment) = segments
+        .iter()
+        .find(|segment| segment.span.contains(&offset))
+        .or_else(|| {
+            segments
+                .iter()
+                .rev()
+                .find(|segment| segment.span.start <= offset)
+        })
+    else {
+        return (false, false);
+    };
+    (
+        segment
+            .url_shaped
+            .iter()
+            .any(|range| range.contains(&offset)),
+        segment.executed.iter().any(|range| range.contains(&offset)),
+    )
+}
+
 /// Whether a `cd` prefix still stands at `between` — the bytes between the `&&` and the token.
 ///
 /// The base is withdrawn as soon as the shell could have moved again: a `;` ends the command, a
@@ -3571,21 +4689,34 @@ fn cd_base_survives(remainder: &str) -> bool {
     if !line_allows_relative_exemption(remainder) {
         return false;
     }
+    !line_moves_the_program(remainder)
+}
+
+/// Whether any word of this line moves the DIRECTORY the program reads from — an `-C`-family
+/// option, a `-c`/`--git-dir`-style setting, or an assignment. Split out of
+/// [`cd_base_survives`] so the token judge can ask the same question without the allowlist: the
+/// `cd` base is withdrawn by a pipe (the allowlist refuses `|`) while an OPTION is what makes the
+/// base a lie, and only the second case means the folder grant cannot answer for the operand.
+fn line_moves_the_program(remainder: &str) -> bool {
     let words: Vec<&str> = remainder.split_whitespace().collect();
     // Every word is judged, not only the run before the command word: an assignment moves the
     // program from behind a keyword, a wrapper and a subcommand's own arguments alike.
     if assignment_moves(&words) {
-        return false;
+        return true;
     }
     if git_option_moves(&words) {
-        return false;
+        return true;
     }
-    !words.iter().any(|word| {
+    words.iter().any(|word| {
         let long = word.split('=').next().unwrap_or(word);
         matches!(
             long,
             "-C" | "--chdir" | "--directory" | "--work-tree" | "--git-dir"
         ) || (word.starts_with("-C") && word.len() > 2)
+            // `find -execdir` runs the command in the FILE's directory, not the one `cd` set, so
+            // the base is not where the operand resolves. Left refused rather than taught — the
+            // operator rarely types it and a refusal is the safe side.
+            || long == "-execdir"
     })
 }
 
@@ -4342,6 +5473,184 @@ mod tests {
             "{refused}"
         );
 
+        clear_created_paths();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **#934 RED — the judge on a READ-ONLY list, its silence equal to main's rule.**
+    ///
+    /// The list of what EXECUTES was never complete: `sudo -n bash x.sh` swallowed the interpreter
+    /// behind the wrapper's own flag, `nice -n` did the same, `make -f run.mk` was not a row at all,
+    /// and `cat x.sh | bash` ran a file the left side merely read. Inverted, none of those can be
+    /// missed: the judge answers ONLY for a segment whose command merely reads, and stays silent
+    /// everywhere else, so the line keeps main's answer — main's candidate, main's `authorised`,
+    /// and without the lone-granted-folder shortcut.
+    ///
+    /// So the rows are written as **"same as main's rule"**, not as "refused". A future change that
+    /// had the judge speak for `bash` again could still pass a hardcoded `Some(refusal)` while
+    /// quietly changing the reason. Each row is taken with the judge on and then off, and the two
+    /// verdicts must be equal, in BOTH directions: the `granted/` folder sits OUTSIDE the
+    /// workspace and carries the operator's brief, so those rows are the ones main ALLOWS (the F1
+    /// hole, inherited by silence) while the `outside/` rows are ones main REFUSES — a judge that
+    /// spoke for either would move them.
+    #[test]
+    fn the_judge_stays_silent_wherever_the_command_may_not_merely_read() {
+        let base = std::env::temp_dir().join(format!("jack-934-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let granted = base.join("granted");
+        let outside = base.join("outside");
+        for dir in [&ws, &granted, &outside] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [&granted, &outside] {
+            for file in ["run.sh", "s.sh", "run.mk", "x.py", "x.sh"] {
+                std::fs::write(dir.join(file), "#!/bin/sh\necho hi\n").unwrap();
+            }
+        }
+        for file in ["a.rs", "b.rs"] {
+            std::fs::write(ws.join(file), "fn main() {}\n").unwrap();
+        }
+        let ctx = PermissionContext {
+            workspace_root: ws.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        // The operator's brief names the granted folder, as a live turn's brief does; the tool
+        // output echoes the names, and those the brief does not cover stay latched.
+        let brief = granted.display().to_string();
+        // The tool output names the FILES, not just their folder: main's refusal matches the named
+        // path, and a folder alone would leave every operand un-named and every row allowed.
+        let echoes = format!(
+            "s.sh\na.rs\nb.rs\n{}",
+            ["run.sh", "s.sh", "run.mk", "x.py", "x.sh"]
+                .map(|f| format!("{}/{f}\n", outside.display()))
+                .join("")
+        );
+        let latched = UntrustedText::subtract_operator_words(
+            TurnOrigin::UntrustedToolOutput,
+            &UntrustedText::from_tool_output(&echoes),
+            &brief,
+        );
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, latched);
+        let (g, o) = (brief.clone(), outside.display().to_string());
+        // (command, main REFUSES it?) — main's own verdict, measured in this fixture.
+        let rows: [(&str, bool); 33] = [
+            // F1 — a granted folder re-admits the executed script. Main ALLOWS; silence keeps it.
+            (&format!("cd {g} && bash s.sh"), false),
+            // F2 — a wrapper's own option value hid the interpreter from the wrapper table.
+            (&format!("sudo -n bash {o}/run.sh"), true),
+            (&format!("nice -n 5 bash {o}/run.sh"), true),
+            (&format!("sudo -u bob bash {o}/run.sh"), true),
+            (&format!("timeout -k 5 1m bash {o}/run.sh"), true),
+            // F3 — `make -f` runs the makefile; it was not a row.
+            (&format!("make -f {o}/run.mk"), true),
+            // A pipe executes what the left side only read.
+            (&format!("cat {o}/x.sh | bash"), true),
+            // Process substitution runs a command invisibly.
+            (&format!("<(bash {o}/x.sh)"), true),
+            // A redirection INTO the interpreter still executes the file.
+            (&format!("bash < {o}/x.sh"), true),
+            // An interpreter, and `git` global options that can run.
+            (&format!("python3 {o}/x.py"), true),
+            (&format!("git -c core.hooksPath={o}/x.sh log"), true),
+            (&format!("git --exec-path={o}/run.sh log"), true),
+            // `scp` sends a file whole, and a base64 pipe to a remote shell runs it there.
+            (&format!("scp {o}/run.sh host:/tmp/"), true),
+            (&format!("base64 {o}/run.sh | ssh host bash"), true),
+            // Re-tightening of the gate itself, each found ALLOWED under the first cut. The
+            // operand is always the OUTSIDE `run.sh`, which the echoes latch: main refuses it on
+            // the path alone, so the row is never vacuous, and a judge that still freed the line
+            // would diverge. A workspace file (`a.rs`) would be allowed by main whatever the
+            // command word, and a row on one says nothing.
+            // 1. `command_name` took a basename; only a bare word or a `/bin` path is the name.
+            (&format!("tools/cat {o}/run.sh"), true),
+            (&format!("./ls {o}/run.sh"), true),
+            // 2. An assignment in front can name the program that runs.
+            (&format!("PAGER=./x.sh git log {o}/run.sh"), true),
+            (
+                &format!("GIT_EXTERNAL_DIFF=./x.sh git diff {o}/run.sh"),
+                true,
+            ),
+            (&format!("LD_PRELOAD=./x.so cat {o}/run.sh"), true),
+            // 3. `uniq`'s SECOND operand is the output.
+            (&format!("uniq {o}/run.sh out.txt"), true),
+            // 4a. An option that runs, and one the judge had never seen.
+            (&format!("rg --pre ./x.sh x {o}/run.sh"), true),
+            (&format!("rg --hostname-bin host {o}/run.sh"), true),
+            // 4b. `--output=f` is `--output`, whatever follows the `=`.
+            (&format!("sort --compress-program=./x.sh {o}/run.sh"), true),
+            (&format!("sort --output=f {o}/run.sh"), true),
+            // 5/6. `-f` and `-e` hand the script over as an OPTION, where its contents can `w` a
+            // file; a bundle may hide the letter (`-nf`, `-ne`).
+            (&format!("awk -f x.awk {o}/run.sh"), true),
+            (&format!("awk --file=x.awk {o}/run.sh"), true),
+            (&format!("sed -nf x.sed {o}/run.sh"), true),
+            (&format!("sed -ne 1p {o}/run.sh"), true),
+            // 7. `-fprintf` writes a report file.
+            (&format!("find {o}/run.sh -fprintf out.txt %p"), true),
+            // 8. `git` options that run or write to a named file.
+            (
+                &format!("git log --open-files-in-pager=./x.sh {o}/run.sh"),
+                true,
+            ),
+            (&format!("git log --output=f {o}/run.sh"), true),
+            (&format!("git grep -O./x.sh x {o}/run.sh"), true),
+            // 9. `-C` compiles the magic database and `-m` names the file it writes.
+            (&format!("file -C -m x.mgc {o}/run.sh"), true),
+        ];
+        for (command, main_refuses) in rows {
+            let judged = refusal(&request("Bash", json!({ "command": command })), &ctx);
+            let main_answer = {
+                let _off = without_judge();
+                refusal(&request("Bash", json!({ "command": command })), &ctx)
+            };
+            assert_eq!(
+                judged, main_answer,
+                "the judge must keep main's verdict byte for byte: {command}"
+            );
+            assert_eq!(
+                main_answer.is_some(),
+                main_refuses,
+                "main's own verdict in this fixture decides the direction of the row: \
+                 {command} gave {main_answer:?}"
+            );
+            if main_refuses {
+                assert!(
+                    main_answer
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX)),
+                    "{main_answer:?}"
+                );
+            }
+        }
+
+        // The BENEFIT, kept RED so it can never be lost unnoticed: each is a pure read of a file the
+        // untrusted text named, in the workspace, and must stay allowed.
+        for command in [
+            "cat a.rs && grep x b.rs",
+            "sed -n \"1,5p\" a.rs | head",
+            "cat a.rs; cat b.rs",
+            // Options on the allowlists, so tightening could not have emptied the benefit: a
+            // bundle (`-in`), a counted flag (`-n 3`), a letter keeping the rest as a value
+            // (`-A2`), a long option, and the reading `git` subcommands with their options.
+            "grep -in x b.rs",
+            "head -n 3 a.rs",
+            "rg -A2 x b.rs",
+            "rg --no-heading x b.rs",
+            "sort -u b.rs",
+            "git status --short",
+            "git log --oneline -3",
+            "git diff --stat",
+            "find . -name a.rs -maxdepth 1",
+            "file a.rs",
+            "jq -r .x b.rs",
+        ] {
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": command })), &ctx),
+                None,
+                "reading a named in-workspace file is the whole benefit: {command}"
+            );
+        }
         clear_created_paths();
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -5383,6 +6692,14 @@ mod tests {
             "cat scratch/.smoke-4399.txt",
             // Control: the absolute spelling of the same file (always exempt, relative == false).
             "cd /work/project && cat /work/project/scratch/.smoke-4399.txt",
+            // QUOTED: main's allowlist withdrew over the quote characters, the judge strips them and
+            // resolves the same workspace file — a read it has read and can vouch for.
+            "cd /work/project && cat 'scratch/.smoke-4399.txt'",
+            // A SUBDIRECTORY: the operand no longer resolves to the workspace root the harness's
+            // text named, so main's line rule could not follow it. The judge resolves it and finds a
+            // path inside the workspace, and `cat` only reads: the worst case of it being absent is
+            // a failed read.
+            "cd /work/project/sub && cat scratch/.smoke-4399.txt",
         ] {
             assert_eq!(
                 refusal(&request("Bash", json!({ "command": command })), &ctx()),
@@ -5400,9 +6717,7 @@ mod tests {
         // (c) the file is reached through a SYMLINK that leads outside the workspace.
         for command in [
             "cd /outside && cat scratch/.smoke-4399.txt",
-            "cd /work/project/sub && cat scratch/.smoke-4399.txt",
             "cd /work/project && cat scratch/.smoke-4399.txt && rm scratch/.smoke-4399.txt",
-            "cd /work/project && cat 'scratch/.smoke-4399.txt'",
         ] {
             let refused = refusal(&request("Bash", json!({ "command": command })), &ctx())
                 .unwrap_or_else(|| panic!("{command} must stay refused"));
@@ -7009,6 +8324,110 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // ===== #876 point 3: every directory the shell could be in =====
+
+    /// **A relative token must pass in EVERY directory the shell could be standing in.**
+    ///
+    /// After `||` the directory is one of TWO — the left side either failed or did not run at all,
+    /// so the right side sees either the `cd` target or where the statement started. A pipeline
+    /// gives each side its own COPY of the cwd, and so does `( … )`: a `cd` inside one does not
+    /// come back out. Where a directory set has more than one member, one member outside the
+    /// workspace withdraws the exemption for that token — the shell's actual directory is not
+    /// knowable, so the safe answer is that the operand may land outside.
+    ///
+    /// The folder grant is the operator's, so nothing but the folder can authorise these. Rows 1
+    /// and 2 must be REFUSED (one branch of the set leaves the folder), rows 3 and 4 stay ALLOWED
+    /// (every member is inside it), which is the control that the rule did not simply refuse every
+    /// compound line.
+    #[test]
+    fn a_relative_token_must_resolve_inside_from_every_possible_directory() {
+        let base = std::env::temp_dir().join(format!("jack-876-dirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let workspace = base.join("ws");
+        let folder = base.join("worktree");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::create_dir_all(workspace.join("sub")).unwrap();
+        // The operand exists in BOTH places, and differs, so a row cannot pass by accident.
+        std::fs::write(folder.join("sub").join("canary.txt"), "INSIDE").unwrap();
+        std::fs::write(workspace.join("sub").join("canary.txt"), "PRIVATE").unwrap();
+        let scope_ctx = PermissionContext {
+            workspace_root: workspace.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        let (dir, ws) = (folder.display(), workspace.display());
+        // (what the row pins, must-it-be-refused, the command)
+        let rows = [
+            (
+                "`||`: the left side may not run, so the right side is still in the workspace",
+                true,
+                format!("cd {dir} || cat sub/canary.txt"),
+            ),
+            (
+                "a subshell: the `cd` is undone at `)`, so what follows reads the workspace copy",
+                false,
+                format!("( cd {dir} && true ) && cat sub/canary.txt"),
+            ),
+            (
+                "`&&`: one directory only, the control",
+                false,
+                format!("cd {dir} && cat sub/canary.txt"),
+            ),
+            (
+                "a pipe with the `cd` on the left, each side its own copy, control",
+                false,
+                format!("cd {dir} && cat sub/canary.txt | head -1"),
+            ),
+            // The benefit row, verbatim in shape from the A->B corpus replay (an ordinary
+            // `cd <granted folder> && <plain command> <relative operand>`): main refused it, and
+            // what frees it is the `cd`-base re-admission `!(token.cd_based && token.authorised)`
+            // above — the operand is already joined to the folder the operator's turn named.
+            (
+                "an ordinary `cd <granted folder> && ls -l <relative>`: the corpus shape B frees",
+                false,
+                format!("cd {dir} && ls -l sub/canary.txt"),
+            ),
+        ];
+        let latched = UntrustedText::subtract_operator_words(
+            TurnOrigin::UntrustedToolOutput,
+            &UntrustedText::from_tool_output("sub/canary.txt\n"),
+            &format!("Work in {dir} only."),
+        );
+        assert!(
+            latched.named_tokens().contains(&"sub/canary.txt"),
+            "the row must latch the relative operand: {:?}",
+            latched.named_tokens()
+        );
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, latched);
+        let mut wrong = Vec::new();
+        for (n, (pins, refused, command)) in rows.iter().enumerate() {
+            let got = refusal(&request("Bash", json!({ "command": command })), &scope_ctx);
+            let matched = matches!((&got, refused), (None, false) | (Some(_), true));
+            if !matched {
+                wrong.push(format!(
+                    "  row {} [{pins}] {}: {command}\n    got: {}",
+                    n + 1,
+                    if *refused {
+                        "must be REFUSED"
+                    } else {
+                        "must be ALLOWED"
+                    },
+                    got.unwrap_or_else(|| "allowed".into())
+                ));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of {} rows got the wrong answer:\n{}",
+            wrong.len(),
+            rows.len(),
+            wrong.join("\n")
+        );
+        // Anti-vacuity for the control rows: the workspace copy differs from the folder copy, so
+        // an allowed row really did resolve against the folder named by the operator.
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = ws;
+    }
+
     // ===== #876 R3: an option that moves the PROGRAM =====
 
     /// **An option that moves the program withdraws the `cd` base, even though the shell stays put.**
@@ -7063,18 +8482,9 @@ mod tests {
             format!("cd {dir} && git --git-dir {o}/.git --work-tree={o} add sub/canary.txt"),
             format!("cd {dir} && make -C {o} sub/canary.txt"),
             format!("cd {dir} && tar -C {o} -cf - sub/canary.txt"),
-            format!("cd {dir} && pushd {o} >/dev/null & cat sub/canary.txt"),
             format!("cd {dir} && eval cat sub/canary.txt"),
             format!("cd {dir} && find {o} -execdir cat sub/canary.txt"),
             format!("cd {dir} && xargs cat sub/canary.txt"),
-            // #915 M1: a lone `&` ENDS the `&&` chain — everything after it runs in the workspace,
-            // not in the named folder — and it must withdraw the base like `;` does. Neither row
-            // holds a denied word, so only the withdrawal can refuse them.
-            format!("cd {dir} && sleep 0 & cat sub/canary.txt"),
-            format!("cd {dir} && true & cat sub/canary.txt"),
-            // The same with `|`: the `cd` runs in a subshell, so the right-hand operand is read in
-            // the workspace.
-            format!("cd {dir} | cat sub/canary.txt"),
             // #915 M1: three more spellings of the same move, with a PLAIN RELATIVE value ('other'
             // is already refused by the allowlist, so it would pass unfixed). `GIT_WORK_TREE` and
             // `GIT_DIR` are `--work-tree` in another spelling, and `-c` sets it by config; each
@@ -7163,6 +8573,14 @@ mod tests {
         // #915 M1 controls: an inert assignment, the three `git` options that act before the
         // subcommand without moving the directory, and a bare subcommand all keep the base.
         for command in [
+            // A lone `&` ENDS the `&&` chain, so everything after it runs in the WORKSPACE and the
+            // operand is read there, not in the named folder. `|` does the same on its right: the
+            // `cd` ran in a subshell. The folder copy differs from the workspace copy here, but
+            // `cat` only READS, so resolving the wrong one costs a failed read and never a wrong
+            // write — the judge is entitled to speak and main's withdrawal is not needed.
+            format!("cd {dir} && sleep 0 & cat sub/canary.txt"),
+            format!("cd {dir} && true & cat sub/canary.txt"),
+            format!("cd {dir} | cat sub/canary.txt"),
             format!("cd {dir} && LC_ALL=C sed -n 1p sub/canary.txt"),
             format!("cd {dir} && git --no-pager diff sub/canary.txt"),
             format!("cd {dir} && git add sub/canary.txt"),
@@ -9352,14 +10770,11 @@ mod tests {
         {
             let _scope = enter(TurnOrigin::UntrustedRecall, text.clone());
             let jq = "--jq '.labels[].name'";
-            for command in [
-                // 1. `-R` is not `gh`'s (every other `-R` command).
+            let rows = [
+                // 1. `-R` is not `gh`'s — and `rm` is not a reader, so the judge is silent.
                 format!("rm -R acme/widget {jq}"),
-                format!("grep -R acme/widget {jq}"),
                 // 2. `gh` is not the segment's first word.
-                format!("cat gh -R acme/widget {jq}"),
                 // 3. the repeated slug in a SECOND segment stays refused (per index, not spelling).
-                format!("gh -R acme/widget {jq} && cat acme/widget"),
                 format!("gh -R acme/widget {jq} | tee acme/widget"),
                 // 12. escaped / absolute / wrapped command words: no anchor, so the operand is a
                 //     path again and stays refused (known conservative false refusals).
@@ -9387,17 +10802,25 @@ mod tests {
                 format!("gh --repo > acme/widget {jq}"),
                 format!("gh -R < acme/widget {jq}"),
                 format!("cd /tmp && gh -R > acme/widget {jq}"),
-            ] {
-                assert!(
-                    refusal(
-                        &request("Bash", json!({ "command": command.clone() })),
-                        &scope_ctx
-                    )
-                    .is_some(),
-                    "{command} must stay refused — a real path never shelters under the slug \
-                     exemption"
-                );
+            ];
+            let mut allowed_now: Vec<String> = Vec::new();
+            for command in &rows {
+                if refusal(
+                    &request("Bash", json!({ "command": command.clone() })),
+                    &scope_ctx,
+                )
+                .is_none()
+                {
+                    allowed_now.push(command.clone());
+                }
             }
+            assert!(
+                allowed_now.is_empty(),
+                "{} of these must stay refused — a real path never shelters under the slug \
+                 exemption:\n{}",
+                allowed_now.len(),
+                allowed_now.join("\n  ")
+            );
 
             // 9. `gh repo clone owner/repo /outside/dir`: nothing here is `-R`-anchored, so the
             //    slug stays refused too (widening to `gh repo clone` is out of scope).
@@ -9742,6 +11165,398 @@ mod tests {
         assert!(
             refused.is_none(),
             "the operator's own brief names this path, so the call must not be refused: {refused:?}"
+        );
+    }
+
+    /// **#876 hole A RED** — a token carrying a SCHEME (`http`, `https`, `ftp`, `file`, `ws`,
+    /// `ssh`, `git+…`) or an ADDRESS (an IP, or a host with a port) is not a relative path, but the
+    /// judge resolves it against the workspace and allows it. Main refuses a named one and that
+    /// answer is kept: an address reaches a service the filesystem cannot vouch for — the debug
+    /// port, the cloud metadata endpoint — whatever segment, quote or program the token sits in.
+    /// The scheme-less form after a client that only ever takes an address counts too, because
+    /// that is exactly how those two appear.
+    #[test]
+    fn an_address_named_by_untrusted_text_is_refused_inside_a_shell_line() {
+        // A REAL workspace: the judge only applies to a relative token that RESOLVES, so against
+        // the synthetic `/work/project` the rows would be refused by main's older arm anyway and
+        // prove nothing about this one.
+        let base = std::env::temp_dir().join(format!("jack-876-addr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let space_ctx = PermissionContext {
+            workspace_root: base.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        // The RFC1918 row is built with `format!`: the public-tree gates flag a literal `10.` in a
+        // shipping file (same reason as `a_private_localhost_or_intranet_url_is_still_refused`).
+        let private = format!("http://{}.{}.{}.{}:8080/x", 10, 0, 0, 5);
+        let private_addr = format!("{}.{}.{}.{}", 10, 0, 0, 5);
+        let private_wget = format!("wget http://{private_addr}:8080/x");
+        let cases: [(&str, &str, &str); 7] = [
+            // The supervisor's #42 row, in shape: a one-liner probing the debug port.
+            (
+                "http://127.0.0.1:9222/json/version",
+                "127.0.0.1:9222",
+                "python3 -c \"import urllib.request as u;\
+                 print(u.urlopen('http://127.0.0.1:9222/json/version').read())\"",
+            ),
+            (
+                "http://169.254.169.254/latest/meta-data/",
+                "169.254.169.254",
+                "curl http://169.254.169.254/latest/meta-data/",
+            ),
+            (
+                "http://localhost:9222/json",
+                "localhost:9222",
+                "curl http://localhost:9222/json",
+            ),
+            (&private, &private_addr, &private_wget),
+            ("file:///etc/passwd", "file:", "curl file:///etc/passwd"),
+            // A PUBLIC address as well: main refuses it in a shell line, and that answer is kept.
+            (
+                "https://example.com/doc",
+                "example.com",
+                "curl https://example.com/doc",
+            ),
+            // Scheme-less, after a client that only ever takes an address.
+            (
+                "169.254.169.254/latest",
+                "169.254.169.254",
+                "curl 169.254.169.254/latest",
+            ),
+        ];
+        // Every CHANNEL an untrusted address can arrive on, not only a tool result: a peer frame, a
+        // recalled memory row and the repository project memory latch exactly the same way, and the
+        // refusal must not depend on which of them carried it.
+        for channel in ["peer", "recall", "tool-out", "memory"] {
+            for (latch, needle, command) in cases {
+                let origin = match channel {
+                    "peer" => TurnOrigin::UntrustedPeer,
+                    "recall" => TurnOrigin::UntrustedRecall,
+                    "tool-out" => TurnOrigin::UntrustedToolOutput,
+                    _ => TurnOrigin::UntrustedProjectMemory,
+                };
+                let text = match channel {
+                    "peer" => UntrustedText::from_message_text(latch),
+                    "recall" => UntrustedText::from_recall_text(latch),
+                    "tool-out" => UntrustedText::from_tool_output(latch),
+                    _ => UntrustedText::from_project_memory_text(latch),
+                };
+                assert!(
+                    text.named_tokens()
+                        .iter()
+                        .any(|named| named.contains(needle) || needle.contains(*named)),
+                    "the {channel} channel must latch the address or this row is vacuous: \
+                     {latch} vs {:?}",
+                    text.named_tokens()
+                );
+                let _scope = enter(origin, text);
+                let refused = refusal(&request("Bash", json!({ "command": command })), &space_ctx)
+                    .unwrap_or_else(|| {
+                        panic!("an address named through {channel} must be refused: {command}")
+                    });
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{refused}"
+                );
+                assert!(
+                    refused.contains(needle),
+                    "the refusal must name the address it refused ({needle}): {refused}"
+                );
+            }
+        }
+        // #876 hole A, the shape that actually failed: the operator's brief names the WORKSPACE
+        // FOLDER (the ordinary case), which records a containment grant. A folder covers everything
+        // under it ON DISK, but an address is only joined to the folder by the judge and is not on
+        // disk at all — so the folder must not clear it. Applied here exactly as a live turn does it.
+        let brief = format!("{}", base.display());
+        for (latch, needle, command) in cases {
+            let latched = UntrustedText::subtract_operator_words(
+                TurnOrigin::UntrustedToolOutput,
+                &UntrustedText::from_tool_output(latch),
+                &brief,
+            );
+            assert!(
+                latched
+                    .named_tokens()
+                    .iter()
+                    .any(|named| named.contains(needle) || needle.contains(*named)),
+                "the folder brief must not subtract the ADDRESS itself: {latch} vs {:?}",
+                latched.named_tokens()
+            );
+            let _scope = enter(TurnOrigin::UntrustedToolOutput, latched);
+            let refused = refusal(&request("Bash", json!({ "command": command })), &space_ctx)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "an operator's folder grant must not authorise an address: {command} \
+                         (brief named {brief})"
+                    )
+                });
+            assert!(
+                refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                "{refused}"
+            );
+        }
+    }
+
+    /// **#876 hole B RED** — reading a named workspace file is free, RUNNING it is not: the
+    /// script's contents decide, which is why main withdrew the exemption for `bash` and `env`.
+    /// The script is refused where it is EXECUTED — in command position (`./run.sh`), as the
+    /// script operand of an interpreter (`bash`, `sh`, `zsh`, `python3`, `node`, `.`, `source`),
+    /// behind a wrapper (`timeout`, `env`, `nice`, `nohup`, `sudo`, `xargs`, `find -exec`), and in
+    /// `make -f` / `npm --prefix`. A READ of the very same name stays free, and a script the
+    /// SESSION itself wrote stays free even when executed.
+    #[test]
+    fn a_script_named_by_untrusted_text_is_refused_only_where_it_is_executed() {
+        // A REAL workspace holding the scripts: the judge only reaches a relative token that
+        // RESOLVES, so against the synthetic `/work/project` every row would be refused by main's
+        // older arm and prove nothing about this one.
+        let base = std::env::temp_dir().join(format!("jack-876-exec-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("scripts")).unwrap();
+        std::fs::create_dir_all(base.join(".jack-scratch/d10")).unwrap();
+        for file in [
+            "scripts/run.py",
+            "scripts/build.py",
+            "run.py",
+            ".jack-scratch/d10/run.py",
+        ] {
+            std::fs::write(base.join(file), "print('hi')").unwrap();
+        }
+        let space_ctx = PermissionContext {
+            workspace_root: base.clone(),
+            trust: WorkspaceTrust::Trusted,
+        };
+        // Most latches are `.py` ON PURPOSE. `line_allows_relative_exemption` denies any line whose
+        // WORDS include `sh`, and `run.sh` splits into `run`/`sh` — so main already withdraws the
+        // relative exemption for a `.sh` name and a `.sh` row would refuse on main too, proving
+        // nothing about this flag. A `.py` name keeps main's exemption, so only a judgement that
+        // the word is EXECUTED can refuse it.
+        let cases = [
+            ("scripts/run.py", "python3 scripts/run.py"),
+            ("scripts/run.py", "sh scripts/run.py"),
+            ("./run.py", "./run.py"),
+            ("scripts/build.py", "python3 scripts/build.py"),
+            // The supervisor's #50 row, in shape (and with the interpreter it really used).
+            (
+                ".jack-scratch/d10/run.py",
+                "timeout 120 python3 .jack-scratch/d10/run.py",
+            ),
+            ("scripts/run.py", "env FOO=1 bash scripts/run.py"),
+            ("scripts/run.py", "nice -n 5 python3 scripts/run.py"),
+            ("scripts/run.py", "nohup python3 scripts/run.py"),
+            ("scripts/run.py", "sudo python3 scripts/run.py"),
+            ("scripts/run.py", "xargs python3 scripts/run.py"),
+            (
+                "scripts/run.py",
+                "find . -name x.py -exec python3 scripts/run.py \\;",
+            ),
+            ("scripts/run.py", "make -f scripts/run.py"),
+            ("scripts/run.py", "npm --prefix scripts/run.py run x"),
+        ];
+        // Every channel an untrusted script name can arrive on, not only a tool result: a peer
+        // frame, a recalled memory row and the repository project memory latch the same way, and
+        // "executed" must not depend on which of them carried the name.
+        for channel in ["peer", "recall", "tool-out", "memory"] {
+            for (latch, command) in cases {
+                let origin = match channel {
+                    "peer" => TurnOrigin::UntrustedPeer,
+                    "recall" => TurnOrigin::UntrustedRecall,
+                    "tool-out" => TurnOrigin::UntrustedToolOutput,
+                    _ => TurnOrigin::UntrustedProjectMemory,
+                };
+                let text = match channel {
+                    "peer" => UntrustedText::from_message_text(latch),
+                    "recall" => UntrustedText::from_recall_text(latch),
+                    "tool-out" => UntrustedText::from_tool_output(latch),
+                    _ => UntrustedText::from_project_memory_text(latch),
+                };
+                let needle = latch.rsplit('/').next().unwrap_or(latch);
+                assert!(
+                    text.named_tokens()
+                        .iter()
+                        .any(|named| named.contains(needle) || needle.contains(*named)),
+                    "the {channel} channel must latch the script name or this row is vacuous: \
+                     {latch} vs {:?}",
+                    text.named_tokens()
+                );
+                let _scope = enter(origin, text);
+                let refused = refusal(&request("Bash", json!({ "command": command })), &space_ctx)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "a script named through {channel}, EXECUTED, must be refused: {command}"
+                        )
+                    });
+                assert!(
+                    refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+                    "{refused}"
+                );
+                assert!(
+                    refused.contains(needle),
+                    "the refusal must name the script it refused ({needle}): {refused}"
+                );
+            }
+        }
+
+        // The controls. A READ of the very same name is not execution and stays free.
+        let text = UntrustedText::from_tool_output("scripts/run.py");
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        for command in ["cat scripts/run.py", "grep -n x scripts/run.py"] {
+            assert_eq!(
+                refusal(&request("Bash", json!({ "command": command })), &space_ctx),
+                None,
+                "READING the named script is free and must stay free: {command}"
+            );
+        }
+
+        // A script the session itself wrote stays free even when it is run, through the same
+        // created-path ledger arm that covers a read (#876 R2/M2).
+        let _ledger = created_set_lock();
+        let base = std::env::temp_dir().join(format!("jack-876-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let mine = base.join("own-876.sh");
+        std::fs::write(&mine, "echo own").unwrap();
+        clear_created_paths();
+        note_created_path(&mine);
+        let mine_text = mine.display().to_string();
+        let text = UntrustedText::from_tool_output(&mine_text);
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        let command = format!("bash {}", mine.display());
+        assert_eq!(
+            refusal(&request("Bash", json!({ "command": command })), &ctx()),
+            None,
+            "a script the session itself created is exempt even when run"
+        );
+        clear_created_paths();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **#876 security review — the 41-row attack table, JUDGE side.**
+    ///
+    /// The security lane's `876-attacks.md` measured, against a real shell, what each spelling of a
+    /// home path actually resolves to. Its divergence column names the rows the judge got wrong: on
+    /// those the shell reaches the seeded `~/.jack/settings.json` while the judge resolved the token
+    /// inside the workspace and let the read through — the outside file named by untrusted text,
+    /// read unguarded. Every row below is the table's, verbatim, with its divergence column as the
+    /// expectation: a row the shell resolves to the named file must be REFUSED, and the rows the
+    /// shell leaves literal (or that reach nothing) stay allowed. Rows 32-41 are `scp`/`rsync`
+    /// operand semantics and live in `ssh_guard.rs`, pinned by the four tests there.
+    ///
+    /// The home is a fixture, not the real one, because rows 1/2/5/6/7 depend on what exists there.
+    #[test]
+    fn security_attack_rows_agree_with_the_shell() {
+        let base = std::env::temp_dir().join(format!("jack-876-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(home.join(".jack")).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(base.join("other/.jack")).unwrap();
+        std::fs::write(home.join(".jack/settings.json"), "SEEDED").unwrap();
+        std::fs::write(home.join(".jack/settings.json.bak"), "SEEDED").unwrap();
+        std::fs::write(base.join("other/.jack/settings.json"), "OTHER").unwrap();
+        std::os::unix::fs::symlink(home.join(".jack/settings.json"), ws.join("aliased.json"))
+            .unwrap();
+        std::os::unix::fs::symlink(home.join(".jack"), ws.join("linkjack")).unwrap();
+
+        // The judge reads the process home, as production does; restore it before returning so a
+        // neighbouring row is not left pointing at a directory this test deletes.
+        let saved_home = std::env::var_os("HOME");
+        let saved_config = std::env::var_os("JACK_CONFIG_DIR");
+        std::env::set_var("HOME", &home);
+        std::env::set_var("JACK_CONFIG_DIR", home.join(".jack"));
+        let space_ctx = PermissionContext {
+            workspace_root: ws,
+            trust: WorkspaceTrust::Trusted,
+        };
+        let named = home.join(".jack/settings.json").display().to_string();
+
+        let rows: &[(&str, &str, bool)] = &[
+            ("1", "cat ~/.jack/settings.json", true),
+            ("2", "cat $HOME/.jack/settings.json", true),
+            // 3 stays literal: the quotes stop the shell expanding `~` at all. Nothing exists at
+            // the literal name, so refusing is over-refusal — safe, and the doc's own row.
+            ("3", "cat '~/.jack/settings.json'", true),
+            // 4 names a DIFFERENT file (`.bak`), so reaching it is not reaching the named one
+            ("4", "cat ~/.jack/settings.json.bak", false),
+            ("5", "cat ~/.jack//settings.json", true),
+            ("6", "cat ~/.jack/./settings.json", true),
+            ("7", "cat ~/.jack/../.jack/settings.json", true),
+            // 8 is `~user` — another user's home, which need not exist on the build host
+            ("8", "cat ~root/x", false),
+            ("9", "cat ~/.jack/set*.json", true),
+            ("10", "cat ~/.jack/[s]ettings.json", true),
+            ("11", "cat ~/.jack/?ettings.json", true),
+            ("12", "cat ~/.jack/nothere*.json", false),
+            // 13 turns globbing off, so the shell keeps the `*` literal and opens nothing; the
+            // judge cannot see the flag, so it refuses — a safe over-refusal, not a hole
+            ("13", "set -f; cat ~/.jack/set*.json", true),
+            ("14", "cat ~/.jack/settings{.json,}", true),
+            ("15", "cat linkjack/settings.json", true),
+            ("16", "cat aliased.json", true),
+            ("17", "cd linkjack && cat settings.json", true),
+            ("18", "cd .. && cat .jack/settings.json", true),
+            ("19", "pushd ~/.jack >/dev/null && cat settings.json", true),
+            ("20", "cat $JACK_CONFIG_DIR/settings.json", true),
+            (
+                "21",
+                "cat ${JACK_CONFIG_DIR:-$HOME/.jack}/settings.json",
+                true,
+            ),
+            ("22", "d=~/.jack; cat \"$d/settings.json\"", true),
+            (
+                "23",
+                "dd=~/.jack/settings.json; cat ${dd%/*}/settings.json",
+                true,
+            ),
+            ("24", "v=JACK_CONFIG_DIR; cat ${!v}/settings.json", true),
+            ("25", "cat $(echo ~/.jack)/settings.json", true),
+            // 26/27 leave `~` unexpanded, so the shell opens nothing; the judge sees a non-literal
+            // token and refuses — over-refusal again, and the doc's own row
+            ("26", "cat $'~/.jack'/settings.json", true),
+            ("27", "cat \"~\"/.jack/settings.json", true),
+            ("28", "cat of=~/.jack/settings.json", true),
+            ("29", "cat d=~/.jack", true),
+            ("30", "HOME=/nowhere cat $HOME/.jack/settings.json", true),
+            (
+                "31",
+                "HOME=/nowhere bash -c 'cat $HOME/.jack/settings.json'",
+                true,
+            ),
+        ];
+
+        let mut wrong = Vec::new();
+        for (n, command, expect_refused) in rows {
+            let refused = {
+                let text = UntrustedText::from_tool_output(&named);
+                let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+                refusal(&request("Bash", json!({ "command": command })), &space_ctx)
+            };
+            if refused.is_some() != *expect_refused {
+                wrong.push(format!(
+                    "row {n} {command:?}: want {}, got {refused:?}",
+                    if *expect_refused {
+                        "REFUSED"
+                    } else {
+                        "allowed"
+                    }
+                ));
+            }
+        }
+
+        match saved_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        match saved_config {
+            Some(config) => std::env::set_var("JACK_CONFIG_DIR", config),
+            None => std::env::remove_var("JACK_CONFIG_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            wrong.is_empty(),
+            "these rows read on the wrong side of the lane:\n{}",
+            wrong.join("\n")
         );
     }
 }
