@@ -528,6 +528,12 @@ fn layer_report(mechanisms: &jack_sandbox::Mechanisms) -> String {
 struct LastPoll {
     shape: String,
     output: String,
+    /// #971 point 3: the run it came from FAILED. A failure and its identical repeat is a retry —
+    /// the model was told by the stop gate to run it again once (#600), or was re-asked after a
+    /// recovered turn — so the repeat has to SPAWN rather than be absorbed into a hold. An errored
+    /// call's output is also static for a second reason: a failing command usually prints the same
+    /// error at once, so holding it waits out the cap for a run nobody made.
+    failed: bool,
 }
 
 /// #880: the refusal for a `git worktree add` that would land outside the managed root, or `None`
@@ -559,6 +565,72 @@ fn worktree_root_refusal(command: &str, cwd: &Path) -> Option<String> {
             root = root.display(),
         )),
     }
+}
+
+/// #971: the heads whose answer comes from state Jack does not own — another host, a process table,
+/// the clock. A poll of one of these can change under us, which is the only thing a hold is for.
+///
+/// Deliberately NOT a second read-only list: whether a command may write is still decided by
+/// [`jack_perm::is_read_only_command`], and every head here must ALSO pass it. This list answers a
+/// different question — "is there anything live at the other end to wait on?".
+///
+/// Every member is therefore one the read-only rule already allows. `gh`, `curl` and `glab` are the
+/// obvious absentees and they are absent for that reason, not by oversight: the read-only rule is
+/// default-deny over [`jack_perm::READ_ONLY_COMMANDS`] and names none of them, so `gh run list` is
+/// not holdable here until that list learns it — a later change to the fence, not to this list.
+const LIVE_HEADS: &[&str] = &[
+    "ssh", "ps", "pgrep", "fuser", "uptime", "hostname", "free", "nproc", "date",
+];
+
+/// #971: may this command be run again by the hold, or must it be run once and returned at once?
+///
+/// Two questions, both of which must answer yes:
+///
+/// 1. **Does it only READ?** The hold re-runs the command — five times, counted: the delay starts at
+///    5 s and doubles to a 20 s ceiling under the 60 s cap, so the runs land at t=5, 15, 35, 55 and
+///    the cap — and the model sees one call. An append, a POST or a script that sends something
+///    would otherwise happen five times invisibly. Decided by the existing shell rule,
+///    [`jack_perm::is_read_only_command`] — the same one #965 uses for helpers, so there is no
+///    second definition to drift.
+/// 2. **Is there anything live to wait on?** A write is not the only thing the old condition got
+///    wrong. `echo x >>`-less commands like `cat f` and `python3 -c 'print(1)'` print the same bytes
+///    every time, so the hold sat out its whole cap to learn nothing. A command is only a *query*
+///    here if some segment of it reads state Jack does not own: `ps -p $$ ; cat f` qualifies through
+///    the `ps` segment.
+///
+/// Everything else — a script, an unrecognised command, a local computation — is not provable as a
+/// safe poll, so it runs once and returns at once. A hold that does not happen costs one model
+/// round-trip; a hold on a write or a dead computation costs a minute.
+///
+/// `gh` and `curl` land in that last group today and are therefore NOT held: question 1 refuses them
+/// for not being in the read-only fence. The very polls #816 was built for are out of reach until
+/// that fence learns them, which is a change to `jack-perm` and not to this rule. [`LIVE_HEADS`]
+/// carries the note, and a test pins the gap so the list is never widened past what the fence allows.
+fn holdable(command: &str) -> bool {
+    // Order matters only for cost: the read-only scan is the one that can be wrong in the dangerous
+    // direction (a write run five times), so it is asked first and answers alone.
+    jack_perm::is_read_only_command(command)
+        && command.split(LIVE_SPLIT).any(|segment| {
+            segment
+                .split_whitespace()
+                .find(|word| !(word.contains('=') || *word == "nice" || *word == "timeout"))
+                .is_some_and(is_live_head)
+        })
+}
+
+/// The shell's own segment separators, so the live half of `ps … ; cat f` is still seen.
+///
+/// `&` is in the set on its own as well as in `&&`: `a & b` is two commands, and the split that
+/// makes `&&` right makes `&` right for free.
+const LIVE_SPLIT: [char; 5] = [';', '|', '&', '\n', '\r'];
+
+/// Whether `word` is a [`LIVE_HEADS`] member, tolerating the `VAR=1` and `nice` prefixes a segment
+/// can carry before the command word.
+fn is_live_head(word: &str) -> bool {
+    // A path-qualified head (`./gh`) is not the bare name the read-only rule trusts, so it is not
+    // counted here either — the two rules must agree or the hold would trust more than the fence.
+    // The trailing `;`/`|` of `ps;` is already gone: the split consumed it.
+    LIVE_HEADS.contains(&word)
 }
 
 /// #816: the comparison key for "the same poll". Whitespace runs collapse to one space — the fleet
@@ -1131,16 +1203,35 @@ impl Tool for Bash {
         };
         let shape = poll_shape(command);
         let mut outcome = again(command);
-        if self.poll_backoff && !force {
+        // #971: only a READ of something LIVE is held (see [`holdable`]). Everything else was run
+        // once above and returns below, untouched.
+        if self.poll_backoff && !force && holdable(command) {
             // #816: the hold only applies when the output is UNCHANGED — a clock moves in every
             // result, so "same command" alone would hold a poll that always says something new.
             match self.prior_output(&shape) {
+                // #971 point 3: the previous run FAILED, so this repeat is a RETRY — the stop gate
+                // told the model to run the same call again once (#600), or a recovered turn
+                // re-asked it. A retry must reach the shell once and come back at once: holding it
+                // would answer a "did it work this time?" with the old error still sitting there.
+                // This arm is FIRST, because a failing command prints its error unchanged and would
+                // otherwise take the identical-output arm below and stall for the whole cap.
+                Some(prior) if prior.failed => {
+                    // Remember the fresh outcome: if this retry also failed, the next repeat is a
+                    // retry again; if it passed, the next repeat is an ordinary poll.
+                    self.remember_poll(&shape, &outcome);
+                    outcome = with_poll_note(
+                        outcome,
+                        "the previous run of this command failed, so this is a retry: it ran once \
+                         and returned at once rather than being held."
+                            .to_string(),
+                    );
+                }
                 // A repeat that says the same thing: hold, re-running until it differs or caps.
-                Some(prior) if outcome_text(&outcome) == prior => {
+                Some(prior) if outcome_text(&outcome) == prior.output => {
                     outcome = self.hold_while_unchanged(
                         &shape,
                         outcome,
-                        prior,
+                        prior.output,
                         &|| again(command),
                         ctx.cancelled.as_ref(),
                     );
@@ -1266,14 +1357,12 @@ impl Bash {
     /// Not filtered on equality: a repeat whose output has ALREADY moved is still a repeat, and
     /// saying so ("it changed while you were away") is more useful than returning it bare. The
     /// caller compares to decide whether a hold is worthwhile.
-    fn prior_output(&self, shape: &str) -> Option<String> {
+    fn prior_output(&self, shape: &str) -> Option<LastPoll> {
         let last = self
             .last_poll
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        last.as_ref()
-            .filter(|p| p.shape == shape)
-            .map(|p| p.output.clone())
+        last.as_ref().filter(|p| p.shape == shape).cloned()
     }
 
     /// #816: remember this poll as the one a following identical call compares against.
@@ -1285,6 +1374,7 @@ impl Bash {
         *last = Some(LastPoll {
             shape: shape.to_string(),
             output: outcome_text(outcome),
+            failed: matches!(outcome, Outcome::Error { .. }),
         });
     }
 
@@ -6604,7 +6694,9 @@ mod tests {
         let bash = Bash::new().with_poll_backoff(false);
         let mut ctx = ctx();
         ctx.cwd = std::env::temp_dir();
-        let input = serde_json::json!({ "command": "echo same" });
+        // #971: a live head, so the command WOULD be held with the switch on — otherwise the row
+        // would pass because the command is unholdable rather than because the switch is off.
+        let input = serde_json::json!({ "command": "ps -o comm= -p 1" });
         for _ in 0..2 {
             let started = Instant::now();
             let outcome = bash.call(input.clone(), &ctx).await;
@@ -6614,12 +6706,21 @@ mod tests {
                 "an off build held the poll: {:?}",
                 started.elapsed()
             );
-            assert!(outcome_text(&outcome).contains("same"), "{outcome:?}");
+            // `ps` names PID 1, so the text is the image name and not the old `echo same`: assert
+            // the call really ran rather than pinning the machine's init name.
+            assert!(
+                matches!(outcome, Outcome::Ok { .. }),
+                "the poll must run: {outcome:?}"
+            );
         }
     }
 
     /// #816: three identical polls collapse to ONE model call. The first seeds, the second and
     /// third are repeats held inside it; the transcript sees one result, not three.
+    ///
+    /// #971: the command carries a `ps` probe. A bare `cat` of a file is no longer holdable by
+    /// itself, and this row is about the hold still working on a LIVE read — the guarantee #971
+    /// must preserve while it removes the dead ones.
     #[tokio::test]
     async fn three_identical_polls_collapse_to_one_call() {
         let dir = temp_dir();
@@ -6635,7 +6736,7 @@ mod tests {
             .with_poll_schedule(Duration::from_millis(10), Duration::from_millis(120));
         let mut ctx = ctx();
         ctx.cwd = dir.clone();
-        let command = format!("cat {}", target.display());
+        let command = format!("ps -p $$ -o comm= ; cat {}", target.display());
 
         // The seed run: the first poll establishes what a comparison is made against.
         let first = bash
@@ -6674,7 +6775,7 @@ mod tests {
             .with_poll_schedule(Duration::from_millis(30), Duration::from_secs(30));
         let mut ctx = ctx();
         ctx.cwd = dir.clone();
-        let command = format!("cat {}", target.display());
+        let command = format!("ps -p $$ -o comm= ; cat {}", target.display());
 
         let first = bash
             .call(serde_json::json!({ "command": command }), &ctx)
@@ -6699,6 +6800,252 @@ mod tests {
             "a changed output must not wait out the cap: {held:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #971: a repeated WRITE is not run again by the hold. `echo x >> f` prints nothing, so two of
+    /// them in a row are byte-identical and the pre-#971 hold took the identical-output arm and
+    /// re-ran the command until its cap — appending the line once per re-run, invisibly, under one
+    /// model call. The file is the evidence: two calls, ONE line.
+    ///
+    /// `JACK_REPEAT_SHRINK` is declined so the second call really spawns; left on, #817's cache
+    /// would answer it from memory and the hold would never be reached.
+    #[tokio::test]
+    async fn a_repeated_write_runs_once_and_appends_one_line() {
+        let dir = temp_dir();
+        let target = dir.join("appended.txt");
+        let bash = Bash::new()
+            .with_repeat_shrink(false)
+            .with_poll_backoff(true)
+            .with_poll_schedule(Duration::from_millis(10), Duration::from_millis(150));
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        let input = serde_json::json!({ "command": "echo x >> appended.txt" });
+
+        let first = bash.call(input.clone(), &ctx).await;
+        assert!(matches!(first, Outcome::Ok { .. }), "{first:?}");
+        let second = bash.call(input.clone(), &ctx).await;
+        assert!(matches!(second, Outcome::Ok { .. }), "{second:?}");
+
+        let written = std::fs::read_to_string(&target).unwrap_or_default();
+        let lines = written.lines().count();
+        assert_eq!(
+            lines,
+            2,
+            "two calls of an appending command must leave two lines, not one per re-run; got \
+             {lines}: {written:?}. The hold re-ran a write {} extra time(s) under one call.",
+            lines.saturating_sub(2)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #971 point 3: a repeat whose earlier run FAILED is a RETRY, never a hold. A failing command
+    /// prints its error unchanged, so before this it took the identical-output arm and sat out the
+    /// whole cap — while the stop gate (#600) had just told the model to run it once more, and the
+    /// answer it wanted was "did it work this time?", not the old error five times over.
+    #[tokio::test]
+    async fn a_repeat_after_a_failed_run_is_a_retry_and_is_not_held() {
+        let bash = Bash::new()
+            .with_repeat_shrink(false)
+            .with_poll_backoff(true)
+            // The cap far beyond either run: only the retry arm can bring this back in time.
+            .with_poll_schedule(Duration::from_millis(20), Duration::from_secs(30));
+        let mut ctx = ctx();
+        ctx.cwd = std::env::temp_dir();
+        // A live read (`ps`) of a PID that is not there, so every run fails the same way.
+        let input = serde_json::json!({ "command": "ps -p 999999 -o comm=" });
+
+        let first = bash.call(input.clone(), &ctx).await;
+        assert!(matches!(first, Outcome::Error { .. }), "{first:?}");
+        assert!(
+            holdable("ps -p 999999 -o comm="),
+            "the row needs a holdable command"
+        );
+
+        let started = Instant::now();
+        let second = bash.call(input.clone(), &ctx).await;
+        let waited = started.elapsed();
+        assert!(
+            matches!(second, Outcome::Error { .. }),
+            "a repeat of a failing command still fails, and still reaches the shell: {second:?}"
+        );
+        let text = outcome_text(&second);
+        assert!(
+            text.contains("this is a retry"),
+            "the retry must be named, not absorbed into a hold: {text}"
+        );
+        assert!(
+            waited < Duration::from_secs(30),
+            "a retry must return at once rather than wait out the cap: {waited:?}"
+        );
+    }
+
+    /// #971: a COMPUTATION is not a query of anything, so it is run once per call and returned at
+    /// once. A constant print is byte-identical every time, which is exactly what the pre-#971
+    /// hold keyed on, so it sat out its whole cap to learn nothing.
+    #[tokio::test]
+    async fn a_repeated_computation_returns_at_once() {
+        let bash = Bash::new()
+            .with_repeat_shrink(false)
+            .with_poll_backoff(true)
+            // A cap far longer than either run, so "did it hold" is decided by the clock and not
+            // by how fast python happens to start.
+            .with_poll_schedule(Duration::from_millis(20), Duration::from_secs(30));
+        let mut ctx = ctx();
+        ctx.cwd = std::env::temp_dir();
+        let input = serde_json::json!({ "command": "python3 -c 'print(1)'" });
+
+        let first = bash.call(input.clone(), &ctx).await;
+        assert!(outcome_text(&first).contains('1'), "{first:?}");
+
+        let started = Instant::now();
+        let second = bash.call(input.clone(), &ctx).await;
+        let waited = started.elapsed();
+        assert!(outcome_text(&second).contains('1'), "{second:?}");
+        assert!(
+            !outcome_text(&second).contains("poll:"),
+            "a computation repeat must not be held: {}",
+            outcome_text(&second)
+        );
+        assert!(
+            waited < Duration::from_secs(30),
+            "a computation repeat must return at once, not wait out the cap: {waited:?}"
+        );
+    }
+
+    /// #971: `cat` alone is not a query of anything that moves — the file only changes if something
+    /// else changes it — so a repeat returns at once instead of sitting out the cap.
+    #[tokio::test]
+    async fn a_repeated_cat_of_a_file_is_not_held() {
+        let dir = temp_dir();
+        let target = dir.join("plain.txt");
+        std::fs::write(&target, "stable\n").unwrap();
+        let bash = Bash::new()
+            .with_repeat_shrink(false)
+            .with_poll_backoff(true)
+            .with_poll_schedule(Duration::from_millis(10), Duration::from_secs(30));
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        let input = serde_json::json!({ "command": format!("cat {}", target.display()) });
+
+        let _ = bash.call(input.clone(), &ctx).await;
+        let started = Instant::now();
+        let second = bash.call(input, &ctx).await;
+        let waited = started.elapsed();
+        assert!(outcome_text(&second).contains("stable"), "{second:?}");
+        assert!(
+            !outcome_text(&second).contains("poll:"),
+            "a `cat` of a file is not a live query, so it must not be held: {}",
+            outcome_text(&second)
+        );
+        assert!(waited < Duration::from_secs(30), "held: {waited:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #971 RED row 3 (the control): a LIVE read whose output CHANGES is still held, and returns at
+    /// the change. This is the guarantee #971 must not cost — the hold earning its keep.
+    #[tokio::test]
+    async fn a_held_poll_returns_as_soon_as_the_output_changes() {
+        let dir = temp_dir();
+        let file = dir.join("live.txt");
+        std::fs::write(&file, "before\n").unwrap();
+        let bash = Bash::new()
+            .with_repeat_shrink(false)
+            .with_poll_backoff(true)
+            // A cap far beyond the change, so only the change can end the hold in time.
+            .with_poll_schedule(Duration::from_millis(50), Duration::from_secs(30));
+        let mut ctx = ctx();
+        ctx.cwd = dir.clone();
+        // The `ps` probe makes the command a live read; the file is what actually changes.
+        let command = format!("ps -p $$ -o comm= ; cat {}", file.display());
+
+        let _ = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+
+        let target = file.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            let _ = std::fs::write(&target, "after\n");
+        });
+
+        let started = Instant::now();
+        let second = bash
+            .call(serde_json::json!({ "command": command }), &ctx)
+            .await;
+        let waited = started.elapsed();
+        let text = outcome_text(&second);
+        assert!(
+            text.contains("after"),
+            "the change must be returned: {text}"
+        );
+        assert!(
+            text.contains("until it changed"),
+            "the hold must be what the change ended: {text}"
+        );
+        assert!(
+            waited < Duration::from_secs(30),
+            "the change, not the cap, must end the hold: {waited:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #971: the CLASSIFIER on its own, so a change to either half is caught where it is made. The
+    /// two halves are independent: `curl` writes and `cat` reads something dead, and both must fail.
+    #[test]
+    fn only_a_live_read_is_holdable() {
+        // A read of something that moves: held.
+        assert!(holdable("ps -o comm= -p 1"));
+        assert!(holdable("ssh host uptime"));
+        assert!(holdable("pgrep -f sage"));
+        // A read, but of something the command itself cannot see change: not held.
+        assert!(!holdable("cat notes.txt"));
+        assert!(!holdable("ls -l"));
+        assert!(!holdable("python3 -c 'print(1)'"));
+        // Live, but it writes: not held.
+        assert!(!holdable("echo x >> f"));
+        assert!(!holdable("git pull"));
+        // Live by head and read-only by option, but the redirection writes: not held.
+        assert!(!holdable("uptime > f"));
+        // A wrapper's payload still counts as the command: `ssh host …` is the live half.
+        assert!(holdable("ssh host 'uptime'"));
+        // The liveness half is looked for AFTER a separator, not only at the start.
+        assert!(holdable("cat notes.txt ; ps -p 1"));
+        assert!(!holdable("cat notes.txt ; ls"));
+    }
+
+    /// #971: the fence and this list must agree. A head this list trusts while the read-only rule
+    /// refuses it would hold a command it may not be safe to run again; one the fence allows but
+    /// this list omits is only a missed hold. Both halves are asserted per member so a change to
+    /// either on its own is caught here rather than in a session.
+    ///
+    /// It also pins the present gap: `gh`, `curl` and `glab` are live but NOT allowlisted, so they
+    /// are not holdable. When the fence learns one, this row is what says the list may follow.
+    #[test]
+    fn every_live_head_is_read_only_and_the_remote_clients_are_pinned_absent() {
+        for head in LIVE_HEADS {
+            // `ssh` is the one head the fence cannot judge on its name: with no destination it
+            // does not connect, so bare `ssh` is refused and a head-only probe would say the fence
+            // and the list disagree when they do not. Probe it in the form that is a read.
+            let probe = if *head == "ssh" {
+                "ssh host uptime"
+            } else {
+                head
+            };
+            assert!(
+                jack_perm::is_read_only_command(probe),
+                "LIVE_HEADS carries `{head}`, which the read-only fence refuses"
+            );
+            assert!(
+                holdable(probe),
+                "`{head}` is on LIVE_HEADS but does not classify as a live read"
+            );
+        }
+        for client in ["gh", "curl", "glab", "wget"] {
+            assert!(
+                !jack_perm::is_read_only_command(client),
+                "`{client}` became read-only: add it to LIVE_HEADS and hold its polls"
+            );
+        }
     }
 
     /// #817: a private directory for one repeat-shrink test, so the two tests that both run `cat`
@@ -6798,51 +7145,36 @@ mod tests {
 
     /// #816: the hold is interruptible. The owning turn's stop signal ends it inside its cap, so
     /// an Esc (or a peer/monitor wake) is never blocked behind a 60 s hold.
+    ///
+    /// #971: the command now WRITES nothing, because `sh -c '…; echo x >> f'` is refused by the
+    /// read-only rule and would no longer hold. A live `ps` probe replaces it: its output stays
+    /// byte-identical on every run, which is what the comparison needs, and the hold's own note is
+    /// the signal — the run-counter file was only there to time the stop.
     #[tokio::test]
     async fn the_stop_signal_interrupts_the_hold() {
-        let dir = temp_dir();
-        let target = dir.join("stuck.txt");
-        std::fs::write(&target, "stuck\n").unwrap();
         let bash = Bash::new()
             .with_poll_backoff(true)
-            // A FIRST wait far longer than the watcher's poll interval, so once the stop is set the
-            // hold is certain to be asleep and certain to see it before it re-runs. A cap far beyond
-            // the test's patience: only the stop signal can end this in time.
-            .with_poll_schedule(Duration::from_millis(200), Duration::from_secs(30));
+            // A FIRST wait far longer than the arming delay, so the stop is certain to land while
+            // the hold sleeps. A cap far beyond the test's patience: only the stop can end this.
+            .with_poll_schedule(Duration::from_millis(400), Duration::from_secs(30));
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = stopped.clone();
         let mut ctx = ctx();
-        ctx.cwd = dir.clone();
+        ctx.cwd = std::env::temp_dir();
         ctx.cancelled = Some(Arc::new(move || flag.load(Ordering::Relaxed)));
-        // The output must stay byte-identical on every run, so the run COUNT is the only signal
-        // that the hold is under way. The marker is appended AFTER the `cat`, so a count only ever
-        // means "that run has finished" and the marker itself never disturbs the compared output.
-        let counter = dir.join("runs.txt");
-        let command = format!(
-            "sh -c 'cat {}; echo x >> {}'",
-            target.display(),
-            counter.display()
-        );
+        let command = "ps -o comm= -p 1";
 
+        // The seeding call, with the stop still clear — otherwise the held call's own run is what
+        // gets cancelled and the hold is never reached.
         bash.call(serde_json::json!({ "command": command }), &ctx)
             .await;
-        // A fixed timer is racy: on a loaded box it can elapse before the hold exists, and then
-        // the held call's own FIRST run is cancelled instead of the hold — a different path that
-        // says "cancelled by the user" and proves nothing about interrupting a hold.
-        // Stop only once TWO runs have COMPLETED — the seeding call and the held call's first run
-        // — so the stop always lands INSIDE the hold, while it sleeps, never in a run.
+
+        // Arm the stop from another thread, late enough that the held call's first run has
+        // finished and early enough to be inside the 400 ms wait. Arming before the call is racy
+        // the other way: the run is cancelled instead of the hold, which is a different path.
         let flag2 = stopped.clone();
-        let watched = counter.clone();
         std::thread::spawn(move || {
-            for _ in 0..2000 {
-                let runs = std::fs::read_to_string(&watched)
-                    .map(|s| s.lines().count())
-                    .unwrap_or(0);
-                if runs >= 2 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            std::thread::sleep(Duration::from_millis(150));
             flag2.store(true, Ordering::Relaxed);
         });
 
@@ -6852,15 +7184,16 @@ mod tests {
             .await;
         let held = started.elapsed();
         let text = outcome_text(&second);
+        // The HOLD's own wording. A run cancelled before the hold begins says "cancelled by the
+        // user" instead, so this assertion is what tells the two paths apart.
         assert!(
-            text.contains("stopped"),
-            "the hold reports the stop that ended it: {text}"
+            text.contains("the turn was stopped"),
+            "the hold must be what the stop ended: {text}"
         );
         assert!(
             held < Duration::from_secs(30),
             "the stop must end the hold before the cap: {held:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #816: `force` opts one call out of the hold even when it is a repeat, so the model keeps
@@ -6875,7 +7208,7 @@ mod tests {
             .with_poll_schedule(Duration::from_millis(10), Duration::from_secs(30));
         let mut ctx = ctx();
         ctx.cwd = dir.clone();
-        let command = format!("cat {}", target.display());
+        let command = format!("ps -p $$ -o comm= ; cat {}", target.display());
         bash.call(serde_json::json!({ "command": command }), &ctx)
             .await;
 
