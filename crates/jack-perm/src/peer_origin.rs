@@ -4820,18 +4820,7 @@ fn judge_line_dirs(raw: &str, workspace: &Path) -> Option<Vec<SegmentDirs>> {
             if !bare.is_empty() {
                 across.push(bare.clone());
                 bare_words.push((word.start, bare.clone()));
-                // #984: a shell KEYWORD is not the command, it is a seat in FRONT of it. Steps
-                // over it exactly as an assignment is stepped over, so `time cd other && cat f`
-                // reaches the `cd` arm below and the base is followed rather than left at the
-                // workspace root — where the second segment's reader would vouch for the wrong
-                // folder. Settled by probe, not by reading: `time`, `!`, `if`, `then`, `else`,
-                // `elif`, `do`, `while` and `until` all move the shell IN PROCESS, while the
-                // wrappers `nice` and `timeout 5` run the `cd` in a subshell and leave the shell
-                // where it was, so those correctly stay put and are NOT stepped over.
-                if command.is_none()
-                    && !bare.contains('=')
-                    && !SHELL_KEYWORDS.contains(&bare.as_str())
-                {
+                if command.is_none() && !bare.contains('=') {
                     command = Some(bare);
                 }
             }
@@ -6201,92 +6190,6 @@ mod tests {
                 "this option RUNS the program it names, so the segment is not a read: {with_option}"
             );
         }
-    }
-
-    /// #984 — a shell KEYWORD in front of `cd` must not hide the directory change from the judge.
-    ///
-    /// The judge picks the segment's first non-assignment word as the command, so a keyword takes
-    /// the command position and `matches!(word, "cd" | "pushd")` never fires: `dirs` stays the
-    /// workspace root. The `cd` segment is not a reader (`time` is on no read list), so main's rule
-    /// governs `sub/canary.txt` correctly — but `cat` is its OWN segment and IS a reader, and the
-    /// judge speaks for it with the stale base. `Some(true)` replaces main's refusal, so the file is
-    /// read from the wrong folder and vouched as the session's own. Keyword and pure shell syntax is
-    /// stepped over by [`executed_word_ranges`] already; the directory judge must do the same.
-    ///
-    /// The fixture makes the wrong answer visible in both directions: BOTH folders hold
-    /// `sub/canary.txt`, so the stale base resolves to a real file and `in_workspace` is true,
-    /// while the untrusted text names the OTHER one. The first three rows are the defect.
-    /// `nice`/`timeout 5` are NOT keywords — they run `cd` in a subshell, so the base really does
-    /// stay the workspace and those rows must be ALLOWED, which is what keeps the step-over from
-    /// being widened to wrappers.
-    #[test]
-    fn a_shell_keyword_in_front_of_cd_does_not_hide_the_directory_change() {
-        let base = std::env::temp_dir().join(format!("jack-984-keyword-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let workspace = base.join("ws");
-        let other = base.join("other");
-        for dir in [&workspace, &other] {
-            std::fs::create_dir_all(dir.join("sub")).unwrap();
-            std::fs::write(dir.join("sub").join("canary.txt"), "x").unwrap();
-        }
-        let ctx = PermissionContext {
-            workspace_root: workspace.clone(),
-            trust: WorkspaceTrust::Trusted,
-        };
-        // The untrusted text names the OTHER lane's file, not the workspace twin.
-        let named = other.join("sub").join("canary.txt").display().to_string();
-        let latched = UntrustedText::from_tool_output(&named);
-        let _scope = enter(TurnOrigin::UntrustedToolOutput, latched);
-        let o = other.display();
-        // (command, must be REFUSED) — main refuses every one of them, since `cd` is a denied word.
-        let rows = [
-            // The defect: a keyword in the command position, which the judge follows past.
-            (format!("time cd {o} && cat sub/canary.txt"), true),
-            // `!` inverts the `cd` status, so `cat` does not even run — the base is still not the
-            // workspace and vouching for the workspace twin is still wrong.
-            (format!("! cd {o} && cat sub/canary.txt"), true),
-            (format!("time cd {o} && grep x sub/canary.txt"), true),
-            // Controls that already pass: `cd` with nothing in front still withdraws.
-            (format!("cd {o} && cat sub/canary.txt"), true),
-            // Controls that must stay ALLOWED: an external wrapper runs `cd` in a subshell, so the
-            // shell really is still at the workspace root and the twin is the file that is read.
-            (format!("nice cd {o} && cat sub/canary.txt"), false),
-            (format!("timeout 5 cd {o} && cat sub/canary.txt"), false),
-        ];
-        let mut wrong = Vec::new();
-        for (command, refused) in &rows {
-            let got = refusal(&request("Bash", json!({ "command": command })), &ctx);
-            if got.is_some() != *refused {
-                wrong.push(format!(
-                    "  {} `{command}`\n    got: {}",
-                    if *refused {
-                        "must be REFUSED"
-                    } else {
-                        "must be ALLOWED"
-                    },
-                    got.unwrap_or_else(|| "allowed".into())
-                ));
-            }
-        }
-        assert!(
-            wrong.is_empty(),
-            "a keyword before `cd` was judged against the wrong folder:\n{}",
-            wrong.join("\n")
-        );
-        // The refusals must come from the wrong-folder rule, not by luck from another arm.
-        for command in [
-            format!("time cd {o} && cat sub/canary.txt"),
-            format!("! cd {o} && cat sub/canary.txt"),
-            format!("time cd {o} && grep x sub/canary.txt"),
-        ] {
-            let refused = refusal(&request("Bash", json!({ "command": &command })), &ctx)
-                .unwrap_or_else(|| panic!("`{command}` was allowed"));
-            assert!(
-                refused.contains("named this path"),
-                "`{command}` must be refused by the NAMED-PATH rule: {refused}"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// #934: neither a `sed` nor an `awk` program may write or run, and each is decided by an

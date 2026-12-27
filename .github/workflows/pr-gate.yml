@@ -256,7 +256,10 @@ jobs:
   test:
     name: test
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # 90, not 60 (#953): with `--no-fail-fast` a red run no longer stops at the first red file and
+    # lasts a whole green run instead — measured green 37.4 and 37.7 min on 2026-12-27, previously
+    # up to 51. The longer red run is wanted, so the budget must cover it with headroom.
+    timeout-minutes: 90
     steps:
       - name: "checkout (full history: the integrity gate needs a diff base)"
         uses: actions/checkout@v4
@@ -300,13 +303,21 @@ jobs:
       - name: integrity gate self-test (#578 — prove the refusal fires)
         run: python3 scripts/ci-test-integrity.py --self-test
 
+      # `--no-fail-fast` (#953): libtest stops a test BINARY at its first red row and cargo stops
+      # at the first red binary, so one red file hides every later one — #980's
+      # `planner_split_611` concealed `782_cost_decompose` and cost two 50-minute rounds. With the
+      # flag every binary runs to the end and every red row is named in the log. Nothing gets
+      # weaker: the same tests run, none is skipped or filtered, and cargo still exits non-zero, so
+      # this step stays red. A red run now lasts a whole green run instead of stopping early, which
+      # is why the job timeout above is 90 minutes rather than 60 (green measured 37.4 and 37.7 min
+      # on 2026-12-27, previously up to 51; the longer red run is wanted).
       - name: cargo test --workspace --features jack-tui/tui (through the integrity gate)
         run: |
           python3 scripts/ci-test-integrity.py \
             --trace target/test-trace.log \
             --sources crates \
             --base "$JACK_DIFF_BASE" \
-            --test-cmd "cargo test --workspace --features jack-tui/tui,jack-cli/tui"
+            --test-cmd "cargo test --no-fail-fast --workspace --features jack-tui/tui,jack-cli/tui"
 
       # Floor = 157 `#[test]`/`#[tokio::test]` attributes in `crates/jack-tui/src/tui.rs`, all
       # under the single `mod tests` (0 appear before it) and none carrying a `#[cfg]` or
@@ -331,6 +342,32 @@ jobs:
           n=$(count_arms "$TRACE")
           require_min "$n" "$FLOOR" || exit 1
           echo "tui arms: $n tui::tests arms ran in the required test job (floor $FLOOR)"
+
+      # `--no-fail-fast` gets every red row INTO the log instead of stopping at the first one, but a
+      # 40-plus-minute log is not a summary — hunting the later reds by eye is the very cost #953 is
+      # about. This names every red row in the run summary and in the log. `if: always()` so it runs
+      # on a red job; on a green one it says "none", which is distinguishable from a broken step.
+      - name: red rows (every FAILED test, named)
+        if: always()
+        run: |
+          set -uo pipefail
+          TRACE=target/test-trace.log
+          printf '### red rows\n\n' >> "$GITHUB_STEP_SUMMARY"
+          if [ ! -f "$TRACE" ]; then
+            printf 'the suite produced no trace at `%s`\n' "$TRACE" >> "$GITHUB_STEP_SUMMARY"
+            echo "red rows: no trace at $TRACE"
+            exit 0
+          fi
+          rows=$(grep -E '^test .+ \.\.\. FAILED' "$TRACE" | sed -E 's/^test (.+) \.\.\. FAILED/\1/' | sort -u || true)
+          n=$(printf '%s\n' "$rows" | grep -c . || true)
+          if [ "$n" -eq 0 ]; then
+            printf 'none — no test failed\n' >> "$GITHUB_STEP_SUMMARY"
+            echo "red rows: none"
+            exit 0
+          fi
+          printf -- '- `%s`\n' $rows >> "$GITHUB_STEP_SUMMARY"
+          echo "red rows ($n):"
+          printf -- '- `%s`\n' $rows
 
   # ---------------------------------------------------------------------------------------------
   # pi-regression — the permanent prompt-injection regression gate (#380 step 1).
@@ -519,25 +556,37 @@ jobs:
         id: gate_live_transport
         if: env.REQ_LIVE_TRANSPORT == '1'
         run: |
-          set -eu
+          set -uo pipefail
           if cargo metadata --no-deps --format-version 1 | grep -q '"live-transport"'; then
             echo "live-transport feature present — building + testing it"
-            cargo build -p jack-provider --features live-transport
-            cargo test  -p jack-provider --features live-transport
+            # #953, two layers. `cargo test` stops a BINARY at its first red row and cargo stops at
+            # the first red BINARY, so one red file hid all the later ones (#980's
+            # `planner_split_611` concealed `782_cost_decompose`). `cr` passes
+            # `--no-fail-fast` (every row of a binary runs) and RECORDS a red instead of aborting
+            # (every later binary runs too) — under `set -e` the first red command used to end the
+            # whole step. The step still exits non-zero, no test is skipped or filtered, so nothing
+            # gets weaker; only the early stop goes.
+            fail=0
+            cr() {
+              echo "+ cargo test --no-fail-fast $*"
+              cargo test --no-fail-fast "$@" || { echo "RED: cargo test --no-fail-fast $*"; fail=1; }
+            }
+            cargo build -p jack-provider --features live-transport || exit 1
+            cr -p jack-provider --features live-transport
             # The held-session acceptance drives the real binary against a local mock gateway, so
             # it needs the live transport compiled in and it EXECUTES here.
-            cargo test  -p jack-cli --features live-transport
+            cr -p jack-cli --features live-transport
             # #566: dynmem's live-transport tests ran in NO job before this line was added — the
             # required `test` job builds without the feature, so a `#![cfg(feature = ...)]` file
             # compiled to zero tests and every pipeline reported it green. The loopback judge needs
             # no model, no network and no judge archive.
-            cargo test -p jack-dynmem --features live-transport --test judge_loopback -- --nocapture
+            cr -p jack-dynmem --features live-transport --test judge_loopback -- --nocapture
             # A judge whose request capture blocks must not wedge the caller. Sets a process-global
             # env var to a FIFO, so it runs serially.
-            cargo test -p jack-dynmem --features live-transport --test judge_blocking -- --nocapture --test-threads=1
+            cr -p jack-dynmem --features live-transport --test judge_blocking -- --nocapture --test-threads=1
             # The sufficiency gate's judge call must return inside its own budget against a judge
             # that ACCEPTS the connection and then never answers.
-            cargo test -p jack-dynmem --features live-transport --test judge_gate_bounded -- --nocapture
+            cr -p jack-dynmem --features live-transport --test judge_gate_bounded -- --nocapture
             # #502: the resumed-lane release smoke. This is the guard that a 0.2.4164-style
             # recall-latch regression cannot ship again: a RESUMED lane whose recalled memory names
             # its own files must keep Read/Edit/Bash usable in the cwd and in an `--add-dir` root,
@@ -557,8 +606,8 @@ jobs:
             # the real log carries `test <name> ... jack: trusted …`, with the `ok` on the next
             # line). A FAILED test still fails the step via the `rc` check above.
             FLOOR=2
-            log=$(mktemp)
-            cargo test -p jack-cli --features live-transport \
+            log=$(mktemp) || exit 1
+            cargo test --no-fail-fast -p jack-cli --features live-transport \
               --test resumed_lane_release_smoke_502 -- --test-threads=1 2>&1 | tee "$log"
             rc=${PIPESTATUS[0]}
             [ "$rc" -eq 0 ] || { echo "smoke502: the suite exited $rc"; rm -f "$log"; exit "$rc"; }
@@ -575,6 +624,9 @@ jobs:
             require_min_smoke502 "$ran" "$FLOOR" || { rm -f "$log"; exit 1; }
             echo "smoke502: $ran test(s) ran (floor $FLOOR)"
             rm -f "$log"
+            # The whole point of `cr`: the step must still be RED when any suite was. Without this
+            # the recorded `fail` would be swallowed and `--no-fail-fast` would launder a red green.
+            [ "$fail" -eq 0 ] || { echo "live-transport: at least one suite was red"; exit 1; }
           else
             echo "live-transport feature not declared yet — skipping"
           fi
@@ -601,7 +653,7 @@ jobs:
           # would therefore skip the suite entirely on exactly the runner this job uses, so branch
           # on the manager instead: with one, the gate wraps the run and a leak REDs; without one,
           # the suite still runs and a red test still fails the step.
-          SUITE="cargo test -p jack-cli --features live-transport --test rerank_wiring --test rerank_gpu_wiring"
+          SUITE="cargo test --no-fail-fast -p jack-cli --features live-transport --test rerank_wiring --test rerank_gpu_wiring"
           if systemctl --user list-units --no-pager >/dev/null 2>&1; then
             echo "user systemd manager present — wrapping the suite in the leak gate"
             scripts/sage-node-leak-gate.sh --around -- $SUITE
@@ -615,7 +667,7 @@ jobs:
         run: |
           if cargo metadata --no-deps --format-version 1 | grep -q '"remote-transport"'; then
             echo "remote-transport feature present — building + testing it"
-            cargo test -p jack-mcp --features remote-transport
+            cargo test --no-fail-fast -p jack-mcp --features remote-transport
           else
             echo "remote-transport feature not declared yet — skipping"
           fi
@@ -623,20 +675,29 @@ jobs:
         id: gate_linux_sandbox
         if: env.REQ_LINUX_SANDBOX == '1'
         run: |
-          set -eu
+          set -uo pipefail
           if cargo metadata --no-deps --format-version 1 | grep -q '"linux-sandbox"'; then
             echo "linux-sandbox feature present — building + testing it"
-            cargo build -p jack-sandbox --features linux-sandbox
+            # #953: two test commands in one step — under `set -e` the first red one used to end
+            # the step and hide the second. `cr` keeps going and records the red; the step still
+            # exits non-zero.
+            fail=0
+            cr() {
+              echo "+ cargo test --no-fail-fast $*"
+              cargo test --no-fail-fast "$@" || { echo "RED: cargo test --no-fail-fast $*"; fail=1; }
+            }
+            cargo build -p jack-sandbox --features linux-sandbox || exit 1
             # `--nocapture` so the escape suite's output — including the `namespaces_supported()`
             # probe and the not-attempted disclosure — is RECORDED in the log. cargo hides a
             # PASSING test's stdout otherwise, which would leave the security proof's environment
             # unrecorded and its gaps invisible.
-            cargo test  -p jack-sandbox --features linux-sandbox -- --nocapture
+            cr -p jack-sandbox --features linux-sandbox -- --nocapture
             # The tool-path half: jack-tools FORWARDS the feature, so this builds and RUNS `Bash`
             # against the real backend — the permitted command, the write outside the roots, the
             # socket with network off, and the refused model bypass.
             echo "linux-sandbox forwarded to jack-tools — testing Bash confinement"
-            cargo test -p jack-tools --features linux-sandbox -- --nocapture
+            cr -p jack-tools --features linux-sandbox -- --nocapture
+            [ "$fail" -eq 0 ] || { echo "linux-sandbox: at least one suite was red"; exit 1; }
           else
             echo "linux-sandbox feature not declared yet — skipping"
           fi
@@ -646,7 +707,7 @@ jobs:
         run: |
           if cargo metadata --no-deps --format-version 1 | grep -q '"webfetch"'; then
             echo "webfetch feature present — building + testing it"
-            cargo test -p jack-tools --features webfetch
+            cargo test --no-fail-fast -p jack-tools --features webfetch
           else
             echo "webfetch feature not declared yet — skipping"
           fi
@@ -656,7 +717,7 @@ jobs:
         run: |
           if cargo metadata --no-deps --format-version 1 | grep -q '"grep-tool"'; then
             echo "grep-tool feature present — building + testing it"
-            cargo test -p jack-tools --features grep-tool
+            cargo test --no-fail-fast -p jack-tools --features grep-tool
           else
             echo "grep-tool feature not declared yet — skipping"
           fi
@@ -671,7 +732,7 @@ jobs:
           echo "herdr feature present — building + testing the pane bridge"
           FLOOR=1
           log=$(mktemp)
-          cargo test -p jack-tui --features herdr 2>&1 | tee "$log"
+          cargo test --no-fail-fast -p jack-tui --features herdr 2>&1 | tee "$log"
           rc=${PIPESTATUS[0]}
           [ "$rc" -eq 0 ] || { echo "herdr: the suite exited $rc"; rm -f "$log"; exit "$rc"; }
           ran=$(grep -cE '^test herdr::[^ ]* \.\.\. (ok|FAILED)$' "$log" || true)
@@ -784,7 +845,7 @@ jobs:
           # ... and the real count must be ACCEPTED. TEED with pipefail set inside the block:
           # without it the pipeline status is `tee`'s and a RED suite launders into a green job.
           log=$(mktemp)
-          cargo test -p jack-cli --features tui --test tui_pty 2>&1 | tee "$log"
+          cargo test --no-fail-fast -p jack-cli --features tui --test tui_pty 2>&1 | tee "$log"
           rc=${PIPESTATUS[0]}
           [ "$rc" -eq 0 ] || { echo "tui_pty: the suite exited $rc"; rm -f "$log"; exit "$rc"; }
           summary=$(grep -E '^test result:' "$log" | tail -1 || true)
@@ -808,7 +869,7 @@ jobs:
           set -uo pipefail
           FLOOR=1
           log=$(mktemp)
-          cargo test -p jack-cli --features tui --test queued_after_commit_497 2>&1 | tee "$log"
+          cargo test --no-fail-fast -p jack-cli --features tui --test queued_after_commit_497 2>&1 | tee "$log"
           rc=${PIPESTATUS[0]}
           [ "$rc" -eq 0 ] || { echo "queued_after_commit_497: the suite exited $rc"; rm -f "$log"; exit "$rc"; }
           # The pattern stops after `test <name> ... `: the test spawns the real binary under a pty
