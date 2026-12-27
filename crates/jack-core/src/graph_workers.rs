@@ -506,26 +506,6 @@ fn declares_worktree(fields: &serde_json::Value) -> bool {
         .is_some()
 }
 
-/// Whether a subtask's brief **asks for a change**, read off the brief record's typed flag.
-///
-/// #120 F1: the end-of-subtask verdict has to know whether "the child wrote nothing" is a failure
-/// or a normal outcome — a reader legitimately writes nothing, a change-asker that writes nothing
-/// gave up. That is a property of the brief **record**: the `asks_for_change` flag the planner
-/// stamps when it creates the node, falling back to the typed `kind` enum it also stamps
-/// (`SubtaskKind::asks_for_change`, #641). Never a scan of the brief's prose (#702).
-///
-/// A node that carries neither abstains (`false`). Absence is not permission: `SubtaskKind::of_fields`
-/// says `None` for an unkinded record, so such a node is never judged a change-asker.
-fn brief_asks_for_change(fields: &serde_json::Value) -> bool {
-    if let Some(flag) = fields
-        .get("asks_for_change")
-        .and_then(serde_json::Value::as_bool)
-    {
-        return flag;
-    }
-    jack_graph::SubtaskKind::of_fields(fields).is_some_and(jack_graph::SubtaskKind::asks_for_change)
-}
-
 /// The `ToolOutput.outcome` key carrying a child's `Edit`/`Write` call count (#120 F1).
 ///
 /// The count rides the spawn result's structured `outcome` — the typed per-tool result object the
@@ -549,8 +529,8 @@ pub fn writes_from_outcome(outcome: Option<&serde_json::Value>) -> Option<usize>
         .and_then(|n| usize::try_from(n).ok())
 }
 
-/// The reason line for a **silent give-up** (#120 F1): the brief asked for a change, the child made
-/// no `Edit`/`Write` call, and it ended cleanly of its own accord.
+/// The reason line for a **silent give-up** (#120 F1, narrowed by #956): the row declared files to
+/// write, the child made no `Edit`/`Write` call, and it ended cleanly of its own accord.
 ///
 /// Stamped `landed=none` because that is the verdict the lead has to act on: this row is not done
 /// work, it is a request nobody carried out. The line still names the brief, the elapsed time and
@@ -558,7 +538,7 @@ pub fn writes_from_outcome(outcome: Option<&serde_json::Value>) -> Option<usize>
 fn silent_giveup_reason(prompt: &str, wall_ms: u64, attempt: usize) -> String {
     let brief: String = prompt.trim().chars().take(ATTEMPT_BRIEF_CHARS).collect();
     format!(
-        "landed=none: the brief asks for a change and the child made no Edit/Write call — it \
+        "landed=none: the row declared files to write and the child made no write call — it \
          ended cleanly after {wall_ms} ms on attempt {attempt}, trying: {brief}; the report it \
          handed back is not a result. Re-plan: do the work yourself, or re-issue the brief."
     )
@@ -655,15 +635,20 @@ pub struct SubtaskRun {
     pub failure: Option<Failure>,
     /// What it used.
     pub spent: Spent,
-    /// How many `Edit`/`Write` calls the child actually made (#120 F1), or `None` when the
-    /// executor could not measure them.
+    /// How many write calls the child actually made (#120 F1), or `None` when the executor could
+    /// not measure them.
     ///
-    /// Typed rather than inferred: the pool weighs this count against the brief's own
-    /// `asks_for_change` flag to decide whether a change-asking subtask that wrote nothing gave up.
-    /// A reader that writes nothing is ordinary; a change-asker that writes nothing is not.
+    /// A write call is an `Edit`/`Write` **or a shell call that proves it writes** (#875 M2:
+    /// `write_calls` counts through `is_write_at_all`), so `sed -i`, a script that rewrites its
+    /// file, is a write here. What is left out is the shell call whose text does not prove a write:
+    /// this counts what the child's calls show, not what the filesystem ended up holding.
+    ///
+    /// Typed rather than inferred: the pool weighs this count against the row's own declared write
+    /// set (#956) to decide whether a row that had files to change and changed none gave up. A row
+    /// that declared nothing had nothing to change, so writing nothing is its normal outcome.
     ///
     /// `None` is an **abstention**, not a zero: an executor that cannot measure the count must not
-    /// make every change-asking brief read as a silent give-up, so the verdict is only taken where
+    /// make every file-declaring row read as a silent give-up, so the verdict is only taken where
     /// the count is actually known.
     pub writes: Option<usize>,
 }
@@ -1711,6 +1696,29 @@ pub(crate) fn run_graph_workers_with_cancel(
                 .node(id)
                 .and_then(|node| write_set_of(&node.fields))
                 .map(|files| files.into_iter().collect::<Vec<_>>());
+            // #956: whether the row DECLARED files to write. This alone decides whether a clean
+            // ending with zero writes is a give-up — a row that named files and changed none of them
+            // did not do the work, while a row that named none had nothing to change and its report
+            // IS the result. Read off the record, not the brief's prose (#702): the word "fix" in a
+            // sentence does not make the row a change. Read here because `execute` consumes `declared`.
+            let declares_files = declared.as_ref().is_some_and(|files| !files.is_empty());
+            // #956: the third state — the plan said NOTHING about files, but the row does ask for a
+            // change (`kind: "edit"`, or the row's own flag). Nothing can be proven either way: no
+            // declared file exists to have left changed, so the give-up verdict cannot fire on this
+            // row, and it must not, because a plain `fix it` row that silently wrote nothing would
+            // then be reported as ordinary work. The row is DONE and its report is kept; the line
+            // below puts "changed no file" beside that report so the lead can judge for itself
+            // instead of the pool deciding. An explicitly empty set is the row's own positive claim
+            // that it writes nothing and needs no remark.
+            let quiet_change = declared.is_none()
+                && graph.node(id).is_some_and(|node| {
+                    node.fields
+                        .get("asks_for_change")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
+                        || jack_graph::SubtaskKind::of_fields(&node.fields)
+                            .is_some_and(jack_graph::SubtaskKind::asks_for_change)
+                });
             // Captured rather than inlined so the failure arm can name what was tried: the brief IS
             // the attempt, and a reason that says only "it failed" leaves the planner guessing which
             // brief to change.
@@ -1725,11 +1733,6 @@ pub(crate) fn run_graph_workers_with_cancel(
                 .node(id)
                 .filter(|node| declares_worktree(&node.fields))
                 .map(|_| crate::agents::Isolation::Worktree);
-            // #120 F1: whether the brief ASKS FOR A CHANGE, read off the node record's typed flag —
-            // never the brief's prose (#702). A change-asking row that wrote nothing is a give-up.
-            let brief_asks_for_change = graph
-                .node(id)
-                .is_some_and(|node| brief_asks_for_change(&node.fields));
             let run = execute(id, &prompt, declared, isolation);
             let wall_ms = run
                 .spent
@@ -1777,12 +1780,13 @@ pub(crate) fn run_graph_workers_with_cancel(
                     .ok();
                 return Err(Failure::Hard);
             }
-            // #120 F1: a change-asking brief whose child made ZERO `Edit`/`Write` calls and ended
-            // cleanly is a silent give-up, not done work. The verdict reads the node's typed
-            // `asks_for_change` flag and the child's own write count; it never scans prose (#702).
-            // Stamped `landed=none` and handed back as unfinished so the lead can re-plan or do it
-            // itself, instead of the pool retiring the row `Done` on a report that changed nothing.
-            if brief_asks_for_change && run.writes == Some(0) {
+            // #956: a row that declared FILES and had none of them changed is a give-up, however
+            // cleanly it ended. A row that declared none had nothing to change, so its report IS the
+            // result and the row is done — the request's wording decides nothing. The verdict reads
+            // the row's own write set and the child's write count, both typed, never the prose (#702).
+            // Stamped `landed=none` and handed back so the lead can re-plan or do it itself, instead
+            // of the pool retiring the row `Done` on a report that changed nothing.
+            if declares_files && run.writes == Some(0) {
                 let attempt = prior_attempts.saturating_add(1);
                 let reason = silent_giveup_reason(&prompt, wall_ms, attempt);
                 reasons
@@ -1793,10 +1797,22 @@ pub(crate) fn run_graph_workers_with_cancel(
                 return Err(Failure::Hard);
             }
             // Record what the sub-agent produced as an observation the next subtask can derive from.
+            // #956: a row that asked for a change but declared no files is DONE, and the remark goes
+            // beside its report in the same observation, so the lead reads "changed no file" and can
+            // judge for itself. Not a failure, not handed back, not re-run by the pool — nothing here
+            // can tell a plain `fix it` that did nothing from one that reported a real result.
+            let content = if quiet_change && run.writes == Some(0) {
+                format!(
+                    "changed no file (this row declared none, so the report is the result)\n\n{}",
+                    run.content
+                )
+            } else {
+                run.content.clone()
+            };
             append_observation(
                 journal,
                 id,
-                &run.content,
+                &content,
                 wall_ms,
                 prior_attempts.saturating_add(1),
             );
@@ -3693,15 +3709,15 @@ mod tests {
         }
     }
 
-    /// #120 F1: a brief that asks for a change and a child that made **zero** `Edit`/`Write`
-    /// calls is not done work, however cleanly it ended.
+    /// #120 F1, narrowed by #956: a row that declared FILES to write and whose child made **zero**
+    /// `Edit`/`Write` calls is not done work, however cleanly it ended.
     ///
     /// The child here ends on `EndTurn` with a real report and `is_error: false`, which is exactly
     /// the silent give-up the census found: 9 of the 14 zero-landing change-asking subtasks looked
-    /// like this. The record says the brief asks for a change (`kind: "edit"`), so the pool must
-    /// stamp the row `landed=none` and hand it back instead of retiring it `Done`.
+    /// like this. The row names `src/parser.rs` in its write set, so the pool must stamp the row
+    /// `landed=none` and hand it back instead of retiring it `Done`.
     #[test]
-    fn a_change_asking_subtask_that_wrote_nothing_is_stamped_landed_none() {
+    fn a_row_that_declared_a_file_and_wrote_nothing_is_stamped_landed_none() {
         let dir = scratch("silent-giveup");
         let journal = Journal::new(dir.join("g.ndjson"));
         journal
@@ -3713,6 +3729,7 @@ mod tests {
                     "summary": "fix the parser",
                     "kind": "edit",
                     "asks_for_change": true,
+                    "write_set": ["src/parser.rs"],
                 }),
             })
             .expect("append");
@@ -3728,7 +3745,7 @@ mod tests {
 
         assert_eq!(
             report.done, 0,
-            "a change-asking row that made no Edit/Write call is not done"
+            "a change-asking row that made no write call is not done"
         );
         assert_eq!(
             report.exhausted, 1,
@@ -3756,9 +3773,105 @@ mod tests {
         );
     }
 
-    /// The other half of the rule: the verdict comes from the brief's **typed** flag, never its
-    /// prose. A read-only brief whose summary reads like a change (`fix the parser`) with a typed
-    /// `kind: "investigate"` is a normal finding, so writing nothing is not a give-up.
+    /// #956 RED: a row that declared an EMPTY write set had nothing to change, so its report IS the
+    /// result — even when its own text reads like work. The row here says "how it would be fixed",
+    /// which is why the old prose-shaped verdict threw the answer away and the lead did it twice.
+    #[test]
+    fn a_row_with_an_empty_write_set_that_reports_is_done() {
+        let dir = scratch("empty-set-report");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "a".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: json!({
+                    "summary": "say how it would be fixed",
+                    "kind": "edit",
+                    "asks_for_change": true,
+                    "write_set": [],
+                }),
+            })
+            .expect("append");
+
+        let report = run_graph_workers(
+            &journal,
+            dir.join("claims"),
+            |_id, _prompt, _declared, _iso| {
+                SubtaskRun::done("it would be fixed by lowercasing the key first.", 11)
+                    .with_writes(0)
+            },
+        )
+        .expect("a report with nothing declared is a normal outcome");
+
+        assert_eq!(
+            report.done, 1,
+            "an empty write set makes the report the result"
+        );
+        assert_eq!(report.exhausted, 0, "nothing is handed back for re-plan");
+        assert_eq!(
+            journal.replay().expect("replay").state("a"),
+            Some(NodeState::Done)
+        );
+    }
+
+    /// #956 RED: the third state — the plan said nothing about files, but the row asks for a change
+    /// (`kind: "edit"`). Nothing can be proven, so the row is DONE and the report is kept; the line
+    /// the lead reads carries "changed no file" beside it, so the lead can see a real give-up and
+    /// decide for itself. Not failed, not handed back, not re-run.
+    #[test]
+    fn a_change_asking_row_with_no_write_set_is_done_and_says_it_changed_nothing() {
+        let dir = scratch("no-set-change-ask");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "a".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: json!({
+                    "summary": "fix the parser",
+                    "kind": "edit",
+                    "asks_for_change": true,
+                }),
+            })
+            .expect("append");
+
+        let report = run_graph_workers(
+            &journal,
+            dir.join("claims"),
+            |_id, _prompt, _declared, _iso| {
+                SubtaskRun::done("the key is lowercased here already.", 12).with_writes(0)
+            },
+        )
+        .expect("a report with nothing declared is a normal outcome");
+
+        assert_eq!(report.done, 1, "it is done, not failed");
+        assert_eq!(report.exhausted, 0, "and not handed back for re-plan");
+        assert_eq!(
+            journal.replay().expect("replay").state("a"),
+            Some(NodeState::Done),
+            "the pool retires the row"
+        );
+        let kept = journal
+            .replay()
+            .expect("replay")
+            .nodes()
+            .filter(|node| node.kind == NodeKind::Observation)
+            .map(|node| node.fields.to_string())
+            .collect::<String>();
+        assert!(
+            kept.contains("changed no file"),
+            "the remark is beside the report: {kept:?}"
+        );
+        assert!(
+            kept.contains("lowercased"),
+            "and the report itself is kept: {kept:?}"
+        );
+    }
+
+    /// The other half of the rule: the verdict comes from the row's **typed** write set, never its
+    /// prose. A read-only row whose summary reads like a change (`fix the parser`) declares nothing,
+    /// so writing nothing is a normal finding.
     #[test]
     fn a_reader_brief_that_wrote_nothing_is_not_a_give_up_however_it_reads() {
         let dir = scratch("silent-giveup-reader");
