@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 33] = [
+const CHECK_IDS: [&str; 34] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -89,6 +89,10 @@ const CHECK_IDS: [&str; 33] = [
     "lesson-file-writes",
     "lesson-copy-pending",
     "lesson-candidate-flood",
+    // #968: the fourth row of that group — a walk cut by the page budget or the node's answer. It
+    // sits beside the flood row, as `run_all` places it: both say the store a session reads is not
+    // the whole set, one by too much piled on top and one by too little underneath.
+    "lesson-pull-incomplete",
     // #825: the ceilings row, beside the lesson store it is armed with — both are reasoning-agent
     // rows and an inert arm is exactly what the pair is there to name.
     "ceilings-clear-route",
@@ -860,6 +864,17 @@ fn a_healthy_stub_stack_passes_every_check_and_exits_zero() {
         evidence(&report, "binary-not-replaced")
     );
 
+    // #968: the pull-hold row, and it must PASS on a fresh home rather than SKIP — an empty fault
+    // list is a real, checkable answer ("no domain was cut"), and a row that vanishes when nothing
+    // is wrong cannot be told apart from one that was never wired. Its neighbour
+    // `lesson-candidate-flood` skips here for the opposite reason: it needs a scope to drown.
+    assert_eq!(level(&report, "lesson-pull-incomplete"), "PASS");
+    assert!(
+        evidence(&report, "lesson-pull-incomplete").contains("read to its end"),
+        "an uncut store must say so: {}",
+        evidence(&report, "lesson-pull-incomplete")
+    );
+
     assert_eq!(report["failed"], json!(0));
     // Two WARNs, not one: `judge-off-host` as before, plus `dynmem-index` — with the backend now
     // sqlite by default and this install's store unmigrated, that row warns instead of skipping.
@@ -884,6 +899,12 @@ fn a_healthy_stub_stack_passes_every_check_and_exits_zero() {
     assert!(
         text.contains("fix: point JACK_JUDGE_URL"),
         "a WARN must carry its fix line: {text}"
+    );
+    // #968: the pull-hold row renders as a plain PASS line — there is no `vitals:` prefix to find,
+    // because nothing is held.
+    assert!(
+        text.contains("PASS  lesson-pull-incomplete"),
+        "the uncut store must render its PASS line: {text}"
     );
 }
 

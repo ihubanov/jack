@@ -1169,6 +1169,12 @@ struct CommitWorker {
 /// One queued commit, run by the worker against a surface of its own.
 type CommitJob = Box<dyn FnOnce(&SageSurface) + Send>;
 
+/// #968 p1: a domain walk as this surface answers it — no live wire at all (`None`), else the rows
+/// and whether the walk reached the domain's end. Named because the bare tuple trips
+/// `clippy::type_complexity`.
+#[cfg(feature = "live-transport")]
+type DomainWalk = Result<(Vec<(String, String)>, bool), SageError>;
+
 /// **#733** — the backoff and reported-transition state for re-attaching a restarted node.
 ///
 /// A managed node that is restarted (SIGTERM, then a respawn on a new port) leaves a running
@@ -1987,13 +1993,10 @@ impl SageSurface {
             .live(|live| live.write_domain_memory(domain, content))
     }
 
-    /// #397: every memory in `domain`, in storage order, through the live wire. `None` when this
-    /// surface has no live wire.
+    /// #968 p1: the boolean is whether the walk reached the domain's end; `false` means the rows are a
+    /// front slice that a push must not be run against.
     #[cfg(feature = "live-transport")]
-    pub(crate) fn list_domain_memories(
-        &self,
-        domain: &str,
-    ) -> Option<Result<Vec<(String, String)>, SageError>> {
+    pub(crate) fn list_domain_memories(&self, domain: &str) -> Option<DomainWalk> {
         self.sage
             .client()
             .transport()

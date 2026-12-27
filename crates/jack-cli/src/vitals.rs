@@ -385,6 +385,13 @@ pub enum Expectation {
     /// nothing can adopt, and it reads exactly like a domain that is simply learning. FAIL past the
     /// bound, with the scope named.
     LessonCandidateFlood,
+    /// Every lesson scope's node domain was read to its end — #968 p1.
+    ///
+    /// The pull keeps whatever a cut walk returned, but the push is NOT run against it: the rows are
+    /// a latest-first front slice, so a push would compare against a list without its oldest sets and
+    /// write every set behind the cut again — the old growth. WARN, naming the domain and the rows
+    /// seen; the next complete walk clears it.
+    LessonPullIncomplete,
 }
 
 impl Expectation {
@@ -427,6 +434,7 @@ impl Expectation {
             Self::LessonFileWrites => "lesson-file-writes",
             Self::LessonCopyPending => "lesson-copy-pending",
             Self::LessonCandidateFlood => "lesson-candidate-flood",
+            Self::LessonPullIncomplete => "lesson-pull-incomplete",
         }
     }
 
@@ -535,6 +543,9 @@ impl Expectation {
             }
             Self::LessonCandidateFlood => {
                 "no scope holds more than ten candidates newer than its live set (#957)"
+            }
+            Self::LessonPullIncomplete => {
+                "every lesson domain was read to its end, so no push is held back (#968)"
             }
         }
     }
@@ -694,6 +705,12 @@ impl Expectation {
                  from under that many newer candidates. Read the domain's trial scores — if the live \
                  set is still the best one, commit it again to move it back to the head; if the \
                  candidates really are better, the trial ranking is not running at all",
+            ),
+            Self::LessonPullIncomplete => Some(
+                "the read stopped early — the page budget or the node's answer cut the walk. The pull \
+                 kept the newest rows and the push is held back until a walk reaches the end: check \
+                 the node answers /v1/memory/list promptly, then restart the session so the next \
+                 start walks the domain again",
             ),
         }
     }
@@ -869,6 +886,7 @@ pub fn run_all() -> Vec<Check> {
         check_lesson_file_writes(config_home.as_deref()),
         check_lesson_copy_pending(config_home.as_deref()),
         check_lesson_candidate_flood(config_home.as_deref()),
+        check_lesson_pull_incomplete(config_home.as_deref()),
         check_ceilings_clear_route(),
         check_stop_evidence(config_home.as_deref()),
         check_outcome_feedback(config_home.as_deref()),
@@ -1136,6 +1154,10 @@ pub fn run_fast() -> Vec<Check> {
         }),
         timed_fast_check("lesson-candidate-flood", || {
             check_lesson_candidate_flood(config_home.as_deref())
+        }),
+        // #968 p1: a marker read, so the startup subset too — a cut walk holds every push back.
+        timed_fast_check("lesson-pull-incomplete", || {
+            check_lesson_pull_incomplete(config_home.as_deref())
         }),
         timed_fast_check("ceilings-clear-route", check_ceilings_clear_route),
         timed_fast_check("stop-evidence", || {
@@ -4212,6 +4234,32 @@ fn check_lesson_copy_pending(config_home: Option<&Path>) -> Check {
             "{} scope(s) have had their node copy owed for over a day — the file holds them, so \
              nothing is lost, but the node has not taken them: {named}",
             stale.len()
+        ),
+    )
+}
+
+/// #968 p1: every scope's node read reached the domain's end, so no push is held back.
+#[must_use]
+fn check_lesson_pull_incomplete(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::LessonPullIncomplete;
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let cut = crate::lesson_store::incomplete_pulls(&lessons_health_root(home));
+    if cut.is_empty() {
+        return Check::pass(expectation, "every lesson domain was read to its end");
+    }
+    let named = cut
+        .iter()
+        .map(|(scope, rows)| format!("{scope} ({rows} rows)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Check::warn(
+        expectation,
+        format!(
+            "{} lesson domain(s) were not read to their end, so their push is held back until a \
+             walk completes — the pull kept the newest rows only: {named}",
+            cut.len()
         ),
     )
 }

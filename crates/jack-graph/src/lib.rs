@@ -1908,6 +1908,7 @@ mod tests {
                 match_text: "retry".to_string(),
             }],
             completing: None,
+            situation_key: String::new(),
             prefilter: Prefilter {
                 passed: true,
                 survivors: 1,
@@ -2034,6 +2035,7 @@ mod tests {
             generation: None,
             options: Vec::new(),
             completing: None,
+            situation_key: String::new(),
             prefilter: Prefilter {
                 passed: false,
                 survivors: 0,

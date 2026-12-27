@@ -10538,6 +10538,22 @@ impl Agent {
                         Some(class) => format!(" failure={}", class.tag()),
                         None => String::new(),
                     };
+                    // #957 A: the SITUATION KEY, `tool/class/family`, stamped here because this is
+                    // the one place the class is TYPED rather than read out of result prose. The
+                    // measurement behind the issue is what makes it necessary: 0 of 25085 directives
+                    // carried `match=known`, so every hint was given blind and an `AVOID` (which
+                    // needs a known situation to act) could never fire. A failed call always gets a
+                    // key — an unplaceable one says `unknown/unknown/unknown` so miss rate is
+                    // countable instead of the field being absent.
+                    let situation_key = crate::situation_key::key_of(
+                        &name,
+                        failure_class.as_ref(),
+                        input.get("command").and_then(Value::as_str),
+                    );
+                    let situation = match &situation_key {
+                        Some(key) => format!(" situation={key}"),
+                        None => String::new(),
+                    };
                     // #695: settle any recovery steer this call answers. Asked per call, once the
                     // call's own outcome is known, because the rule is about what FOLLOWS a steer:
                     // the same failure recurring means the steer did not work, a success means it
@@ -10570,7 +10586,7 @@ impl Agent {
                         let input_fields = log_input_field(&name, &input);
                         jack_provider::debug::log(&format!(
                             "tool-call name={name} call_id={id} outcome={} duration_ms={} \
-                             agent={}{failure}{input_fields}",
+                             agent={}{failure}{situation}{input_fields}",
                             if call_failed { "error" } else { "ok" },
                             started.elapsed().as_millis(),
                             self.config.agent_id.as_deref().unwrap_or("main"),
@@ -10705,6 +10721,9 @@ impl Agent {
                                 round_calls,
                                 round_failed,
                                 refused,
+                                // #957 A: the key the debug line just stamped, so the consult and
+                                // the log row name the same situation.
+                                situation_key: situation_key.as_deref().unwrap_or_default(),
                             };
                             let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
                             if let Some(consultation) = window.consult_recovery(seq, &state) {
@@ -24465,6 +24484,7 @@ mod tests {
             origin: Origin::Legacy,
         };
         let record = jack_graph::choice::ChoiceRecord {
+            situation_key: String::new(),
             seq: 0,
             ts: 0,
             domain: "recovery".to_string(),

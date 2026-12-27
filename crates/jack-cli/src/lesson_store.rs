@@ -77,12 +77,17 @@ pub trait LessonNode: Send + Sync {
     /// [`StoreError::Io`] when the node is unreachable or refuses the write.
     fn write_memory(&self, domain: &str, content: &str) -> Result<String, StoreError>;
 
-    /// Every memory in `domain`, in storage order, as `(memory_id, content)`.
+    /// Every memory in `domain`, in storage order, as `(memory_id, content)`, and whether the read
+    /// reached the domain's END.
+    ///
+    /// #968 p1: the boolean is not decoration. `false` means the rows are a FRONT SLICE — the
+    /// newest rows, since the route answers newest-first — so the pull may keep them, but a push
+    /// against them would miss every set that sits behind the cut and write the same sets again.
     ///
     /// # Errors
     ///
     /// [`StoreError::Io`] when the node is unreachable or refuses the read.
-    fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError>;
+    fn list_memories(&self, domain: &str) -> Result<(Vec<(String, String)>, bool), StoreError>;
 }
 
 /// The lesson record as one node memory payload: the existing `lessons.jsonl` lesson shape plus
@@ -193,7 +198,15 @@ fn write_atomically(path: &std::path::Path, body: &[u8]) {
     let Some(name) = path.file_name() else {
         return;
     };
-    let temp = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
+    // #968 LOW: a PER-PID temp. The name used to be fixed, so two processes marking the same scope
+    // opened the same path and both renamed it — the loser could publish the other's half-written
+    // body. Only the row count is at stake (the state is re-derived on the next walk), but a unique
+    // temp makes the rename publish a whole file.
+    let temp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
     // #964 fc33 p3: the TEMP file is owner only too, not just the marker it becomes — it holds the
     // same content and lives in the same folder, so a `0644` temp would be the leak the folder and
     // the rename are there to close. `open_private_truncate` narrows an existing one on its handle.
@@ -208,6 +221,94 @@ fn write_atomically(path: &std::path::Path, body: &[u8]) {
 /// #957: the copy owed for `scope` landed, so its marker goes.
 pub fn clear_pending_marker(root: &std::path::Path, scope: &LessonScope) {
     let _ = std::fs::remove_file(health_dir(root).join(format!("{}.owed", marker_name(scope))));
+}
+
+/// #968 p2: record that `scope`'s node domain was NOT read to its end.
+///
+/// This is the one durable sign that a walk was cut — the walk itself is stateless now (p1), so
+/// nothing resumes and nothing else carries the fact. It lives here, with the owed and fault markers,
+/// under the lessons `health/` folder and through the same owner-only choke point: the SAGE node's
+/// own `~/.jack/sage` is not where lesson health belongs and goes past `JACK_CONFIG_DIR`.
+///
+/// The body is the row count seen, for the vitals text. Best-effort like every other marker.
+pub fn pull_incomplete_marker(root: &std::path::Path, scope: &LessonScope, rows: usize) {
+    let dir = health_dir(root);
+    let _ = jack_config::create_private_dir_all(&dir);
+    write_atomically(
+        &dir.join(format!("{}.pull", marker_name(scope))),
+        rows.to_string().as_bytes(),
+    );
+}
+
+/// #968: the next COMPLETE walk of `scope` clears the mark.
+pub fn clear_pull_marker(root: &std::path::Path, scope: &LessonScope) {
+    let _ = std::fs::remove_file(health_dir(root).join(format!("{}.pull", marker_name(scope))));
+}
+
+/// #968 LOW: how long a marker whose scope FILE is absent is kept before it is dropped.
+///
+/// The file has to be allowed to be absent, because a cut read that pulls nothing writes no file: the
+/// marker is the only thing on disk for that scope until a set arrives. So the absence alone cannot
+/// mean staleness — only an absence that has lasted. A scope deleted or renamed leaves its marker
+/// untouched, so the age is what separates the two.
+const STALE_PULL_MARKER: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// #968: the scopes whose last node read was cut, as `(scope name, rows seen)`.
+///
+/// Cleared only by a complete walk, so this stands until the node is read out — which is what makes it
+/// a faithful "the node has not been read whole" signal rather than a transient.
+///
+/// #968 LOW: a marker older than [`STALE_PULL_MARKER`] whose scope FILE is gone (deleted, or a lane
+/// renamed) is dropped here. Nothing walks a scope that has no file, so no later read would ever
+/// clear it, and vitals would warn about it forever. The name is the scope file's own, so
+/// `root.join(name)` is the file it belongs to.
+pub fn incomplete_pulls(root: &std::path::Path) -> Vec<(String, u64)> {
+    let dir = health_dir(root);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut cut = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".pull")) else {
+            continue;
+        };
+        // #968 sec p1: the scope FILE alone is not the test for "live". The mark is renewed only by
+        // a WRITE and never by a start, so a scope whose only recent change was an outbound copy
+        // sits on an old mtime while its cut is still in force — the age test alone dropped the sign
+        // and vitals stopped warning about a hold that was real. The `.owed` marker is the second
+        // sign of life: a scope still owing the node a copy is live even with its file gone. Only
+        // with BOTH signs absent, and the age past the window, is the marker a leftover.
+        let owed = dir.join(format!("{}.owed", name));
+        if !root.join(name).exists() && !owed.exists() && marker_is_stale(&entry) {
+            // Best-effort: the marker is inert either way, so a failed unlink only keeps a stale row.
+            let _ = std::fs::remove_file(entry.path());
+            jack_provider::debug::log(&format!(
+                "#968: dropped the pull marker of `{name}` — no scope file, no owed set, and older \
+                 than {}s",
+                STALE_PULL_MARKER.as_secs()
+            ));
+            continue;
+        }
+        let rows = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|body| body.trim().parse().ok())
+            .unwrap_or(0);
+        cut.push((name.to_string(), rows));
+    }
+    cut.sort();
+    cut
+}
+
+/// Whether `entry` is older than [`STALE_PULL_MARKER`]. An mtime we cannot read counts as NOT stale,
+/// so an unreadable stamp keeps the marker rather than dropping a live one.
+fn marker_is_stale(entry: &std::fs::DirEntry) -> bool {
+    entry
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > STALE_PULL_MARKER)
 }
 
 /// #957: copies owed for longer than `max_age`, oldest first, as `(scope name, age in seconds)`.
@@ -292,6 +393,56 @@ pub fn file_faults(root: &std::path::Path) -> Vec<(String, String)> {
     faults
 }
 
+/// #968 H1: what a `sync_scope` did, so a caller cannot mistake "no error" for "pushed".
+///
+/// A cut read skips the push on purpose, so `Pushed` is the only answer that means the node holds
+/// the file's sets. `Skipped` is the one the owed marker exists for, and it must survive the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncOutcome {
+    /// The push ran; the node holds the file's sets.
+    Pushed,
+    /// The read was cut, so the push did not run and the copy is still owed.
+    Skipped,
+}
+
+/// #968 M2: a domain read WITH its completeness, as a CASE.
+///
+/// The flag used to be the second half of a tuple, so `let (rows, _complete) = …` silently threw it
+/// away — which is how the upload path kept comparing a local file against a front slice. As a match
+/// the caller still has to name the case to get at the rows, and `is_complete` reads as a sentence.
+enum DomainRows<T> {
+    /// The walk reached the domain's end: the rows are the whole domain.
+    Complete(T),
+    /// The walk was cut: the rows are the front, and sets may sit behind it.
+    Cut(T),
+}
+
+impl<T> DomainRows<T> {
+    fn of(rows: T, complete: bool) -> Self {
+        if complete {
+            Self::Complete(rows)
+        } else {
+            Self::Cut(rows)
+        }
+    }
+
+    fn rows(&self) -> &T {
+        match self {
+            Self::Complete(rows) | Self::Cut(rows) => rows,
+        }
+    }
+
+    fn into_rows(self) -> T {
+        match self {
+            Self::Complete(rows) | Self::Cut(rows) => rows,
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        matches!(self, Self::Complete(_))
+    }
+}
+
 impl NodeLessonStore {
     /// Wrap a node and the file store that is the session's only store.
     #[must_use]
@@ -368,8 +519,11 @@ impl NodeLessonStore {
             };
             let copy = NodeLessonStore::new(Arc::clone(&node), Arc::clone(&fallback));
             match copy.sync_scope(&scope, pull) {
-                // The node holds the file's sets, so the owed marker goes (#957 vitals).
-                Ok(()) => clear_pending_marker(fallback.root(), &scope),
+                // #968 H1: only a push that RAN means the node holds the file's sets. A cut read
+                // returns `Skipped`, and clearing the marker then would erase exactly the case the
+                // marker exists for while the backlog grows.
+                Ok(SyncOutcome::Pushed) => clear_pending_marker(fallback.root(), &scope),
+                Ok(SyncOutcome::Skipped) => {}
                 Err(err) => {
                     jack_provider::debug::log(&format!(
                         "#957: the background SAGE copy of `{}` failed ({err}); the file store holds \
@@ -440,7 +594,10 @@ impl NodeLessonStore {
         // #964 L6: ONE listing for the whole pass, parsed twice off the same rows. Both halves below
         // need the domain's records, and asking `node_generations` here and `node_pointer` at the end
         // was two full listings per push — on the route with the row limit that matters.
-        let node_id_rows = self.rows_with_ids(scope)?;
+        // The push only runs behind a complete pull (`sync_scope`), so the case is not re-checked
+        // here — it is read through the accessor.
+        let listed = self.rows_with_ids(scope)?;
+        let node_id_rows = listed.rows();
         let node_rows: Vec<Value> = node_id_rows
             .iter()
             .map(|(_memory_id, value)| value.clone())
@@ -524,7 +681,7 @@ impl NodeLessonStore {
                 from_failure: generation.from_failure.clone(),
                 trial: generation.trial,
             };
-            let stored = self.write_generation_with(scope, &pushed, &node_id_rows)?;
+            let stored = self.write_generation_with(scope, &pushed, node_id_rows)?;
             // #964 H1/L4: the amend names the FILE's number, not the node's. Under a collision the
             // two differ, and the file never allocated the number the node chose — amending with it
             // was refused as an absent generation. Only the node's ids are grafted on; the file's
@@ -629,11 +786,26 @@ impl NodeLessonStore {
     /// generation row, so a set whose generation row is present is whole. The file's own append
     /// keeps the file's numbering honest and mints the file's ids; the node's number is only adopted
     /// when it is free here.
-    fn pull_scope(&self, scope: &LessonScope) -> Result<usize, StoreError> {
-        let rows = self.rows(scope)?;
+    fn pull_scope(&self, scope: &LessonScope) -> Result<(usize, bool), StoreError> {
+        let listed = self.rows(scope)?;
+        let rows = listed.rows();
+        // #968 p1/p2: the marker is the only durable sign a walk was cut — nothing resumes any more —
+        // and the next COMPLETE walk clears it. Written here because this is where the cut is learnt.
+        let root = self.fallback.root();
+        if listed.is_complete() {
+            clear_pull_marker(root, scope);
+        } else {
+            pull_incomplete_marker(root, scope, rows.len());
+            jack_provider::debug::log(&format!(
+                "#968: the read of `{}` did not reach the domain's end ({} rows): the sets kept are \
+                 the front, and this scope is NOT pushed against it",
+                scope.lesson_domain(),
+                rows.len()
+            ));
+        }
         let mut local = self.fallback.generations(scope)?;
         let mut pulled = 0usize;
-        for theirs in Self::generations_in(&rows)? {
+        for theirs in Self::generations_in(rows)? {
             if local.iter().any(|mine| Self::same_set(mine, &theirs)) {
                 continue;
             }
@@ -661,11 +833,11 @@ impl NodeLessonStore {
                 theirs.from_failure.clone(),
                 JACK_LESSONS_PER_SET,
             )?;
-            let trial = Self::trial_in(&rows, theirs.gen);
+            let trial = Self::trial_in(rows, theirs.gen);
             if trial != Trial::default() {
                 self.fallback.put_trial(scope, mine.gen, trial)?;
             }
-            let (status, paired) = Self::status_in(&rows, theirs.gen)?;
+            let (status, paired) = Self::status_in(rows, theirs.gen)?;
             if status != GenerationStatus::Candidate || paired.is_some() {
                 self.fallback.put_status(scope, mine.gen, status, paired)?;
             }
@@ -681,7 +853,7 @@ impl NodeLessonStore {
         // The pointer follows the sets: a node pointer the file does not name is adopted, so the
         // pulled set becomes live here too. The file's own pointer wins when it already has one.
         if self.fallback.pointer(scope)?.is_none() {
-            if let Some(mut pointer) = Self::pointer_in(&rows)? {
+            if let Some(mut pointer) = Self::pointer_in(rows)? {
                 let stored = self.fallback.generations(scope)?;
                 let have = |gen: u64| stored.iter().any(|stored| stored.gen == gen);
                 // #964 M1: `best` is validated like `live`, not just carried along. The file
@@ -698,12 +870,16 @@ impl NodeLessonStore {
                 }
             }
         }
-        Ok(pulled)
+        Ok((pulled, listed.is_complete()))
     }
 
-    /// Every row in `scope`'s node domain, parsed, paired with the node's `memory_id`.
-    fn rows_with_ids(&self, scope: &LessonScope) -> Result<Vec<(String, Value)>, StoreError> {
-        let rows = self.node.list_memories(&scope.lesson_domain())?;
+    /// Every row in `scope`'s node domain, parsed, paired with the node's `memory_id`, plus whether
+    /// the read reached the domain's end, as a CASE (#968 M2).
+    fn rows_with_ids(
+        &self,
+        scope: &LessonScope,
+    ) -> Result<DomainRows<Vec<(String, Value)>>, StoreError> {
+        let (rows, complete) = self.node.list_memories(&scope.lesson_domain())?;
         let mut values = Vec::with_capacity(rows.len());
         for (memory_id, content) in rows {
             // #964 M2: a row that is not JSON skips THAT ROW, with a log line — not the whole scope.
@@ -718,16 +894,21 @@ impl NodeLessonStore {
                 )),
             }
         }
-        Ok(values)
+        Ok(DomainRows::of(values, complete))
     }
 
-    /// Every record in `scope`'s node domain, parsed.
-    fn rows(&self, scope: &LessonScope) -> Result<Vec<Value>, StoreError> {
-        Ok(self
-            .rows_with_ids(scope)?
+    /// Every record in `scope`'s node domain, parsed, plus whether the read was complete.
+    fn rows(&self, scope: &LessonScope) -> Result<DomainRows<Vec<Value>>, StoreError> {
+        let listed = self.rows_with_ids(scope)?;
+        let complete = listed.is_complete();
+        let values = listed
+            .into_rows()
             .into_iter()
             .map(|(_memory_id, value)| value)
-            .collect())
+            .collect();
+        // The case is re-made from the one word that survived: a cut stays cut through the map, so no
+        // caller can read a front slice as the whole domain.
+        Ok(DomainRows::of(values, complete))
     }
 
     /// The generations among `rows`, in number order.
@@ -759,12 +940,12 @@ impl NodeLessonStore {
     /// the rows' helper rather than the push's own listing.
     #[cfg_attr(not(test), allow(dead_code))]
     fn node_generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
-        Self::generations_in(&self.rows(scope)?)
+        Self::generations_in(self.rows(scope)?.rows())
     }
 
     /// The last pointer written on the node, if any.
     fn node_pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
-        Self::pointer_in(&self.rows(scope)?)
+        Self::pointer_in(self.rows(scope)?.rows())
     }
 
     /// Whether `value` is the node row an earlier attempt wrote for lesson `position` of `gen`.
@@ -881,7 +1062,7 @@ impl NodeLessonStore {
     ) -> Result<Generation, StoreError> {
         let started = std::time::Instant::now();
         let existing = match self.rows_with_ids(scope) {
-            Ok(rows) => rows,
+            Ok(listed) => listed.into_rows(),
             Err(err) => {
                 return Self::step_failed("list", &scope.lesson_domain(), started, err);
             }
@@ -1011,7 +1192,18 @@ impl NodeLessonStore {
         let file_generations = self.fallback.generations(scope)?;
         // One domain read serves the committed/pending split AND the #428 carry repair below, so a
         // resumed start pays no extra list request.
-        let node_rows = self.rows(scope)?;
+        let listed = self.rows(scope)?;
+        // #968 M2: an incomplete list never leads to an upload. A front slice hides the sets behind
+        // the cut, so "the node lacks this generation" is unanswerable off it — writing now is the
+        // very growth #964 fc24 removed. The next start reads whole and the migration finishes then.
+        if !listed.is_complete() {
+            jack_provider::debug::log(&format!(
+                "#968: the migration of `{}` waits: the node read did not reach the domain's end",
+                scope.lesson_domain()
+            ));
+            return Ok(0);
+        }
+        let node_rows = listed.into_rows();
         let node_generations = Self::generations_in(&node_rows)?;
         // #397: the migration is complete only when the node names a pointer AND holds every
         // local generation. A partial pointer published after a failed generation therefore still
@@ -1062,7 +1254,7 @@ impl NodeLessonStore {
                     self.fallback.amend_generation(scope, &stored)?;
                     // Trials and statuses are carried too, so a migrated generation keeps its
                     // score.
-                    let rows = self.rows(scope)?;
+                    let rows = self.rows(scope)?.into_rows();
                     self.carry_score_if_missing(scope, generation, &rows)?;
                     Ok(())
                 })();
@@ -1104,24 +1296,51 @@ impl NodeLessonStore {
         Ok(migrated)
     }
 
-    /// #957: PULL, then PUSH, one scope — the whole node side of the store.
+    /// #968 H1: what a `sync_scope` did, so a caller cannot mistake "no error" for "pushed".
     ///
-    /// The pull runs once per scope per process (`pulled`), because it is the session-start job: a
-    /// complete set another machine left on the node is brought into the file. Every later call is
-    /// the push half alone. A pull failure is logged and the push still runs — a node that cannot be
-    /// read must not stop a write being copied.
-    fn sync_scope(&self, scope: &LessonScope, pull: bool) -> Result<(), StoreError> {
+    /// A cut read skips the push on purpose, so `Pushed` is the only answer that means the node holds
+    /// the file's sets. `Skipped` is the one the owed marker exists for, and it must survive the frame.
+    ///
+    /// #968 M3, the hold does NOT fail open. Nothing resumes the walk, so every start re-reads from 0
+    /// and meets the same `LESSON_LIST_PAGES` budget the same way. A domain permanently longer than
+    /// one page therefore skips its push for the life of the machine: not silently (the debug line
+    /// below fires and vitals warns on the `.pull` marker), but with no backoff and no "push anyway
+    /// after N cut starts" — the only exit is the domain shrinking under the cut. Observed domains are
+    /// ~200 rows against a 200-row page, so this is the arm with no exit rather than today's default.
+    fn sync_scope(&self, scope: &LessonScope, pull: bool) -> Result<SyncOutcome, StoreError> {
         if pull {
             // A failed pull is logged and the push still runs: a node that cannot be read now must
             // not stop a write being copied, and the next start pulls again.
-            if let Err(err) = self.pull_scope(scope) {
-                jack_provider::debug::log(&format!(
-                    "#957: the pull of `{}` failed ({err}); the session runs on the file alone",
-                    scope.lesson_domain()
-                ));
+            match self.pull_scope(scope) {
+                Ok((_pulled, true)) => {}
+                // #968 p1: a CUT read is a front slice, and a push against it cannot see the sets
+                // behind the cut — so it would write sets the node already holds, which is the growth
+                // #964 fc24 removed. The copy waits for a start whose read reaches the end; the file
+                // still holds everything, so nothing is lost by waiting.
+                Ok((pulled, false)) => {
+                    jack_provider::debug::log(&format!(
+                        "#968: `{}`: {pulled} set(s) pulled from a cut read; the push is skipped \
+                         and the next start tries again",
+                        scope.lesson_domain()
+                    ));
+                    return Ok(SyncOutcome::Skipped);
+                }
+                Err(err) => {
+                    // #968 sec p2: the marker outlived the hold it describes. A failed pull means
+                    // this start cannot say the walk was cut, and the push below runs against the
+                    // file — so a cut an earlier start marked holds nothing back any more, and a
+                    // marker left standing reports a hold that is over. The next start reads again
+                    // and re-marks it if the walk is still cut.
+                    clear_pull_marker(self.fallback.root(), scope);
+                    jack_provider::debug::log(&format!(
+                        "#957: the pull of `{}` failed ({err}); the session runs on the file alone",
+                        scope.lesson_domain()
+                    ));
+                }
             }
         }
-        self.push_scope(scope)
+        self.push_scope(scope)?;
+        Ok(SyncOutcome::Pushed)
     }
 }
 
@@ -1382,9 +1601,9 @@ impl LessonNode for SageLessonNode {
         }
     }
 
-    fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError> {
+    fn list_memories(&self, domain: &str) -> Result<(Vec<(String, String)>, bool), StoreError> {
         match self.surface.list_domain_memories(domain) {
-            Some(Ok(rows)) => Ok(rows),
+            Some(Ok((rows, complete))) => Ok((rows, complete)),
             Some(Err(err)) => Err(StoreError::Io(err.to_string())),
             None => Err(StoreError::Io("this session has no live SAGE node".into())),
         }
@@ -1548,7 +1767,7 @@ impl LessonNode for MemoryLessonNode {
         Ok(id)
     }
 
-    fn list_memories(&self, _domain: &str) -> Result<Vec<(String, String)>, StoreError> {
+    fn list_memories(&self, _domain: &str) -> Result<(Vec<(String, String)>, bool), StoreError> {
         // #957: the real route answers `sort=newest` under a LIMIT, so the OLDEST rows are what fall
         // past the cut — a stand-in that returned every row would hide exactly the defect the
         // 250-row row exists for. The response is then reversed back to oldest-first, as `wire.rs`
@@ -1557,7 +1776,8 @@ impl LessonNode for MemoryLessonNode {
         let cut = rows
             .len()
             .saturating_sub(jack_sage::LESSON_LIST_LIMIT as usize);
-        Ok(rows.into_iter().skip(cut).collect())
+        // #968 p1: `cut > 0` is exactly a domain longer than one page, which is the incomplete case.
+        Ok((rows.into_iter().skip(cut).collect(), cut == 0))
     }
 }
 
@@ -1886,12 +2106,12 @@ mod tests {
             Ok("mem-1".to_string())
         }
 
-        fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError> {
+        fn list_memories(&self, domain: &str) -> Result<(Vec<(String, String)>, bool), StoreError> {
             self.requests
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(("list", domain.to_string()));
-            Ok(Vec::new())
+            Ok((Vec::new(), true))
         }
     }
 
@@ -2026,10 +2246,6 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
             self.cv.notify_all();
         }
-
-        fn lists(&self) -> u64 {
-            self.lists.load(Ordering::SeqCst)
-        }
     }
 
     impl LessonNode for GatedNode {
@@ -2048,7 +2264,7 @@ mod tests {
             self.inner.write_memory(domain, content)
         }
 
-        fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError> {
+        fn list_memories(&self, domain: &str) -> Result<(Vec<(String, String)>, bool), StoreError> {
             self.lists.fetch_add(1, Ordering::SeqCst);
             self.inner.list_memories(domain)
         }
@@ -2602,6 +2818,7 @@ mod tests {
                     &scope,
                     &FailureRecord {
                         kind: "permission".into(),
+                        key: "bash/guard-refused/note".into(),
                         situation: "blocked".into(),
                         outcome: "stuck".into(),
                         result: format!("step {at}"),
@@ -2630,32 +2847,57 @@ mod tests {
     /// #957 RED: a node that confirms only after 40 s must not hold the turn. The append is the file
     /// write — milliseconds — and a SECOND append while the first copy is still out must not wait
     /// for it either.
+    ///
+    /// #953: decided by ORDER, not by the clock. A `100 ms` budget flaked on a loaded shared runner
+    /// ("the second append waited 151.994208ms"), and the clock is the wrong witness anyway: the gate
+    /// never opens by itself, so a real wait would never end — it would hang rather than be late. So
+    /// each append runs in its own thread and the test waits for the RESULT with a generous 30 s
+    /// limit, which is a failure on a wait and no flake on a slow machine.
     #[test]
     fn an_append_returns_at_once_while_the_node_copy_is_still_out() {
         let dir = tempdir::TempDir::new("lessons-slow-node").unwrap();
         let scope = scope();
         let node = Arc::new(GatedNode::never_confirms());
-        let store = store_gated(Arc::clone(&node), dir.path());
+        let store = Arc::new(store_gated(Arc::clone(&node), dir.path()));
 
-        let first = std::time::Instant::now();
-        store
-            .append_generation(&scope, vec![lesson()], None, 8)
-            .unwrap();
-        let first_took = first.elapsed();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let appender = {
+            let store = Arc::clone(&store);
+            let scope = scope.clone();
+            let done = done_tx.clone();
+            std::thread::spawn(move || {
+                store
+                    .append_generation(&scope, vec![lesson()], None, 8)
+                    .unwrap();
+                done.send(()).unwrap();
+            })
+        };
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the first append must return while the node is still confirming");
+        appender.join().unwrap();
         assert!(
-            first_took < std::time::Duration::from_millis(100),
-            "the first append waited {first_took:?} on a node that is still confirming"
+            node.inner.rows().is_empty(),
+            "the node copy must still be OUT when the first append has already returned"
         );
 
-        let second = std::time::Instant::now();
-        store
-            .append_generation(&scope, vec![second_lesson()], None, 8)
-            .unwrap();
-        let second_took = second.elapsed();
-        assert!(
-            second_took < std::time::Duration::from_millis(100),
-            "the second append waited {second_took:?} on the first copy"
-        );
+        // The second append, with that copy still out, must not wait for it either.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let appender = {
+            let store = Arc::clone(&store);
+            let scope = scope.clone();
+            std::thread::spawn(move || {
+                store
+                    .append_generation(&scope, vec![second_lesson()], None, 8)
+                    .unwrap();
+                done_tx.send(()).unwrap();
+            })
+        };
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the second append must not wait for the first copy");
+        appender.join().unwrap();
+
         // The node never answered and both sets are safe in the file — that is the whole point.
         assert_eq!(
             LessonFileStore::open(dir.path().to_path_buf())
@@ -2805,7 +3047,7 @@ mod tests {
             self.inner.write_memory(domain, content)
         }
 
-        fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError> {
+        fn list_memories(&self, domain: &str) -> Result<(Vec<(String, String)>, bool), StoreError> {
             self.inner.list_memories(domain)
         }
     }
@@ -3157,5 +3399,155 @@ mod tests {
                 "missing the end line for {step}; captured {lines:#?}"
             );
         }
+    }
+
+    /// A node holding nothing but filler rows, more than one page of them, so its listing is CUT.
+    fn cut_node(scope: &LessonScope) -> Arc<MemoryLessonNode> {
+        let node = Arc::new(MemoryLessonNode::new());
+        for n in 0..(jack_sage::LESSON_LIST_LIMIT + 5) {
+            node.write_memory(
+                &scope.lesson_domain(),
+                &format!("{{\"record\":\"filler\",\"n\":{n}}}"),
+            )
+            .unwrap();
+        }
+        node
+    }
+
+    /// #968 LOW: a marker whose scope file has been gone a while is dropped, so vitals stops warning
+    /// about a scope nothing will ever walk again. A marker that is absent-file but FRESH is kept —
+    /// that is the case a cut read that pulled nothing leaves behind, and it must survive.
+    #[test]
+    fn a_stale_marker_without_its_scope_file_is_dropped_and_a_fresh_one_is_kept() {
+        let dir = tempdir::TempDir::new("lessons-stale-marker").unwrap();
+        // Two DIFFERENT scopes: `scope()` is fixed, so two calls would share a marker path and the
+        // second write would simply replace the first.
+        let stale_scope = LessonScope {
+            domain: "gone".into(),
+            ..scope()
+        };
+        let fresh_scope = scope();
+        pull_incomplete_marker(dir.path(), &stale_scope, 7);
+        pull_incomplete_marker(dir.path(), &fresh_scope, 200);
+
+        let stale_path = health_dir(dir.path()).join(format!("{}.pull", marker_name(&stale_scope)));
+        age(stale_path, 2 * STALE_PULL_MARKER);
+
+        let kept = incomplete_pulls(dir.path());
+        assert_eq!(
+            kept,
+            vec![(marker_name(&fresh_scope), 200)],
+            "only the fresh marker may survive; the stale one is gone and the fresh one kept"
+        );
+        assert!(
+            !health_dir(dir.path())
+                .join(format!("{}.pull", marker_name(&stale_scope)))
+                .exists(),
+            "the stale marker file itself must be removed, not just hidden from the report"
+        );
+    }
+
+    /// Set `path`'s mtime back by `by`, so a test can make a marker look old without waiting.
+    fn age(path: std::path::PathBuf, by: std::time::Duration) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - by))
+            .unwrap();
+    }
+
+    /// #968 p1: a cut read leaves the marker, and the next COMPLETE read clears it — that pair is the
+    /// whole of the state, now that nothing resumes.
+    #[test]
+    fn a_cut_read_is_marked_and_the_next_complete_read_clears_it() {
+        let dir = tempdir::TempDir::new("lessons-pull-marker").unwrap();
+        let scope = scope();
+        let cut_read = store(cut_node(&scope), dir.path());
+        cut_read.pull_scope(&scope).unwrap();
+
+        let marked = incomplete_pulls(dir.path());
+        assert_eq!(
+            marked.len(),
+            1,
+            "a cut read must leave a marker; incomplete_pulls saw {marked:?}"
+        );
+        assert_eq!(
+            marked[0].0,
+            marker_name(&scope),
+            "the marker must name its own scope"
+        );
+        assert!(
+            marked[0].1 > 0,
+            "the marker carries the rows the cut read saw, got {marked:?}"
+        );
+
+        // The next start reaches the domain's end: a node inside one page, over the same file store
+        // root, so it is the same scope's marker being cleared.
+        let whole = store(Arc::new(MemoryLessonNode::new()), dir.path());
+        whole.pull_scope(&scope).unwrap();
+        let after = incomplete_pulls(dir.path());
+        assert!(
+            after.is_empty(),
+            "a complete read must clear the marker; it saw {after:?}"
+        );
+    }
+
+    /// #968 H1: the owed marker is the sign a copy is still owed, so ONLY a push that ran may clear
+    /// it. A cut read skips the push, and the marker must survive that — the old code returned `Ok`
+    /// for the whole `sync_scope` and the caller wiped the marker anyway.
+    #[test]
+    fn a_scope_whose_push_is_skipped_keeps_its_owed_marker() {
+        let dir = tempdir::TempDir::new("lessons-skip-keeps-owed").unwrap();
+        let scope = scope();
+        let owed = health_dir(dir.path()).join(format!("{}.owed", marker_name(&scope)));
+
+        // A cut node: the pass pulls a front slice, so the push cannot answer "the node lacks this"
+        // and is skipped, and the marker stays for a start that can.
+        let cut_once = store(cut_node(&scope), dir.path());
+        cut_once
+            .append_generation(&scope, vec![lesson()], None, 8)
+            .unwrap();
+        cut_once.flush_node_copy();
+        assert!(
+            owed.exists(),
+            "the push was skipped, so the copy is still owed and the marker must stay"
+        );
+
+        // Now a node the read reaches the end of: the push runs and the marker goes.
+        let whole = store(Arc::new(MemoryLessonNode::new()), dir.path());
+        whole.enqueue_push(&scope);
+        whole.flush_node_copy();
+        assert!(!owed.exists(), "a push that ran must clear the owed marker");
+    }
+
+    /// #968 M2: the upload path reads the completeness too. `migrate_from_file` compares a local file
+    /// against the node's list, so a front slice would "prove" the node lacks sets it holds.
+    #[test]
+    fn an_incomplete_list_never_leads_to_an_upload() {
+        let dir = tempdir::TempDir::new("lessons-cut-no-upload").unwrap();
+        let scope = scope();
+        let file_only = LessonFileStore::open(dir.path().to_path_buf());
+        let generation = Generation::new(1, vec![lesson()], None, 8).unwrap();
+        file_only.put_generation(&scope, &generation).unwrap();
+        file_only
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+
+        let node = cut_node(&scope);
+        let before = node.rows().len();
+        let migrating = store(Arc::clone(&node), dir.path());
+        let migrated = migrating.migrate_from_file(&scope).unwrap();
+
+        assert_eq!(
+            migrated, 0,
+            "a cut node read must not decide that anything is missing"
+        );
+        assert_eq!(
+            node.rows().len(),
+            before,
+            "nothing may be uploaded off a front slice"
+        );
     }
 }
