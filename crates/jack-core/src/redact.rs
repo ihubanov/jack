@@ -1521,6 +1521,7 @@ mod tests {
             harness_authored: false,
             floor_refused: false,
             guard_refused: false,
+            refusal: None,
             content: "ok".into(),
             blocks: Some(serde_json::json!([
                 {"type": "text", "text": "token glpat-AAAAAAAAAAAAAAAAAAAAAAAAAAAA"}

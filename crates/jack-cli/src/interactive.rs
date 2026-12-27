@@ -12191,6 +12191,7 @@ impl ToolRunner for SessionRunner {
                         harness_authored: false,
                         floor_refused: false,
                         guard_refused: false,
+                        refusal: None,
                         content: message,
                         blocks: None,
                         transcript: None,

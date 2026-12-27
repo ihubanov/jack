@@ -131,6 +131,7 @@ impl ToolRunner for ReadRunner {
             harness_authored: false,
             floor_refused: false,
             guard_refused: false,
+            refusal: None,
             content: format!("{tool} {path}: the gate rejects any archive with a stale lock"),
             blocks: None,
             transcript: None,

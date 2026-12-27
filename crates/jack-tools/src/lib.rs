@@ -360,6 +360,19 @@ pub enum Outcome {
         /// `false` is the default and the safe direction: an unflagged failure taints.
         #[serde(skip)]
         harness_authored: bool,
+        /// #978: the refusal a FILE TOOL typed, carried BESIDE the flag.
+        ///
+        /// Needed because the two facts came apart with #976: a refusal that SHOWS lines of the file
+        /// is no longer wholly jack's own text, so it must not be `harness_authored` (or the
+        /// untrusted latch and the masking in jack-core are skipped and a stranger's file rides into
+        /// the context unmarked — the #965 hole again). But the refusal CLASS is still jack's, and
+        /// [`crate::tool_failure`] reads the class off `harness_authored`. This field keeps both: the
+        /// flag says "taint this", the kind says "and it is still a not-read / stale / no-match
+        /// refusal", so the recovery steer is unchanged.
+        ///
+        /// `None` is the safe default and means the text decides.
+        #[serde(skip)]
+        refusal: Option<RefusalKind>,
     },
     /// The call was denied by the permission layer; the tool never ran.
     Denied {
@@ -385,6 +398,28 @@ pub enum Outcome {
         #[serde(default)]
         guard_refused: bool,
     },
+}
+
+/// #978: the refusal a file tool typed, carried beside the authorship flag (#976).
+///
+/// The two facts came apart with #976. A refusal that SHOWS lines of the file is no longer wholly
+/// jack's own text, so it must not stay `harness_authored` — or the untrusted latch and the masking
+/// are skipped and a stranger's file rides into the context unmarked, which is the #965 hole again.
+/// But the refusal CLASS is still jack's, and `jack-core`'s `tool_failure` reads the class off the
+/// authorship flag. This keeps both: the flag says "taint this", the kind says "and it is still a
+/// not-read / stale / no-match refusal", so the recovery steer is unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RefusalKind {
+    /// The file was never read (#41).
+    NotRead,
+    /// A `Read` of it would itself be refused on scope (#895).
+    OutOfScope,
+    /// It changed on disk since it was read (#887).
+    Stale,
+    /// The `old_string` is not in the file.
+    NoMatch,
+    /// The `old_string` occurs more than once and `replace_all` is false.
+    NotUnique,
 }
 
 impl Outcome {
@@ -414,6 +449,22 @@ impl Outcome {
         Outcome::Error {
             message: message.into(),
             harness_authored: false,
+            refusal: None,
+        }
+    }
+
+    /// #978: a failed outcome that is a FILE-TOOL refusal which SHOWS part of the file (#976).
+    ///
+    /// The flag is `false` on purpose and that is the point: the block carries lines of a file that
+    /// may be a stranger's, so the result must taint and be masked exactly as a `Read` of it is. The
+    /// class travels in `refusal` instead, so the recovery steer does not lose it — see
+    /// [`RefusalKind`].
+    #[must_use]
+    pub fn refuse(message: impl Into<String>, refusal: RefusalKind) -> Self {
+        Outcome::Error {
+            message: message.into(),
+            harness_authored: false,
+            refusal: Some(refusal),
         }
     }
 
@@ -428,6 +479,33 @@ impl Outcome {
         Outcome::Error {
             message: message.into(),
             harness_authored: true,
+            refusal: None,
+        }
+    }
+
+    /// #978: the twin of [`Self::harness_error`] for a file-tool refusal that typed its class but
+    /// showed no part of the file.
+    ///
+    /// The class must ride BOTH arms, and only this one keeps the flag: a hit list ("the string
+    /// occurs 2 times, at lines 1, 2") carries no file text, so it is entirely jack's own sentence
+    /// and stays quiet. A refusal that SHOWS lines takes [`Self::refuse`] instead, because those
+    /// bytes may be a stranger's. Either way [`crate::tool_failure`] reads `refusal` first, so the
+    /// recovery steer never depends on the flag.
+    #[must_use]
+    pub fn harness_refusal(message: impl Into<String>, refusal: RefusalKind) -> Self {
+        Outcome::Error {
+            message: message.into(),
+            harness_authored: true,
+            refusal: Some(refusal),
+        }
+    }
+
+    /// #978: the [`RefusalKind`] a file tool typed, if any.
+    #[must_use]
+    pub fn refusal(&self) -> Option<RefusalKind> {
+        match self {
+            Outcome::Error { refusal, .. } => *refusal,
+            _ => None,
         }
     }
 

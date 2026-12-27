@@ -129,13 +129,29 @@ fn edit_without_a_prior_read_is_error_but_exit_zero() {
     assert_eq!(v["status"], "error");
     // The byte-pinned NOT_READ refusal (docs/spec/tools/edit-write.md §4): the file is in scope
     // both ways, so the only thing standing in the way is that nothing read it this session.
-    assert_eq!(
-        v["content"],
-        "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+    // #976/#978: the refusal now carries the place underneath it, so the sentence is a PREFIX of
+    // the result rather than the whole of it.
+    let content = v["content"].as_str().unwrap();
+    assert!(
+        content.starts_with(
+            "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+        ),
+        "{content}"
     );
-    assert_eq!(
-        v["data"],
-        "Error: File has not been read yet. Read it first before writing to it."
+    assert!(
+        content.contains("send the same edit again and it will apply"),
+        "the refused call must be re-sendable as it stands: {content}"
+    );
+    let data = v["data"].as_str().unwrap();
+    assert!(
+        data.starts_with(
+            "Error: <tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+        ),
+        "{data}"
+    );
+    assert!(
+        data.contains("send the same edit again and it will apply"),
+        "the refused call must be re-sendable as it stands: {data}"
     );
 }
 

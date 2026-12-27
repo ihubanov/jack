@@ -1971,6 +1971,7 @@ impl jack_core::ToolRunner for WriteSetRunner {
                 // judgement of the same kind (`notebook_edit.rs`'s out-of-scope refusal is the
                 // matching true).
                 guard_refused: true,
+                refusal: None,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -2034,6 +2035,7 @@ impl jack_core::ToolRunner for TreeFenceRunner {
                 // the write provably never ran and there is nothing to wait for. Same class as the
                 // write-set refusal above and the matching `notebook_edit.rs` out-of-scope refusal.
                 guard_refused: true,
+                refusal: None,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -4361,6 +4363,7 @@ mod tests {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: "line 1".into(),
                     blocks: None,
                     transcript: None,
@@ -7125,6 +7128,7 @@ mod tests {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: "ok".into(),
                 blocks: None,
                 transcript: None,
@@ -7501,6 +7505,7 @@ mod tests {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: "saw cancel".into(),
                 blocks: None,
                 transcript: None,
@@ -7892,6 +7897,7 @@ mod tests {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                 }
             }
         }
@@ -7975,6 +7981,7 @@ mod tests {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                 }
             }
         }
@@ -8046,6 +8053,7 @@ mod tests {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                 }
             }
         }
@@ -8103,6 +8111,7 @@ mod tests {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                 }
             }
         }

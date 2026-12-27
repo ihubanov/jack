@@ -1026,6 +1026,24 @@ mod tests {
     /// and the list at twelve rows — the lead's own `TodoWrite` result still says `[ ]`.
     #[test]
     fn every_row_is_listed_with_its_state() {
+        // (1) Well under the cap, so the named row is always listed and its own state line can be
+        // asserted by id. With fifteen rows it cannot: `nodes()` iterates unordered and the cap takes
+        // the first twelve, so whether `todo-a` lands in the list at all is a coin toss — which made
+        // this row flaky (3 green, 2 red on a straight repeat).
+        {
+            let (journal, _graph) = graph_with("done");
+            row(&journal, "r0", 20, "second");
+            row(&journal, "r1", 21, "third");
+            let graph = journal.replay().expect("replay");
+            let text = render(&graph, &["todo-a".to_string()], None).expect("a block");
+            assert!(
+                text.contains("- [done] todo-a"),
+                "the done row's own line: {text}"
+            );
+            assert!(text.contains("- [open] r"), "an open row's line: {text}");
+        }
+        // (2) Past the cap: the SHAPE is asserted here, because which rows are listed varies run to
+        // run.
         let (journal, _graph) = graph_with("done");
         let long = "t".repeat(200);
         for index in 0..14 {
@@ -1033,12 +1051,12 @@ mod tests {
         }
         let graph = journal.replay().expect("replay");
         let text = render(&graph, &["todo-a".to_string()], None).expect("a block");
+        // #977: the order is the plan's now, so which rows land in the twelve is no longer a draw —
+        // both asserted rows have a plan position ahead of the cut, so they are listed every run.
         assert!(
             text.contains("- [done] todo-a"),
             "the done row's own line: {text}"
         );
-        // #977: the order is the plan's now, so the open `r*` rows below are a definite set and not
-        // a lucky draw — `r0` is the first position and is always listed.
         assert!(text.contains("- [open] r0"), "an open row's line: {text}");
         let listed = text.lines().filter(|line| line.starts_with("- [")).count();
         assert_eq!(listed, MAX_LISTED, "the list is capped at twelve rows");

@@ -975,6 +975,7 @@ impl ToolRunner for FailingToolRunner {
             harness_authored: false,
             floor_refused: false,
             guard_refused: false,
+            refusal: None,
             content: "CI pipeline failed: `cargo test` exited 1".to_string(),
             blocks: None,
             transcript: None,

@@ -659,9 +659,11 @@ fn with_poll_note(outcome: Outcome, note: String) -> Outcome {
         Outcome::Error {
             message,
             harness_authored,
+            refusal,
         } => Outcome::Error {
             message: format!("{message}\n\npoll: {note}"),
             harness_authored,
+            refusal,
         },
         other => other,
     }
@@ -1278,9 +1280,11 @@ impl Tool for Bash {
                 Outcome::Error {
                     message,
                     harness_authored,
+                    refusal,
                 } => Outcome::Error {
                     message: format!("{note}\n{message}"),
                     harness_authored,
+                    refusal,
                 },
                 other => other,
             };
@@ -1301,9 +1305,11 @@ impl Tool for Bash {
                 Outcome::Error {
                     message,
                     harness_authored,
+                    refusal,
                 } => Outcome::Error {
                     message: format!("{message}\n\n{}", note.trim_end()),
                     harness_authored,
+                    refusal,
                 },
                 other => other,
             };
@@ -1338,9 +1344,11 @@ impl Tool for Bash {
                     Outcome::Error {
                         message,
                         harness_authored,
+                        refusal,
                     } => Outcome::Error {
                         message: format!("{note}{message}"),
                         harness_authored,
+                        refusal,
                     },
                     other => other,
                 };
