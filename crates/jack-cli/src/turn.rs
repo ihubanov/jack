@@ -2069,6 +2069,11 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             // fail the run it was learning from. Silent when the gate is off (the `None` above).
             if let Some(write) = lesson_write {
                 eprintln!("reasoning agent: {}", write.as_str());
+                // #957: the two outcomes whose CAUSE is more than a word: the store's fault text and
+                // why a kept-old numbered nothing. Printed here, where the operator sees them.
+                if let Some(detail) = write.detail_line() {
+                    eprintln!("{detail}");
+                }
             }
             // #714: the dense tier's counters, once per session and only when the switch is on. Same
             // contract as the interactive host's: `None` with the switch off, so the default costs no
@@ -3090,6 +3095,10 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
         if let Some(write) = write_task_end_lessons(&prep, &outcome, verified, turns, final_state) {
             // Reported, never fatal: silent when the gate is off (the `None` above).
             eprintln!("reasoning agent: {}", write.as_str());
+            // #957: the fault text and the kept-old reason, as at the `-p` driver's tail.
+            if let Some(detail) = write.detail_line() {
+                eprintln!("{detail}");
+            }
         }
     }
     // #714: the dense tier's counters, once per session and only when the switch is on. Same
@@ -3657,6 +3666,18 @@ fn task_end_summary(
         Some(number) => number.to_string(),
         None => "-".to_string(),
     };
+    // #957: WHY the two non-obvious outcomes happened, on the line itself. `write=store-failed`
+    // alone made every store fault identical and `write=kept-old` alone made a ladder a model could
+    // not satisfy read like a trigger that never fired. The summary is one space-separated line, so
+    // the text is folded to spaces rather than left to break it.
+    let write_reason = match write.detail_line() {
+        Some(detail) => detail
+            .trim_start_matches("reasoning agent: ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => "-".to_string(),
+    };
     // A run that reaches here IS armed (see the caller), so the journal fields always describe a
     // read. `None` is the journal that could not be replayed, and it says `unreadable` rather than a
     // flattering `0/0` — "consulted nothing" and "was never read" must not render the same.
@@ -3686,7 +3707,7 @@ fn task_end_summary(
         "jack: reasoning: turn-summary kind={} steer={} verified={} model={} consults={} \
          consulted={} declined={} abandoned={} store_failed={} steers={} stop_refused={} \
          stop_swapped={} stop_force={} {} \
-         lessons_written={} write={} generation={} choices={} inert={} share={} reasons={} \
+         lessons_written={} write={} write_reason={} generation={} choices={} inert={} share={} reasons={} \
          scope={} role={}",
         kind.as_str(),
         steer.as_str(),
@@ -3710,6 +3731,7 @@ fn task_end_summary(
         tally.directives.to_fields(),
         lessons_written,
         write.as_str(),
+        write_reason,
         generation,
         choices_word,
         inert_word,
@@ -10890,6 +10912,82 @@ mod task_end_summary_tests {
         ] {
             assert!(line.contains(field), "missing {field} in {line}");
         }
+    }
+
+    /// #957: a store fault carries its TEXT onto the summary, so one store failure is told from
+    /// another. Before this the line said only `write=store-failed` and every fault read the same.
+    #[test]
+    fn a_store_fault_carries_its_text_onto_the_summary() {
+        let write = LessonWrite::StoreFailed("generation 4: the file refused the append".into());
+        let line = task_end_summary(
+            RunKind::Training,
+            SteerMode::Order,
+            false,
+            &write,
+            DecisionTally::default(),
+            None,
+            0,
+            &scope(),
+            "",
+        );
+        assert!(line.contains("write=store-failed"), "{line}");
+        assert!(
+            line.contains("write_reason=the lesson store refused the write: generation 4: the file refused the append"),
+            "the fault text must be on the line: {line}"
+        );
+        assert!(
+            !line.contains('\n'),
+            "the text must not break the one-line shape: {line}"
+        );
+    }
+
+    /// #957: a kept-old carries its REASON, so a ladder a model could not satisfy is told from a
+    /// trigger that never fired.
+    #[test]
+    fn a_kept_old_carries_its_reason_onto_the_summary() {
+        let write = LessonWrite::KeptOld { attempts: 3 };
+        let line = task_end_summary(
+            RunKind::Training,
+            SteerMode::Order,
+            false,
+            &write,
+            DecisionTally::default(),
+            None,
+            0,
+            &scope(),
+            "",
+        );
+        assert!(line.contains("write=kept-old"), "{line}");
+        assert!(
+            line.contains("write_reason=") && line.contains("3 tried"),
+            "{line}"
+        );
+    }
+
+    /// #957: the two outcomes earn a line of their own, and every other outcome earns none.
+    #[test]
+    fn only_a_fault_and_a_kept_old_earn_their_own_line() {
+        let failed = LessonWrite::StoreFailed("disk full".into()).detail_line();
+        assert!(
+            failed.unwrap().contains("disk full"),
+            "the fault text is the line"
+        );
+        let kept = LessonWrite::KeptOld { attempts: 2 }.detail_line();
+        assert!(kept.unwrap().contains("2 tried"), "the reason is the line");
+        assert!(LessonWrite::Skipped(LessonSkip::GateOff)
+            .detail_line()
+            .is_none());
+        assert!(
+            LessonWrite::Stored {
+                generation: 4,
+                rung: 0,
+                adopted: true,
+                lessons: 2
+            }
+            .detail_line()
+            .is_none(),
+            "a stored set is already fully described by the summary"
+        );
     }
 }
 

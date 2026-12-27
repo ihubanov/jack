@@ -44,6 +44,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jack_config::is_local_or_private_host;
+// `scopes`/`pointer`/`generations` are trait methods on the file store (#957 flood row).
+use jack_core::reasoning::LessonStorage;
 use jack_sage::judge_server;
 use jack_sage::rerank_server::RerankLocation;
 use serde_json::{json, Value};
@@ -360,6 +362,29 @@ pub enum Expectation {
     /// the canary) and FAILs when every one of them came back `query_failed`. An empty history SKIPs (#217): nothing has been
     /// recorded yet, so nothing has been judged.
     RecallNotRefused,
+    /// No lesson set failed to reach the FILE — #957.
+    ///
+    /// The file is the store a session reads, so a file write that failed is the one fault that loses
+    /// something outright: the append returned an error, the set is in neither store, and nothing in
+    /// the reply says so. The record is durable (a marker under `lessons/health/`) precisely so a
+    /// later `jack vitals` sees it, and a successful append to that scope clears it. FAIL, because a
+    /// standing marker means a set that was written is gone.
+    LessonFileWrites,
+    /// No lesson scope has had its SAGE copy owed for more than a day — #957.
+    ///
+    /// The copy runs in the background so a 40 s node call never holds the turn, which means a copy
+    /// can be owed past the end of a session. That is ordinary while it is fresh; a marker older
+    /// than [`STALE_COPY_AGE`] means the node has not taken the file's sets for that long, and the
+    /// claim that the file is a fallback rather than the only copy is what stops holding. WARN, with
+    /// the number and the age.
+    LessonCopyPending,
+    /// Fewer than [`CANDIDATE_FLOOD`] candidates sit above the live set in any scope — #957.
+    ///
+    /// The trials rank candidates against the live set, so the set has to be reachable from the head
+    /// of the list. A scope where the live generation sits under dozens of newer candidates is a set
+    /// nothing can adopt, and it reads exactly like a domain that is simply learning. FAIL past the
+    /// bound, with the scope named.
+    LessonCandidateFlood,
 }
 
 impl Expectation {
@@ -399,6 +424,9 @@ impl Expectation {
             // because both read a small persisted record the real path wrote.
             Self::RecallNotRefused => "recall-not-refused",
             Self::SituationWithheld => "situation-withheld",
+            Self::LessonFileWrites => "lesson-file-writes",
+            Self::LessonCopyPending => "lesson-copy-pending",
+            Self::LessonCandidateFlood => "lesson-candidate-flood",
         }
     }
 
@@ -498,6 +526,15 @@ impl Expectation {
             }
             Self::RecallNotRefused => {
                 "the last N real recalls did not all come back query_failed (#764)"
+            }
+            Self::LessonFileWrites => {
+                "no lesson set failed to reach the file, the store a session reads (#957)"
+            }
+            Self::LessonCopyPending => {
+                "no lesson scope has had its SAGE copy owed for more than a day (#957)"
+            }
+            Self::LessonCandidateFlood => {
+                "no scope holds more than ten candidates newer than its live set (#957)"
             }
         }
     }
@@ -639,6 +676,24 @@ impl Expectation {
                  them: read the reason on the `recall refused:` debug line (or the node's own \
                  `/v1/memory/query` refusal), then check the node's disclosure bound and the \
                  domain the recall is scoped to",
+            ),
+            Self::LessonFileWrites => Some(
+                "a marker under the lessons root's `health/` names the scope and the write error. The \
+                 set was NOT stored anywhere — check the disk (a full or read-only home) before \
+                 anything else, then re-state what the failed set held; a successful append to that \
+                 scope clears the marker on its own",
+            ),
+            Self::LessonCopyPending => Some(
+                "the file holds every set, so nothing is lost — but the node has not taken them for \
+                 longer than a day, and the file is meant to be a fallback rather than the only \
+                 copy. Check the node is reachable from this machine and that the arm is on, then \
+                 restart the session: the next start pushes the whole scope and clears the marker",
+            ),
+            Self::LessonCandidateFlood => Some(
+                "the live set has to be reachable from the head of the list, and nothing can adopt it \
+                 from under that many newer candidates. Read the domain's trial scores — if the live \
+                 set is still the best one, commit it again to move it back to the head; if the \
+                 candidates really are better, the trial ranking is not running at all",
             ),
         }
     }
@@ -806,6 +861,14 @@ pub fn run_all() -> Vec<Check> {
         // about a live session — this one the host's own package state.
         check_libgomp(),
         check_lesson_store(config_home.as_deref()),
+        // #957: the three rows on the file being the STORE — a failed file write, a copy owed to
+        // the node for too long, and a live set buried under newer candidates. Beside the load row
+        // because they are the same subject: whether the store a session reads is intact. Each
+        // registered exactly ONCE: `run_all` is the whole registry, and a row listed twice is
+        // printed, counted and failed twice by every consumer of it.
+        check_lesson_file_writes(config_home.as_deref()),
+        check_lesson_copy_pending(config_home.as_deref()),
+        check_lesson_candidate_flood(config_home.as_deref()),
         check_ceilings_clear_route(),
         check_stop_evidence(config_home.as_deref()),
         check_outcome_feedback(config_home.as_deref()),
@@ -1063,6 +1126,16 @@ pub fn run_fast() -> Vec<Check> {
         timed_fast_check("binary", || check_binary(config_home.as_deref())),
         timed_fast_check("lesson-store", || {
             check_lesson_store(config_home.as_deref())
+        }),
+        // #957: marker reads only, so they belong in the startup subset beside the store row.
+        timed_fast_check("lesson-file-writes", || {
+            check_lesson_file_writes(config_home.as_deref())
+        }),
+        timed_fast_check("lesson-copy-pending", || {
+            check_lesson_copy_pending(config_home.as_deref())
+        }),
+        timed_fast_check("lesson-candidate-flood", || {
+            check_lesson_candidate_flood(config_home.as_deref())
         }),
         timed_fast_check("ceilings-clear-route", check_ceilings_clear_route),
         timed_fast_check("stop-evidence", || {
@@ -4061,6 +4134,139 @@ fn check_lesson_store(config_home: Option<&Path>) -> Check {
 /// `SKIP`, never `PASS`: a check that could not run has not been passed (#217). This arm exists so
 /// the unconditional registry above still compiles in the default build, which is the one `jack
 /// vitals` is meant to serve.
+/// #957: how long a SAGE copy may stay owed before its scope is a WARN.
+///
+/// The copy is backgrounded so a slow node never holds a turn, and a restart resumes it, so an owed
+/// copy is ordinary inside this window. Past it the node has not taken the file's sets for a day.
+pub const STALE_COPY_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// #957: how many candidates newer than the live set make the live set unreachable — the FAIL bound.
+pub const CANDIDATE_FLOOD: usize = 10;
+
+/// The lessons root the three #957 rows read their markers and sets from.
+///
+/// `JACK_LESSONS_DIR` first because that is what a batch mounts, then the config home — the same
+/// precedence the run uses, so a row can never report on a directory nothing writes to.
+#[must_use]
+fn lessons_health_root(home: &Path) -> PathBuf {
+    jack_config::env_first_set(&["JACK_LESSONS_DIR"])
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(jack_core::reasoning::LESSONS_DIR))
+}
+
+/// #957: no lesson set failed to reach the FILE, the store a session actually reads.
+///
+/// Independent of the node and of the turn: it reads the durable marker an append writes when its
+/// file write fails, so a fault raised in a session that has since ended is still visible here.
+#[must_use]
+fn check_lesson_file_writes(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::LessonFileWrites;
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let root = lessons_health_root(home);
+    let faults = crate::lesson_store::file_faults(&root);
+    if faults.is_empty() {
+        return Check::pass(
+            expectation,
+            format!("every lesson set reached the file under {}", root.display()),
+        );
+    }
+    let named = faults
+        .iter()
+        .map(|(scope, reason)| format!("{scope}: {reason}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Check::fail(
+        expectation,
+        format!(
+            "{} lesson set(s) could not be written to the file and are stored nowhere: {named}",
+            faults.len()
+        ),
+    )
+}
+
+/// #957: no lesson scope has had its SAGE copy owed for longer than [`STALE_COPY_AGE`].
+#[must_use]
+fn check_lesson_copy_pending(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::LessonCopyPending;
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let root = lessons_health_root(home);
+    let stale = crate::lesson_store::stale_pending_copies(&root, STALE_COPY_AGE);
+    if stale.is_empty() {
+        return Check::pass(
+            expectation,
+            "no scope has a SAGE copy owed for more than a day",
+        );
+    }
+    let named = stale
+        .iter()
+        .map(|(scope, age)| format!("{scope} ({} h)", age / 3600))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Check::warn(
+        expectation,
+        format!(
+            "{} scope(s) have had their node copy owed for over a day — the file holds them, so \
+             nothing is lost, but the node has not taken them: {named}",
+            stale.len()
+        ),
+    )
+}
+
+/// #957: no scope holds more than [`CANDIDATE_FLOOD`] candidates newer than its live set.
+///
+/// The trials rank candidates against the LIVE set, so an unbounded pile of newer candidates buries
+/// the set the ranking is meant to reach — and it reads exactly like a domain that is learning.
+#[must_use]
+fn check_lesson_candidate_flood(config_home: Option<&Path>) -> Check {
+    let expectation = Expectation::LessonCandidateFlood;
+    let Some(home) = config_home else {
+        return Check::skip(expectation, "no config home could be resolved");
+    };
+    let store = jack_core::reasoning::LessonFileStore::open(lessons_health_root(home));
+    let Ok(scopes) = store.scopes() else {
+        return Check::skip(expectation, "the lesson store could not be listed");
+    };
+    if scopes.is_empty() {
+        return Check::skip(expectation, "the lesson store holds no scope yet");
+    }
+    let mut flooded = Vec::new();
+    // A scope that will not read is the load check's business, not this row's, so it is skipped.
+    for scope in scopes {
+        let (Ok(pointer), Ok(generations)) = (store.pointer(&scope), store.generations(&scope))
+        else {
+            continue;
+        };
+        let Some(pointer) = pointer else {
+            continue;
+        };
+        let newer = generations
+            .iter()
+            .filter(|stored| stored.gen > pointer.live)
+            .count();
+        if newer > CANDIDATE_FLOOD {
+            flooded.push(format!("{} ({newer} newer)", scope.lesson_domain()));
+        }
+    }
+    if flooded.is_empty() {
+        return Check::pass(
+            expectation,
+            format!("no scope holds more than {CANDIDATE_FLOOD} candidates above its live set"),
+        );
+    }
+    Check::fail(
+        expectation,
+        format!(
+            "the live set sits under more than {CANDIDATE_FLOOD} newer candidates, so nothing can \
+             adopt it: {}",
+            flooded.join(", ")
+        ),
+    )
+}
+
 #[cfg(not(feature = "live-transport"))]
 fn check_stop_evidence(_config_home: Option<&Path>) -> Check {
     Check::skip(

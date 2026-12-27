@@ -1887,6 +1887,35 @@ impl SituationRule<'_> {
     }
 }
 
+/// The closed situation `text` names, if it names one (fc29 M4).
+///
+/// **The one place the text-to-situation decision is written.** Two callers need it and they used to
+/// write it twice with different tie-breaks: the tally keys a state by it (list order, `find`) while
+/// [`classify_cue`] asks whether a cue names the current situation (current wins). A state naming two
+/// phrases was therefore counted under the list-earlier one while the consult at decision time would
+/// have called the state's current a match, so the `avoid` was stored with numbers from a bucket the
+/// decision was not in.
+///
+/// The rule here is **the phrase that appears earliest in the text wins**, ties by list order. The
+/// text is the evidence and its own word order is what says which situation it is about, so neither
+/// caller needs to be consulted about the tie and the two cannot disagree. Earliest-in-text is also
+/// what the renderer produces: a state is `"{current}"` or `"{current} ({context})"`, so the current
+/// situation is the leading phrase and stays the winner for the ordinary two-phrase state.
+#[must_use]
+fn named_situation<'a>(situations: &[&'a str], text: &str) -> Option<&'a str> {
+    let lowered = text.to_lowercase();
+    situations
+        .iter()
+        .filter_map(|situation| {
+            let at = lowered.find(&situation.to_lowercase())?;
+            // The length breaks a tie between two phrases starting at the same offset, so the more
+            // specific one wins rather than whichever the list happens to hold first.
+            Some((at, std::cmp::Reverse(situation.len()), *situation))
+        })
+        .min()
+        .map(|(_at, _len, situation)| situation)
+}
+
 /// Classify one lesson's `when` cue against a domain's closed situation list and the situation this
 /// decision is happening in, **without** asking whether [`SituationRule`] is armed (#640).
 ///
@@ -1902,16 +1931,16 @@ fn classify_cue(situations: &[&str], current: &str, cue: &str) -> Option<CueScop
     if situations.is_empty() || current.trim().is_empty() {
         return None;
     }
-    let cue = cue.to_lowercase();
-    let name = |situation: &str| cue.contains(&situation.to_lowercase());
-    if !situations.iter().any(|situation| name(situation)) {
+    // fc29 M4: the situation the cue names is decided by the ONE function both this and the tally
+    // use, so the two cannot pick different phrases on the same text.
+    let Some(named) = named_situation(situations, cue) else {
         return Some(CueScope::Unscoped);
-    }
+    };
     // A cue that names BOTH the current situation and another one is treated as naming the current:
     // the removal is what a lesson asked for, and refusing it on an ambiguous cue would delete the
     // very case the lesson was learned in. The strict reading is kept for the unambiguous case,
     // which is the one the rule is aimed at.
-    if name(current) {
+    if named.eq_ignore_ascii_case(current.trim()) {
         return Some(CueScope::Current);
     }
     Some(CueScope::Other)
@@ -7595,6 +7624,31 @@ impl Generation {
     }
 }
 
+/// #964 M2: how much of a stored lesson's `cue` and `instruction` is read back.
+///
+/// The store is shared and a row's text is model prose, so one foreign row of a few hundred KB used
+/// to be re-emitted into every rewrite block and every directive call of every turn that scope
+/// served. 600 characters is far more than a `when` clause or a directive needs, and that is the
+/// point: the bound exists to cap the degenerate, not to shape ordinary wording.
+pub const LESSON_TEXT_CHARS: usize = 600;
+
+/// #964 M2: the mark appended to a lesson's text that was cut at [`LESSON_TEXT_CHARS`]. Visible, so a
+/// reader can tell a short lesson from a truncated one.
+pub const LESSON_TEXT_CUT: &str = " […]";
+
+/// #964 M2: `text`, cut to [`LESSON_TEXT_CHARS`] with [`LESSON_TEXT_CUT`] when it was longer.
+///
+/// On CHAR boundaries, so a multi-byte character is never split.
+#[must_use]
+pub fn bounded_lesson_text(text: String) -> String {
+    if text.chars().count() <= LESSON_TEXT_CHARS {
+        return text;
+    }
+    let mut cut: String = text.chars().take(LESSON_TEXT_CHARS).collect();
+    cut.push_str(LESSON_TEXT_CUT);
+    cut
+}
+
 /// Read one stored lesson out of a generation's JSON.
 fn lesson_from_value(value: &Value) -> Result<Lesson, StoreError> {
     let field = |name: &str| -> Result<String, StoreError> {
@@ -7614,8 +7668,8 @@ fn lesson_from_value(value: &Value) -> Result<Lesson, StoreError> {
         .unwrap_or(0) as u32;
     Ok(Lesson {
         id: field("id")?,
-        cue: field("when")?,
-        instruction: field("lesson")?,
+        cue: bounded_lesson_text(field("when")?),
+        instruction: bounded_lesson_text(field("lesson")?),
         prefer: optional("prefer"),
         avoid: optional("avoid"),
         stored_rank,
@@ -7904,6 +7958,166 @@ const POINTER_RECORD: &str = "pointer";
 const TRIAL_RECORD: &str = "trial";
 /// A generation's lifecycle status, **last line wins** (G3).
 const STATUS_RECORD: &str = "status";
+/// #957 point 4(a): one failed turn, recorded as itself. It steers nothing — it is not a lesson and
+/// no reader loads it into a set — it is the raw material a later pass counts situations from.
+const FAILURE_RECORD: &str = "failure";
+/// How many failure records a scope keeps. Bounded because the file appends forever and only the
+/// newest are worth counting; a reader takes the newest [`FAILURE_KEEP`] and drops the rest.
+pub const FAILURE_KEEP: usize = 200;
+/// How much of the failing result line a failure record carries. One line, bounded: the record is a
+/// note, not a copy of the run.
+pub const FAILURE_RESULT_CHARS: usize = 200;
+
+/// #957 point 4(a): one failed turn, as its own record in the scope file.
+///
+/// It steers nothing by itself — no reader loads it into a set and the consult never sees it — it is
+/// the raw material a later pass counts situations from. Written by code, at the failure, whether or
+/// not a writer answered and whether or not the node is up, because the counts inside it are lost for
+/// good once the run is out of sight.
+///
+/// `kind` is the closed-list kind the failing step took, or `unknown` when no step was witnessed: a
+/// run that cannot say what it tried is still a failure worth counting, and calling it `unknown` is
+/// honest where a guess would invent a kind. `result` is ONE bounded line, and it is the producer's
+/// prose — so a reader that ever shows it frames it as data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureRecord {
+    /// The kind the failing step took, or `unknown`.
+    pub kind: String,
+    /// The situation it was blocked in, matched as the consult matches one. Empty when unknown.
+    pub situation: String,
+    /// How the turn ended, as [`Outcome::as_str`].
+    pub outcome: String,
+    /// The last result line, flattened and cut to [`FAILURE_RESULT_CHARS`].
+    pub result: String,
+    /// When it was recorded, seconds since the epoch.
+    pub at: u64,
+}
+
+impl FailureRecord {
+    /// The record as the stored JSON line.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "record": FAILURE_RECORD,
+            "kind": self.kind,
+            "situation": self.situation,
+            "outcome": self.outcome,
+            "result": self.result,
+            "at": self.at,
+        })
+    }
+
+    /// Read a stored failure record back. A record that will not decode is skipped by the reader
+    /// rather than refused: the log is a note, and one bad line of it must not fail a whole scope
+    /// read the way a bad generation line must.
+    #[must_use]
+    pub fn from_value(value: &Value) -> Option<Self> {
+        if value.get("record").and_then(Value::as_str) != Some(FAILURE_RECORD) {
+            return None;
+        }
+        Some(Self {
+            kind: value
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            situation: value
+                .get("situation")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            outcome: value
+                .get("outcome")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            result: value
+                .get("result")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            at: value.get("at").and_then(Value::as_u64).unwrap_or(0),
+        })
+    }
+}
+
+/// One producer prose field, made fit for a record line: flattened, bounded, masked.
+///
+/// #964: `situation` and `result` are the two fields the producer writes, so both get this. One
+/// line keeps the JSONL from tearing, the cap keeps the record a note, and masking keeps a key a
+/// failed tool call printed out of the scope file — the same redaction the debug log gets, because
+/// this is the same text reaching a second place.
+///
+/// The cut is on CHAR boundaries and applied AFTER masking: masking replaces runs with a longer
+/// `[REDACTED]`, so bounding first would let the marked text grow past the cap.
+fn bounded_failure_text(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut masked = crate::redact::redact_secrets(&line);
+    if masked.chars().count() > FAILURE_RESULT_CHARS {
+        masked = masked.chars().take(FAILURE_RESULT_CHARS).collect();
+    }
+    masked
+}
+
+/// #957 point 4(a): build the record for a failed turn from what the run itself witnessed.
+///
+/// The kind and the situation are the LAST witnessed blocked step's, keyed exactly as
+/// [`situation_tallies`] keys them, so a `failure` record and an `avoid` lesson describe the same
+/// thing when the later pass counts them. No witnessed step leaves the kind `unknown`.
+#[must_use]
+pub fn failure_record(input: &RewriteInput, outcome: Outcome) -> FailureRecord {
+    let situations = recovery_situations();
+    let blocker = input.progressed.as_deref().and_then(|progressed| {
+        input
+            .choices
+            .iter()
+            .rev()
+            .find(|line| progressed.iter().any(|(seq, ok)| *seq == line.seq && !*ok))
+    });
+    let kind = blocker
+        .and_then(|line| {
+            line.pick.as_deref().and_then(|label| {
+                line.options
+                    .iter()
+                    .find(|option| option.label == label)
+                    .and_then(|option| option.kind.clone())
+            })
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    let situation = blocker
+        .map(|line| line.state.trim())
+        .filter(|state| !state.is_empty())
+        .map(|state| {
+            let lowered = state.to_lowercase();
+            situations
+                .iter()
+                .find(|situation| lowered.contains(&situation.to_lowercase()))
+                .map_or_else(|| state.to_string(), |situation| (*situation).to_string())
+        })
+        .map(|situation| bounded_failure_text(&situation))
+        .unwrap_or_default();
+    // ONE line, bounded, and masked: the producer's prose is multi-line, unbounded and may carry a
+    // key a failed tool call printed. Same helper for the situation (#964 M7) — it was the one
+    // unbounded field, taken verbatim from producer prose.
+    let result = bounded_failure_text(
+        input
+            .choices
+            .iter()
+            .rev()
+            .find_map(|line| line.result.as_deref())
+            .unwrap_or_default(),
+    );
+    FailureRecord {
+        kind,
+        situation,
+        outcome: outcome.as_str().to_string(),
+        result,
+        at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    }
+}
 
 // ROOM LEFT, DELIBERATELY NOT BUILT (review carry-over): a per-lesson, or per-lesson-per-kind,
 // counter record that OUTLIVES generations.
@@ -8218,6 +8432,36 @@ pub trait LessonStorage: Send + Sync {
         status: GenerationStatus,
         paired: Option<PairedOutcome>,
     ) -> Result<(), StoreError>;
+
+    /// #957 point 4(a): append ONE failure record for a failed turn.
+    ///
+    /// Not a generation and not a lesson: it is written by code, at the failure itself, whether or
+    /// not the writer answered and whether or not the node is up. The default is `Ok(())` — "this
+    /// store keeps no failure log" — so a store that only backs generations needs no change, and a
+    /// missing log can never fail the run that wrote it.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be written.
+    fn record_failure(
+        &self,
+        _scope: &LessonScope,
+        _record: &FailureRecord,
+    ) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// #957 point 4(a): the failure log for `scope`, oldest first, at most [`FAILURE_KEEP`].
+    ///
+    /// The default is an empty log, matching [`Self::record_failure`]'s default: a store that keeps
+    /// none answers none. Nothing in the steering path reads this — it is what a later pass counts.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read.
+    fn failures(&self, _scope: &LessonScope) -> Result<Vec<FailureRecord>, StoreError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The generation rule: the number a new candidate must take (§6.3).
@@ -9006,8 +9250,16 @@ impl LessonFileStore {
                             )));
                         }
                     };
-                    let duplicated = stored.generations.iter().any(|g| g.gen == generation.gen);
-                    if duplicated {
+                    // LAST line for a number wins (#957): `put_generation` refuses a duplicate, so a
+                    // second line for the same number is a CORRECTION of it — the node copy minting
+                    // the real memory ids writes them back over the ids the append-time record
+                    // carried, and the file converges on what the node holds.
+                    if let Some(existing) = stored
+                        .generations
+                        .iter_mut()
+                        .find(|g| g.gen == generation.gen)
+                    {
+                        *existing = generation;
                         continue;
                     }
                     stored.generations.push(generation);
@@ -9080,6 +9332,14 @@ impl LessonFileStore {
                         }
                     }
                 }
+                // #957 point 4(a): a note, not a record any read depends on. A line that will not
+                // decode is SKIPPED, never refused — one bad note must not fail a scope read the way
+                // a bad generation line must.
+                //
+                // #964 fc33 p5: and it is not even COLLECTED here. Every generation read — each
+                // `generations`, `pointer`, `trial_of`, every `put_*` that re-reads — used to clone
+                // the decoded value and re-drain the tail, so a log nobody asked for was paid for on
+                // every call. `failures` re-reads the file and decodes the log there instead.
                 _ => {}
             }
         }
@@ -9182,20 +9442,53 @@ impl LessonFileStore {
     }
 
     /// Append one record line, creating the directory and file as needed.
+    ///
+    /// #964 M5: through the config crate's owner-only choke point, so the scope file is `0600` and
+    /// the directory chain `0700` whatever the umask. These files carry the lesson text and the
+    /// failure log — the log holds tool output — and they sat in a `0755` tree since the write was a
+    /// plain `create_dir_all` + `OpenOptions`. The handle narrowing in [`jack_config::open_private_append`]
+    /// also tightens a file an older build already left `0644`, at its next write.
     fn append(&self, scope: &LessonScope, record: &Value) -> Result<(), StoreError> {
         use std::io::Write as _;
-        std::fs::create_dir_all(&self.root)
+        jack_config::create_private_dir_all(&self.root)
             .map_err(|error| StoreError::Io(format!("{}: {error}", self.root.display())))?;
         let line = serde_json::to_string(record)
             .map_err(|error| StoreError::Io(format!("encode: {error}")))?;
         let path = self.path_for(scope);
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
+        let mut file = jack_config::open_private_append(&path)
             .map_err(|error| StoreError::Io(format!("{}: {error}", path.display())))?;
         writeln!(file, "{line}")
             .map_err(|error| StoreError::Io(format!("{}: {error}", path.display())))
+    }
+
+    /// #957: correct the ids a stored generation's line carries, by appending a line with the node's
+    /// ids — the reader keeps the LAST line for a number, so nothing is rewritten in place.
+    ///
+    /// Unlike [`Self::put_generation`] a duplicate number is not a `NumberTaken` here: this is the
+    /// same generation, corrected with the ids the node minted for it.
+    ///
+    /// #964 L4: an ABSENT number is refused, though. `put_generation` never allows one, and amending
+    /// one appended a record no other writer would have accepted, so the reader saw a generation
+    /// whose number nothing had allocated.
+    pub fn amend_generation(
+        &self,
+        scope: &LessonScope,
+        generation: &Generation,
+    ) -> Result<(), StoreError> {
+        let _lock = self.lock(scope)?;
+        self.trim_crash_tail(scope)?;
+        if !self
+            .read_scope(scope)?
+            .generations
+            .iter()
+            .any(|stored| stored.gen == generation.gen)
+        {
+            return Err(StoreError::MissingGeneration {
+                scope: scope.lesson_domain(),
+                gen: generation.gen,
+            });
+        }
+        self.append(scope, &generation.to_value())
     }
 }
 
@@ -9210,6 +9503,9 @@ impl LessonStorage for LessonFileStore {
     /// `~` inside a part, so splitting on `~` is exact: a part that decoded to something else would
     /// have been written escaped. A name that does not split into exactly three parts is skipped
     /// rather than guessed at.
+    ///
+    /// Public because the `vitals` candidate row (#957) walks the store's own scopes: it reports on
+    /// every one of them rather than on the one scope a cwd happens to arm.
     fn scopes(&self) -> Result<Vec<LessonScope>, StoreError> {
         let entries = match std::fs::read_dir(&self.root) {
             Ok(entries) => entries,
@@ -9400,6 +9696,39 @@ impl LessonStorage for LessonFileStore {
             }
         }
         self.append(scope, &record)
+    }
+
+    /// #957 point 4(a): append one failure record. It names no generation, so unlike
+    /// [`Self::put_status`] there is nothing to validate against the stored sets.
+    fn record_failure(
+        &self,
+        scope: &LessonScope,
+        record: &FailureRecord,
+    ) -> Result<(), StoreError> {
+        let _lock = self.lock(scope)?;
+        self.trim_crash_tail(scope)?;
+        self.append(scope, &record.to_value())
+    }
+
+    fn failures(&self, scope: &LessonScope) -> Result<Vec<FailureRecord>, StoreError> {
+        // #964 fc33 p5: this is the ONLY read that looks at the log at all. It re-reads the file and
+        // decodes the `failure` lines here, so a generation read no longer pays for a log nobody
+        // asked for. The bound is applied on the way out, at the NEWEST [`FAILURE_KEEP`]: the file
+        // itself keeps growing and is read whole, so the tail is what goes.
+        let path = self.path_for(scope);
+        let body = match std::fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(StoreError::Io(format!("{}: {error}", path.display()))),
+        };
+        let records: Vec<FailureRecord> = body
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|value| FailureRecord::from_value(&value))
+            .collect();
+        let keep_from = records.len().saturating_sub(FAILURE_KEEP);
+        Ok(records[keep_from..].to_vec())
     }
 
     fn put_pointer(&self, pointer: &LessonPointer) -> Result<(), StoreError> {
@@ -11617,6 +11946,50 @@ impl LessonWrite {
         }
     }
 
+    /// The fault text a `StoreFailed` carries, or `None` when the write did not fail (#957).
+    ///
+    /// `write=store-failed` says THAT the store refused; only this says *what* it refused with, and
+    /// a single word on the line made every store fault read the same.
+    #[must_use]
+    pub fn failed_text(&self) -> Option<&str> {
+        match self {
+            Self::StoreFailed(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Why a `kept-old` write numbered no generation, or `None` for every other outcome (#957).
+    ///
+    /// The reason is the rung count: D3's ladder was walked and every rung yielded nothing usable,
+    /// so the old set stays live. Before this the line said only `kept-old` and a model handed a
+    /// rewrite it could not perform read exactly like a trigger that never fired.
+    #[must_use]
+    pub fn kept_old_reason(&self) -> Option<String> {
+        match self {
+            Self::KeptOld { attempts } => Some(format!(
+                "every rung of the ladder yielded nothing usable ({attempts} tried), the old set \
+                 stays live"
+            )),
+            _ => None,
+        }
+    }
+
+    /// The extra line this outcome earns of its own, or `None` when one word in the summary is
+    /// enough (#957).
+    ///
+    /// A store fault and a kept-old are the two outcomes whose *cause* is more than a word, and both
+    /// are printed where the operator sees them rather than only in the debug log.
+    #[must_use]
+    pub fn detail_line(&self) -> Option<String> {
+        if let Some(text) = self.failed_text() {
+            return Some(format!(
+                "reasoning agent: the lesson store refused the write: {text}"
+            ));
+        }
+        self.kept_old_reason()
+            .map(|reason| format!("reasoning agent: no new lesson set: {reason}"))
+    }
+
     /// How many lessons the accepted set holds, or `None` when nothing was stored (#704).
     ///
     /// `None` rather than `0`, for the same reason `stored_generation` is: a `0` would claim a set
@@ -11924,6 +12297,124 @@ fn count_fill_give_up<'a>(
     Some((give_up, "all others tried, none worked"))
 }
 
+/// The evidence floor for an `avoid` (#957 point 4b): a kind taken fewer times than this in a
+/// situation has not failed there often enough to be a pattern rather than an accident.
+const AVOID_MIN_TAKEN: u64 = 3;
+
+/// `(kind, situation, taken, blocked)` per kind **within one situation**, evidence floor applied.
+///
+/// Point 4b's rule, and the reason the window-wide [`count_fill_tallies`] is not enough: a kind with
+/// 51 taken / 40 worked / 11 blocked overall has failed FEWER times than it worked, and an `avoid`
+/// built from those numbers would tell a run to skip something that usually works. Counted per
+/// situation, 4 taken / 3 blocked in one of them is exactly the pattern worth writing down, and the
+/// numbers travel from that situation and no other.
+///
+/// The situation is keyed the way the **consult matches one** ([`situation_match`]): a closed-list
+/// phrase the step's state names, or the state itself when it names none. Grouping any other way
+/// would let a directive earned here steer a different situation.
+///
+/// Only a **witnessed** step counts (both the kind and its outcome known), the same two-half rule the
+/// fill uses, so an unwitnessed choice never invents a bad memory.
+fn situation_tallies(input: &RewriteInput, situations: &[&str]) -> Vec<(String, String, u64, u64)> {
+    let Some(progressed) = input.progressed.as_deref() else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(String, String, bool)> = Vec::new();
+    for line in &input.choices {
+        let Some(kind) = line.pick.as_deref().and_then(|label| {
+            line.options
+                .iter()
+                .find(|option| option.label == label)
+                .and_then(|option| option.kind.clone())
+        }) else {
+            continue;
+        };
+        let Some((_, ok)) = progressed.iter().find(|(seq, _)| *seq == line.seq) else {
+            continue;
+        };
+        let state = line.state.trim();
+        if state.is_empty() {
+            continue;
+        }
+        // fc29 M4: the same function the consult uses decides the situation here, so the numbers are
+        // filed under the situation the decision would have been in.
+        let key = named_situation(situations, state)
+            .map_or_else(|| state.to_string(), |situation| (*situation).to_string());
+        rows.push((kind, key, !*ok));
+    }
+    let mut tallies: Vec<(String, String, u64, u64)> = Vec::new();
+    for (kind, key, blocked) in rows {
+        let slot = match tallies
+            .iter_mut()
+            .find(|(seen, situation, _, _)| *seen == kind && *situation == key)
+        {
+            Some(slot) => slot,
+            None => {
+                tallies.push((kind, key, 0, 0));
+                tallies.last_mut().expect("just pushed")
+            }
+        };
+        slot.2 += 1;
+        if blocked {
+            slot.3 += 1;
+        }
+    }
+    tallies
+        .into_iter()
+        // `blocked > worked` is `blocked * 2 > taken`, in integers so the boundary cannot drift.
+        .filter(|(_, _, taken, blocked)| {
+            *taken >= AVOID_MIN_TAKEN && blocked.saturating_mul(2) > *taken
+        })
+        .collect()
+}
+
+/// #957 point 6: the code-side bad memory a failed task records even when the writer is silent.
+///
+/// Before this, a rewrite that yielded nothing (`KeptOld`) or a store that refused (`StoreFailed`)
+/// lost the failure outright, and the counts inside it. This needs no model: the witnessed steps
+/// already hold what was tried and how often it was blocked, and the step holds the situation it was
+/// blocked in. One `avoid` per blocked kind **for the situation it was blocked in**, carrying that
+/// situation's counts and the verdict.
+///
+/// An `avoid` needs the evidence of [`situation_tallies`] — three takes there and more blocked than
+/// worked — because a bad memory shown too readily steers a run off something that works. Nothing is
+/// returned when no situation meets that, so a run with no evidence still writes nothing.
+fn failure_fill(domain: &DomainSpec, input: &RewriteInput, held: &[Lesson]) -> Vec<Lesson> {
+    let situations = recovery_situations();
+    let mut lessons = Vec::new();
+    for (kind, situation, taken, blocked) in situation_tallies(input, &situations) {
+        // A kind outside the domain's closed list would be loaded as a lesson no check can match
+        // (§752 fill's own reason). A kind the set already holds an `avoid` for keeps the writer's
+        // wording rather than gaining a second one.
+        if !domain.kinds.contains(&kind)
+            || held
+                .iter()
+                .any(|lesson| lesson.avoid.as_deref() == Some(kind.as_str()))
+        {
+            continue;
+        }
+        if held.len() + lessons.len() >= domain.lessons_per_set {
+            break;
+        }
+        // Numbered past the set that is being kept, so the code's ids cannot collide with the
+        // writer's (P4c hands the old set in as `held`).
+        let index = held.len() + lessons.len();
+        lessons.push(Lesson {
+            id: format!("l{index}"),
+            cue: format!("when {situation}"),
+            // The numbers go in: an `avoid` is only worth showing next to how often it failed HERE.
+            instruction: format!(
+                "AVOID {kind}: taken {taken} time(s), blocked {blocked} ({})",
+                input.outcome.as_str()
+            ),
+            prefer: None,
+            avoid: Some(kind),
+            stored_rank: u32::try_from(index).unwrap_or(u32::MAX),
+        });
+    }
+    lessons
+}
+
 /// Write one generation from a **failed task's** own attempt (§5.1, §5.3) — stage 5's whole job.
 ///
 /// ## Where the failure class comes from
@@ -11976,18 +12467,45 @@ pub fn record_task_lessons(
     if let Err(skip) = lesson_write_permission(settings, kind, trigger) {
         return LessonWrite::Skipped(skip);
     }
+    // #957 point 4(a): the FAILURE is recorded HERE, before the writer runs and before anything can
+    // be declined — once per turn, whatever happens below. A rewrite that yields nothing and a node
+    // that is down both return early, so this is the only place the record is not lost with them.
+    // It is a note on its own: it steers nothing, so a store that keeps no log costs no behaviour.
+    if trigger.task_failed() {
+        let record = failure_record(input, outcome);
+        if let Err(err) = store.record_failure(scope, &record) {
+            jack_provider::debug::log(&format!(
+                "#957: the failure record for `{}` was not written ({err})",
+                scope.lesson_domain()
+            ));
+        }
+    }
     // The domain's own system half; the user half is built by `rewrite_with_ladder` so a domain's
     // `rewrite_layout` is honoured at every rung rather than only the default one.
     let system = domain.prompts.rewrite.clone();
+    // The record above is the ONLY one: #964 M5 found a second, unguarded append here, so a failed
+    // turn wrote two identical records and a clean one (nothing tests `task_failed` there) wrote one
+    // that no policy wanted. Every count off the log would have doubled, inside a `FAILURE_KEEP`
+    // window that halved with it.
     let run = rewrite_with_ladder(provider, model, &system, domain, input, strictness);
     let (rung, mut lessons) = match run.outcome {
         LadderOutcome::Accepted { rung, lessons } => (rung, lessons),
-        // D3: a ladder that yielded no usable set writes NOTHING — no generation is numbered, so a
-        // model handed a rewrite it cannot perform leaves the store exactly as it was.
+        // D3: a ladder that yielded no usable set writes NOTHING of its own — no generation is
+        // numbered, so a model handed a rewrite it cannot perform leaves the store as it was. Since
+        // #957 point 6 the FAILURE is still recorded, by code, from what was tried and where.
         LadderOutcome::KeptOld => {
-            return LessonWrite::KeptOld {
-                attempts: run.attempts.len(),
-            };
+            let wrote = failure_fill(domain, input, &input.lessons);
+            if wrote.is_empty() {
+                return LessonWrite::KeptOld {
+                    attempts: run.attempts.len(),
+                };
+            }
+            // P4c: the OLD SET PLUS the code's records. Writing the records alone would lose every
+            // lesson the live set already held — the writer kept them by declining, so the new set
+            // is the kept set with the failure appended, never a set of one kind of record.
+            let mut kept = input.lessons.clone();
+            kept.extend(wrote);
+            (run.attempts.len(), kept)
         }
     };
     // #752 candidate 2: the code-side fill, applied to the ACCEPTED set and only when its switch is
@@ -11995,14 +12513,33 @@ pub fn record_task_lessons(
     if settings.count_fill_rewrite {
         lessons = apply_count_fill(domain, input, lessons);
     }
+    // #957 point 6: the bad memories, on the accepted path too, and NOT behind the #752 switch —
+    // the operator's rule is that a failure is recorded at once, and this needs no model.
+    let blocked = failure_fill(domain, input, &lessons);
+    lessons.extend(blocked);
     let from_failure = Some(outcome.as_str().to_string());
     let cap = domain.lessons_per_set;
     // Counted BEFORE the vec is moved into the store, so the outcome reports the set that was
     // actually accepted rather than a second read of a generation that may have moved (§704).
-    let lesson_count = lessons.len();
-    let generation = match store.append_generation(scope, lessons, from_failure, cap) {
+    let mut lesson_count = lessons.len();
+    let generation = match store.append_generation(scope, lessons, from_failure.clone(), cap) {
         Ok(generation) => generation,
-        Err(error) => return LessonWrite::StoreFailed(format!("{error:?}")),
+        // #957 point 6: also when rewriting the lessons fails. One retry, carrying only the
+        // code-built records, because the set the writer produced is the thing that was just
+        // refused. Nothing is retried when the counts hold no failure either.
+        Err(error) => {
+            let retry = failure_fill(domain, input, &input.lessons);
+            if retry.is_empty() {
+                return LessonWrite::StoreFailed(format!("{error:?}"));
+            }
+            lesson_count = retry.len();
+            match store.append_generation(scope, retry, from_failure, cap) {
+                Ok(generation) => generation,
+                Err(second) => {
+                    return LessonWrite::StoreFailed(format!("{error:?}; retry: {second:?}"));
+                }
+            }
+        }
     };
     let gen = generation.gen;
     let adopted = match store.pointer(scope) {
@@ -18973,6 +19510,44 @@ mod tests {
         );
     }
 
+    /// #964 M4 RED: a state naming TWO situations is counted under the one the consult would have
+    /// called a match — one function, so the two cannot pick different phrases.
+    ///
+    /// The bug: the tally used a plain `find` over the list (list-ORDER wins) while the consult used
+    /// `classify_cue` (the current situation wins). A state naming both was therefore filed under the
+    /// list-earlier phrase and the `avoid` carried numbers from a bucket the decision was not in; the
+    /// very next consult then read it as a mismatch and would have removed an option for the wrong
+    /// situation.
+    #[test]
+    fn a_state_naming_two_phrases_is_counted_where_the_consult_would_match_it() {
+        let situations = recovery_situations();
+        // The current situation leads, the other trails as context — the renderer's own shape.
+        let leading = "an invalid tool call (a repetition loop)";
+        assert_eq!(
+            named_situation(&situations, leading),
+            Some(SITUATION_INVALID_TOOL_CALL),
+            "the leading phrase is the situation the state is about"
+        );
+        assert_eq!(
+            situation_match(&situations, SITUATION_INVALID_TOOL_CALL, leading),
+            Some(true),
+            "so the consult matches it, and the tally bucket is the same one"
+        );
+
+        // The same two phrases the other way round: the answer follows the TEXT, not the list.
+        let trailing = "a repetition loop (an invalid tool call)";
+        assert_eq!(
+            named_situation(&situations, trailing),
+            Some("repetition loop"),
+            "the other phrase leads here, so this state is the other situation"
+        );
+        assert_eq!(
+            situation_match(&situations, SITUATION_INVALID_TOOL_CALL, trailing),
+            Some(false),
+            "counted under a repeat loop, it is a mismatch for an invalid tool call"
+        );
+    }
+
     /// THE DEFAULT RUN. The `match=` comparison is independent of whether [`SituationRule`] is
     /// armed, which is the whole point: `JACK_REASONING_SITUATION_MATCH` ships **on** (#76) and the
     /// unarmed arm is the A/B control, so an arm runs unarmed — and a line that only reported the
@@ -19734,6 +20309,42 @@ mod tests {
                 Err(StoreError::NumberTaken { gen: 1, .. })
             ),
             "the duplicate is its own variant, not Malformed"
+        );
+    }
+
+    /// #964 L4 RED: `amend_generation` appends a line that REPLACES a number's record, so a number
+    /// that was never stored is refused instead of being introduced by the amend.
+    ///
+    /// The bug: the amend skipped the presence check that `put_generation` has, so amending number 9
+    /// into a store holding only 1 left a generation on disk whose number nothing had allocated —
+    /// and the reader, which keeps the last line per number, handed it out as though it were real.
+    #[test]
+    fn an_amend_refuses_a_number_that_was_never_stored() {
+        let store = LessonFileStore::open(temp_root());
+        let scope = store_scope();
+        store
+            .put_generation(&scope, &a_generation(1, &["l0"]))
+            .unwrap();
+
+        let refused = store.amend_generation(&scope, &a_generation(9, &["l0"]));
+        assert!(
+            matches!(refused, Err(StoreError::MissingGeneration { gen: 9, .. })),
+            "an amend of an absent number is refused, got {refused:?}"
+        );
+        assert_eq!(
+            store.generations(&scope).unwrap().len(),
+            1,
+            "and the refused amend introduced no generation"
+        );
+
+        // The present number is the case the amend exists for, so the check must not cost it.
+        store
+            .amend_generation(&scope, &a_generation(1, &["mem-7"]))
+            .unwrap();
+        assert_eq!(
+            store.generations(&scope).unwrap()[0].lessons[0].id,
+            "mem-7",
+            "amending a STORED number still lands"
         );
     }
 
@@ -24643,6 +25254,7 @@ mod outcome_grounded_752_tests {
 #[cfg(test)]
 mod count_fill_752_tests {
     use super::*;
+    use jack_provider::{EventStream, ProviderError, Quirks};
 
     /// One witnessed step: the option `kind` was offered on one label and that label was taken.
     fn a_step(seq: u64, kind: &str) -> ChoiceLine {
@@ -24674,6 +25286,583 @@ mod count_fill_752_tests {
             Vec::new(),
         )
         .with_progressed(Some(progressed))
+    }
+
+    /// A witnessed step of `kind` that was BLOCKED, in a known situation (#957 point 6).
+    ///
+    /// `state` and `result` are filled because that is what makes the record about a situation
+    /// rather than about a task: without them there is nothing to put in the `when` clause.
+    fn a_blocked_step(seq: u64, kind: &str, state: &str) -> ChoiceLine {
+        ChoiceLine {
+            result: Some("the gate was still red".to_string()),
+            ..{
+                let mut step = a_step(seq, kind);
+                step.state = state.to_string();
+                step
+            }
+        }
+    }
+
+    /// THE POINT-6 RULE: a kind that was blocked earns an `avoid` carrying what was tried, where,
+    /// and how often, and it is built by CODE — no provider is involved.
+    #[test]
+    fn a_blocked_kind_earns_an_avoid_with_its_counts_and_its_situation() {
+        let input = an_input(
+            vec![
+                a_blocked_step(0, "retry", "the build fails on a link error"),
+                a_blocked_step(1, "retry", "the build fails on a link error"),
+                a_blocked_step(2, "retry", "the build fails on a link error"),
+            ],
+            vec![(0, false), (1, false), (2, false)],
+        );
+        let wrote = failure_fill(&recovery_spec(), &input, &[]);
+        assert_eq!(wrote.len(), 1, "one kind was blocked; got {wrote:?}");
+        let lesson = &wrote[0];
+        assert_eq!(lesson.avoid.as_deref(), Some("retry"));
+        assert_eq!(
+            lesson.prefer, None,
+            "a bad memory is an avoid, not a prefer"
+        );
+        assert_eq!(
+            lesson.cue, "when the build fails on a link error",
+            "the situation is the cue, not the task"
+        );
+        assert!(
+            lesson.instruction.contains("taken 3 time(s), blocked 3"),
+            "the counts and the outcome travel in the text: {}",
+            lesson.instruction
+        );
+        assert!(
+            lesson.instruction.starts_with("AVOID retry:"),
+            "the directive word leads: {}",
+            lesson.instruction
+        );
+    }
+
+    /// A kind that was taken and LANDED every time has nothing bad to say.
+    #[test]
+    fn a_kind_that_never_failed_earns_no_avoid() {
+        let input = an_input(
+            vec![a_blocked_step(0, "retry", "somewhere")],
+            vec![(0, true)],
+        );
+        assert!(failure_fill(&recovery_spec(), &input, &[]).is_empty());
+    }
+
+    /// The set the writer already wrote keeps its wording: a kind it already declares an `avoid`
+    /// on does not gain a second, code-worded one.
+    #[test]
+    fn a_kind_the_set_already_avoids_is_not_written_twice() {
+        let input = an_input(
+            vec![
+                a_blocked_step(0, "retry", "somewhere"),
+                a_blocked_step(1, "retry", "somewhere"),
+                a_blocked_step(2, "retry", "somewhere"),
+            ],
+            vec![(0, false), (1, false), (2, false)],
+        );
+        let held = vec![Lesson {
+            id: "l0".into(),
+            cue: "when the writer said so".into(),
+            instruction: "AVOID retry: the writer's own wording".into(),
+            prefer: None,
+            avoid: Some("retry".into()),
+            stored_rank: 0,
+        }];
+        assert!(failure_fill(&recovery_spec(), &input, &held).is_empty());
+    }
+
+    /// No witnessed step means no record, so a run with no evidence still writes nothing rather
+    /// than inventing a bad memory from the bare verdict.
+    #[test]
+    fn no_witnessed_step_means_no_bad_memory() {
+        let no_progress = RewriteInput::new(
+            vec![a_blocked_step(0, "retry", "somewhere")],
+            "final".into(),
+            Outcome::Stuck,
+            "one turn".into(),
+            Vec::new(),
+        );
+        assert!(failure_fill(&recovery_spec(), &no_progress, &[]).is_empty());
+    }
+
+    /// THE BRIEF'S FIRST RED: 51 taken / 40 worked / 11 blocked overall is STILL no avoid.
+    ///
+    /// Window-wide the kind failed eleven times and worked forty, so an `avoid` built from those
+    /// numbers would tell a run to skip something that usually works. One situation, one kind, and
+    /// `blocked(11) * 2 = 22` does not reach `taken(51)`.
+    #[test]
+    fn a_kind_that_usually_works_earns_no_avoid_however_often_it_failed() {
+        let situation = "the build fails on a link error";
+        let blocked: Vec<u64> = (0..11).collect();
+        let choices = (0..51)
+            .map(|seq| a_blocked_step(seq, "retry", situation))
+            .collect();
+        let progressed = (0..51).map(|seq| (seq, !blocked.contains(&seq))).collect();
+        let input = an_input(choices, progressed);
+        assert!(
+            failure_fill(&recovery_spec(), &input, &[]).is_empty(),
+            "40 worked against 11 blocked is not a bad memory"
+        );
+    }
+
+    /// THE BRIEF'S SECOND RED: 4 taken / 3 blocked in ONE situation IS an avoid, and its numbers
+    /// come from that situation — not from the window it happened to sit in.
+    #[test]
+    fn four_taken_three_blocked_in_one_situation_earns_an_avoid() {
+        let input = an_input(
+            vec![
+                a_blocked_step(0, "retry", "the build fails on a link error"),
+                a_blocked_step(1, "retry", "the build fails on a link error"),
+                a_blocked_step(2, "retry", "the build fails on a link error"),
+                a_blocked_step(3, "retry", "the build fails on a link error"),
+            ],
+            vec![(0, false), (1, false), (2, false), (3, true)],
+        );
+        let wrote = failure_fill(&recovery_spec(), &input, &[]);
+        assert_eq!(wrote.len(), 1, "3 blocked against 1 worked; got {wrote:?}");
+        assert_eq!(wrote[0].avoid.as_deref(), Some("retry"));
+        assert_eq!(
+            wrote[0].cue, "when the build fails on a link error",
+            "the cue is that one situation"
+        );
+        assert!(
+            wrote[0].instruction.contains("taken 4 time(s), blocked 3"),
+            "the numbers come from the situation: {}",
+            wrote[0].instruction
+        );
+    }
+
+    /// Two situations are counted apart: the numbers of one never dilute the other.
+    #[test]
+    fn a_second_situation_is_counted_apart() {
+        let input = an_input(
+            vec![
+                a_blocked_step(0, "retry", "the build fails on a link error"),
+                a_blocked_step(1, "retry", "the build fails on a link error"),
+                a_blocked_step(2, "retry", "the build fails on a link error"),
+                // This one WORKED and sits in the SAME situation, so the avoid must still fire.
+                a_blocked_step(3, "retry", "the build fails on a link error"),
+                // …while a different situation's takes do not count towards it.
+                a_blocked_step(4, "retry", "the test suite hangs"),
+                a_blocked_step(5, "retry", "the test suite hangs"),
+            ],
+            vec![
+                (0, false),
+                (1, false),
+                (2, false),
+                (3, true),
+                (4, true),
+                (5, true),
+            ],
+        );
+        let wrote = failure_fill(&recovery_spec(), &input, &[]);
+        assert_eq!(
+            wrote.len(),
+            1,
+            "only the failing situation earns one: {wrote:?}"
+        );
+        assert!(wrote[0].instruction.contains("taken 4 time(s), blocked 3"));
+    }
+
+    /// P4(c): a silent writer keeps the live set. The failure is APPENDED to the lessons that were
+    /// kept, so a `KeptOld` that gains a record stores kept + new — never a set of one code row.
+    #[test]
+    fn the_kept_set_survives_the_failure_record() {
+        // A provider that fails every rung: the ladder runs out and the outcome is `KeptOld`, which
+        // is the only path that reaches the kept-set union.
+        struct SilentProvider;
+
+        impl Provider for SilentProvider {
+            fn name(&self) -> &str {
+                "silent-stub"
+            }
+
+            fn quirks(&self) -> Quirks {
+                Quirks::VANILLA
+            }
+
+            fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+                self.stream_with(request, CallOptions::NONE)
+            }
+
+            fn stream_with(
+                &self,
+                _request: Request,
+                _options: CallOptions,
+            ) -> Result<EventStream, ProviderError> {
+                Err(ProviderError::Transport("the node is down".to_string()))
+            }
+        }
+
+        let situation = "the build fails on a link error";
+        let held = vec![Lesson {
+            id: "l0".into(),
+            cue: "when the prompt is too long".into(),
+            instruction: "PREFER narrow: the writer said so".into(),
+            prefer: Some("narrow".into()),
+            avoid: None,
+            stored_rank: 0,
+        }];
+        let input = RewriteInput::new(
+            vec![
+                a_blocked_step(0, "retry", situation),
+                a_blocked_step(1, "retry", situation),
+                a_blocked_step(2, "retry", situation),
+            ],
+            "gate still red".into(),
+            Outcome::Stuck,
+            "two turns".into(),
+            held,
+        )
+        .with_progressed(Some(vec![(0, false), (1, false), (2, false)]));
+        let provider = SilentProvider;
+        let store = MemoryLessonStore::new();
+        let scope = LessonScope {
+            project: "jack".into(),
+            role: "jack-dev".into(),
+            domain: "recovery".into(),
+        };
+        let settings = ReasoningSettings {
+            gate: true,
+            ..ReasoningSettings::default()
+        };
+        let wrote = record_task_lessons(
+            &provider,
+            "window-model",
+            &recovery_spec(),
+            &store,
+            &scope,
+            settings,
+            RunKind::Training,
+            Outcome::Stuck,
+            true,
+            0,
+            &input,
+            ParseStrictness::Strict,
+        );
+        assert!(
+            matches!(wrote, LessonWrite::Stored { .. }),
+            "the failure is recorded: {wrote:?}"
+        );
+        let stored = store.generations(&scope).expect("the store holds the set");
+        assert_eq!(stored.len(), 1, "one generation, not two");
+        let lessons = &stored[0].lessons;
+        assert!(
+            lessons
+                .iter()
+                .any(|lesson| lesson.prefer.as_deref() == Some("narrow")),
+            "the lesson the writer kept is STILL there: {lessons:?}"
+        );
+        assert!(
+            lessons
+                .iter()
+                .any(|lesson| lesson.avoid.as_deref() == Some("retry")),
+            "and the failure is appended to it: {lessons:?}"
+        );
+    }
+
+    /// A store that counts failure records and can refuse the FIRST generation append.
+    ///
+    /// The counter is the point: #964 M5 was a second, unguarded append on the same path, and a
+    /// count of one is what tells one record from two. The refusal drives the store-retry branch,
+    /// which is the case a careless placement writes twice.
+    #[derive(Default)]
+    struct FailureCountingStore {
+        inner: MemoryLessonStore,
+        records: std::sync::atomic::AtomicU64,
+        appends: std::sync::atomic::AtomicU64,
+        /// Refuse the first append only, so the retry still has somewhere to land.
+        refuse_first_append: bool,
+    }
+
+    impl FailureCountingStore {
+        fn refusing_once() -> Self {
+            Self {
+                refuse_first_append: true,
+                ..Self::default()
+            }
+        }
+
+        fn records(&self) -> u64 {
+            self.records.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// A provider that fails every rung, so the ladder always ends `KeptOld` and the store reaches
+    /// the kept-set union. The `records` count is what these tests measure; the lessons do not matter.
+    struct FailingProvider;
+
+    impl Provider for FailingProvider {
+        fn name(&self) -> &'static str {
+            "failing-stub"
+        }
+
+        fn quirks(&self) -> Quirks {
+            Quirks::VANILLA
+        }
+
+        fn stream(&self, request: Request) -> Result<EventStream, ProviderError> {
+            self.stream_with(request, CallOptions::NONE)
+        }
+
+        fn stream_with(
+            &self,
+            _request: Request,
+            _options: CallOptions,
+        ) -> Result<EventStream, ProviderError> {
+            Err(ProviderError::Transport("the node is down".to_string()))
+        }
+    }
+
+    impl LessonStorage for FailureCountingStore {
+        fn generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
+            self.inner.generations(scope)
+        }
+
+        fn pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
+            self.inner.pointer(scope)
+        }
+
+        fn put_generation(
+            &self,
+            scope: &LessonScope,
+            generation: &Generation,
+        ) -> Result<(), StoreError> {
+            self.inner.put_generation(scope, generation)
+        }
+
+        fn put_pointer(&self, pointer: &LessonPointer) -> Result<(), StoreError> {
+            self.inner.put_pointer(pointer)
+        }
+
+        fn commit_pointer(
+            &self,
+            pointer: &LessonPointer,
+            expected_live: Option<u64>,
+        ) -> Result<(), StoreError> {
+            self.inner.commit_pointer(pointer, expected_live)
+        }
+
+        fn append_generation(
+            &self,
+            scope: &LessonScope,
+            lessons: Vec<Lesson>,
+            from_failure: Option<String>,
+            cap: usize,
+        ) -> Result<Generation, StoreError> {
+            if self.refuse_first_append
+                && self
+                    .appends
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    == 0
+            {
+                return Err(StoreError::Io("the store refused once".to_string()));
+            }
+            self.inner
+                .append_generation(scope, lessons, from_failure, cap)
+        }
+
+        fn trial_of(&self, scope: &LessonScope, gen: u64) -> Result<Trial, StoreError> {
+            self.inner.trial_of(scope, gen)
+        }
+
+        fn put_trial(&self, scope: &LessonScope, gen: u64, trial: Trial) -> Result<(), StoreError> {
+            self.inner.put_trial(scope, gen, trial)
+        }
+
+        fn bump_trial(
+            &self,
+            scope: &LessonScope,
+            gen: u64,
+            successes: u64,
+            tasks: u64,
+            matched_tasks: u64,
+        ) -> Result<Trial, StoreError> {
+            self.inner
+                .bump_trial(scope, gen, successes, tasks, matched_tasks)
+        }
+
+        fn status_of(&self, scope: &LessonScope, gen: u64) -> Result<GenerationStatus, StoreError> {
+            self.inner.status_of(scope, gen)
+        }
+
+        fn paired_of(
+            &self,
+            scope: &LessonScope,
+            gen: u64,
+        ) -> Result<Option<PairedOutcome>, StoreError> {
+            self.inner.paired_of(scope, gen)
+        }
+
+        fn put_status(
+            &self,
+            scope: &LessonScope,
+            gen: u64,
+            status: GenerationStatus,
+            paired: Option<PairedOutcome>,
+        ) -> Result<(), StoreError> {
+            self.inner.put_status(scope, gen, status, paired)
+        }
+
+        fn record_failure(
+            &self,
+            scope: &LessonScope,
+            record: &FailureRecord,
+        ) -> Result<(), StoreError> {
+            self.records
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.record_failure(scope, record)
+        }
+    }
+
+    /// A failed turn of one blocked kind, ready to be recorded.
+    fn a_failed_turn(outcome: Outcome) -> RewriteInput {
+        let situation = "the build fails on a link error";
+        RewriteInput::new(
+            vec![
+                a_blocked_step(0, "retry", situation),
+                a_blocked_step(1, "retry", situation),
+                a_blocked_step(2, "retry", situation),
+            ],
+            "gate still red".into(),
+            outcome,
+            "two turns".into(),
+            Vec::new(),
+        )
+        .with_progressed(Some(vec![(0, false), (1, false), (2, false)]))
+    }
+
+    fn record_one_turn(
+        store: &dyn LessonStorage,
+        scope: &LessonScope,
+        input: &RewriteInput,
+        outcome: Outcome,
+    ) -> LessonWrite {
+        record_task_lessons(
+            &FailingProvider,
+            "window-model",
+            &recovery_spec(),
+            store,
+            scope,
+            ReasoningSettings {
+                gate: true,
+                ..ReasoningSettings::default()
+            },
+            RunKind::Training,
+            outcome,
+            true,
+            0,
+            input,
+            ParseStrictness::Strict,
+        )
+    }
+
+    /// #964 M5 as a COUNT: a failed turn writes exactly ONE failure record, and a clean turn none.
+    ///
+    /// The defect was a second, unguarded append that ran on every turn that reached the writer, so a
+    /// failure wrote two identical records and a clean success wrote one no policy had asked for.
+    /// Both halves are asserted here because either alone passes a placement that still double-writes
+    /// the other case.
+    #[test]
+    fn a_failed_turn_writes_one_failure_record_and_a_clean_one_none() {
+        let scope = LessonScope {
+            project: "jack".into(),
+            role: "jack-dev".into(),
+            domain: "recovery".into(),
+        };
+        let store = FailureCountingStore::default();
+        record_one_turn(
+            &store,
+            &scope,
+            &a_failed_turn(Outcome::Stuck),
+            Outcome::Stuck,
+        );
+        assert_eq!(
+            store.records(),
+            1,
+            "a failed turn writes exactly one record"
+        );
+
+        let clean = FailureCountingStore::default();
+        record_one_turn(
+            &clean,
+            &scope,
+            &a_failed_turn(Outcome::Completed),
+            Outcome::Completed,
+        );
+        assert_eq!(clean.records(), 0, "a clean turn writes none");
+    }
+
+    /// #964 M5: a turn whose generation write is REFUSED and then retried still writes one record.
+    ///
+    /// A record placed inside either append would write twice here — once for the refused attempt
+    /// and once for the retry — which is why the placement is before both.
+    #[test]
+    fn a_refused_append_then_a_retry_still_writes_one_record() {
+        let scope = LessonScope {
+            project: "jack".into(),
+            role: "jack-dev".into(),
+            domain: "recovery".into(),
+        };
+        let store = FailureCountingStore::refusing_once();
+        let wrote = record_one_turn(
+            &store,
+            &scope,
+            &a_failed_turn(Outcome::Stuck),
+            Outcome::Stuck,
+        );
+        assert!(
+            matches!(wrote, LessonWrite::Stored { .. }),
+            "the retry must land: {wrote:?}"
+        );
+        assert_eq!(
+            store.records(),
+            1,
+            "the retry must not write the failure a second time"
+        );
+    }
+
+    /// #964 M7: `situation` is bounded and masked exactly like `result`.
+    ///
+    /// It was the one field taken verbatim from producer prose: multi-line and unbounded. One line
+    /// keeps the JSONL whole, the same cap keeps the record a note, and the same masking keeps a key
+    /// a failed tool call printed out of the scope file.
+    #[test]
+    fn the_situation_is_one_line_bounded_and_masked() {
+        // The key leads and the filler follows ON PURPOSE. `bounded_failure_text` masks first and
+        // cuts second, so a key placed past the cap is cut away and `[REDACTED]` never appears —
+        // that order is right (a replacement is longer than what it replaces, so cutting first
+        // would let the marked text outgrow the cap), and the fixture has to respect it.
+        let long = format!(
+            "the build fails on\n a key glpat-{}\n{}",
+            "A".repeat(24),
+            "very ".repeat(200)
+        );
+        let input = RewriteInput::new(
+            vec![a_blocked_step(0, "retry", &long)],
+            "gate still red".into(),
+            Outcome::Stuck,
+            "two turns".into(),
+            Vec::new(),
+        )
+        .with_progressed(Some(vec![(0, false)]));
+        let record = failure_record(&input, Outcome::Stuck);
+        assert!(
+            !record.situation.contains('\n'),
+            "one line: {:?}",
+            record.situation
+        );
+        assert!(
+            record.situation.chars().count() <= FAILURE_RESULT_CHARS,
+            "bounded to {FAILURE_RESULT_CHARS}, got {}",
+            record.situation.chars().count()
+        );
+        assert!(
+            record.situation.contains("[REDACTED]"),
+            "the key is masked: {:?}",
+            record.situation
+        );
     }
 
     /// THE BRIEF'S CASE: `worked=2 / taken=2` and no DO written for it gets the PREFER.
