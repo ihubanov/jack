@@ -715,6 +715,17 @@ impl MonitorRelay {
         self
     }
 
+    /// #942 point 5: the ids of the live watches RIGHT NOW, without stopping one.
+    ///
+    /// `stop_all` answers only the count, and the ctrl+k relay rule needs the IDS: a stopped watch
+    /// still owes a terminal report, and that report must be folded rather than open a turn. Read
+    /// first, then stop. Reaped on read like [`Self::live`], so a watch whose group already died is
+    /// not named.
+    #[must_use]
+    pub fn live_ids(&self) -> Vec<String> {
+        self.live().into_iter().map(|entry| entry.id).collect()
+    }
+
     /// Stop every live watch (#471) and return how many were running.
     ///
     /// Ctrl-K reaches this: the key already stops every live child of the session, and a monitor is

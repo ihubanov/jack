@@ -6044,6 +6044,92 @@ pub async fn run_interactive(
                 }
             }
         } else if reports_inbox.count() > relayed_by_turn {
+            // #942 point 5: is EVERY report owed a turn one the operator's ctrl+k ENDED? If so, no
+            // turn is opened: the reports are folded into `relay_reports` here and delivered by the
+            // next turn somebody opens — the operator's message, a peer wake, a schedule, or a
+            // report from a run the key did NOT end. Pressing the key to stop a runaway fleet used
+            // to restart that fleet at once to process its own wake-ups.
+            //
+            // Decided by the RUN ID of each report, never by `pool_is_stopped()`: the stop stands
+            // for the whole time the operator writes nothing, so that state alone would swallow
+            // every unrelated report for hours. `stopped_run_held` PEEKS — a held report whose
+            // batch opens a turn below is spent there, not here — and the spend is consume-once, so
+            // a monitor's next window, same id and later sample, opens a turn as it always did.
+            //
+            // A MIXED batch opens the turn as usual and folds the held report inside it: delaying a
+            // report that already has a turn to ride in would be strictly worse than folding it.
+            let owed = reports_inbox.pending_from(relayed_by_turn);
+            // #942 R3: a batch opens no turn when every report in it will reach a request body
+            // anyway. Three shapes qualify. A report that is OWED but not yet forwarded is held and
+            // will be carried below. One at or past `relayed_upto` is already pushed onto
+            // `relay_reports`, so the next request folds it without help. And one ALREADY DELIVERED
+            // is consumed: its spend has retired the hold and its wording is in a body that went
+            // out. Missing the last two was the bug — the probe showed `stop=true all_held=false`
+            // for a report the keyed round had just carried, so the loop opened a turn that then
+            // swallowed the operator's own message (R5).
+            let all_held = !owed.is_empty()
+                && owed.iter().enumerate().all(|(i, report)| {
+                    relayed_by_turn + i < relayed_upto
+                        || jack_graph::workers::stopped_run_held(&report.handle.id)
+                        || reports_inbox.is_consumed(&report.handle.id)
+                });
+            if !owed.is_empty() {
+                eprintln!(
+                    "970-probe: owed={} all_held={} stop={} ids={:?}",
+                    owed.len(),
+                    all_held,
+                    jack_graph::workers::pool_is_stopped(),
+                    owed.iter()
+                        .map(|r| (r.handle.id.clone(), r.terminal))
+                        .collect::<Vec<_>>()
+                );
+                {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/work/project/probe970c.log")
+                    {
+                        let _ = writeln!(
+                            f,
+                            "RELAY owed={} all_held={} by_turn={} upto={} inbox={} idle={}",
+                            owed.len(),
+                            all_held,
+                            relayed_by_turn,
+                            relayed_upto,
+                            reports_inbox.count(),
+                            ui.composer_text().trim().is_empty(),
+                        );
+                    }
+                }
+            }
+            if all_held {
+                // #942 R2/R3: a batch made ONLY of runs the operator's key ended opens no turn. It is
+                // CARRIED instead: each report is pushed onto `relay_reports`, the channel the fold
+                // drains when the next request is put together, so the wording rides that body and no
+                // later turn folds the same report twice.
+                //
+                // The window is the OWED one (`relayed_by_turn`), and a report the mid-turn pass has
+                // already forwarded is not notified again — `notify` does not dedupe, so reading the
+                // FORWARDED cursor here notified twice (open question: it also read empty once the
+                // mid-turn pass had advanced that cursor, so the decision inverted). Owed positions at
+                // or past `relayed_upto` are the ones no forward has carried yet.
+                let carried = reports_inbox.count();
+                for (i, report) in owed.iter().enumerate() {
+                    pending_child_notices.push(report.render());
+                    if relayed_by_turn + i >= relayed_upto {
+                        relay_reports.notify(report.clone());
+                    }
+                    // #942 R2: NO spend here. Notifying `relay_reports` only QUEUES the report; the
+                    // fold that puts it into a request body comes later, and spending on the queue
+                    // retired the hold before any body carried the wording. The spend lives where
+                    // the request that carried it succeeds (`fold_background_reports`' caller), so a
+                    // failed request leaves the report owed.
+                }
+                relayed_upto = relayed_upto.max(carried);
+                relayed_by_turn = carried;
+                continue;
+            }
             // #91: temporary instrumentation — name every term the relay decision reads, so a gate
             // run says which one is wrong instead of another guess. Remove once green.
             jack_provider::debug::log(&format!(
@@ -6115,6 +6201,20 @@ pub async fn run_interactive(
                                         // _no_user_input` asserts the count for exactly this
                                         // reason: a notice is not a relay. Collected here and
                                         // emitted after the relay turn asks the lead.
+                                        // #942 review M1: a batch with one stopped id and one live
+                                        // id comes through here. The live one opens the turn (right)
+                                        // and the held report rides it — but the held id must be
+                                        // retired, or its NEXT report is suppressed and folded for
+                                        // no reason, and the entry is then only cleared by `resume`
+                                        // or `clear`: a leak. Retire only when the run is over, so a
+                                        // watch's later window still rides this same turn (H1).
+                                        // #942 R2: NOT here. This forward only QUEUES the report
+                                        // onto `relay_reports`; the fold that puts it into a
+                                        // request body happens later still. Spending on the queue
+                                        // retired the hold before any body carried the wording, and
+                                        // the idle relay's decision READS that hold — so it said
+                                        // false and opened the very turn R3 forbids. The one spend
+                                        // is at the request that carried it succeeding.
                                         let already_noticed = relayed_by_turn + i < relayed_upto;
                                         if !already_noticed {
                                             relayed_upto += 1;
@@ -7906,9 +8006,28 @@ pub async fn run_interactive(
                             //
                             // PEEK, not drain: the queue stays for the two consumers above.
                             let fresh = reports_inbox.pending_from(relayed_upto);
+                            // #942 R2/R3: a batch made ONLY of runs the operator's key ended must not
+                            // open a turn of its own — no clear, no second press (R3). So this turn
+                            // CARRIES them instead: they are pushed onto `relay_reports`, the channel
+                            // the fold drains at the next round boundary, so the wording reaches the
+                            // very next request body and no later turn folds the same report twice
+                            // (`notify` does not dedupe — the old code advanced only `relayed_upto`,
+                            // so the idle branch re-notified and re-folded the same report, and for a
+                            // held id also opened the turn R3 forbids).
+                            //
+                            // A report the key did NOT end still opens its turn as always (R4), so a
+                            // MIXED batch keeps the cursor where it is and the idle branch runs — the
+                            // held report inside it then rides that same turn, as it already did.
+                            let all_held = !fresh.is_empty()
+                                && fresh.iter().all(|report| {
+                                    jack_graph::workers::stopped_run_held(&report.handle.id)
+                                });
                             for report in fresh {
                                 relayed_upto += 1;
                                 relay_reports.notify(report);
+                            }
+                            if all_held {
+                                relayed_by_turn = relayed_upto;
                             }
                             // #551: release an unanswered question from an unattended session
                             // into the plain-text path instead of waiting forever. The deadline is
@@ -9368,6 +9487,11 @@ async fn stop_running_agents(
         // it here as well would cancel it twice and count it in both figures, so the notice would
         // claim more than was running.
         if entry.status.is_live() && !entry.is_monitor() && tasks.cancel(&entry.id) {
+            // #942 point 5: an id this key ENDED, recorded against the stop. Its completion report
+            // is then folded into a later turn instead of opening one — the fleet the operator just
+            // stopped must not restart itself to read its own wake-ups. `entry.id` is the id the
+            // report carries: a dispatch builds its `SpawnHandle` from the same id it registers.
+            jack_graph::workers::note_stopped_run(&entry.id);
             stopped += 1;
         }
     }
@@ -9376,6 +9500,12 @@ async fn stop_running_agents(
     // of the background panel, so `ctrl+x` reaches one watch by name; this key stays the
     // session-wide sweep. Stopping it here is what lets the same key end a `while :` watcher, and
     // the count is what the notice reports.
+    // #942 point 5: read the live ids FIRST — `stop_all` clears each entry, and a watch with no
+    // process group is removed without any exit event of its own ever arriving. A stopped watch
+    // still owes a terminal report, and that report must be folded, not open a turn.
+    for id in monitors.live_ids() {
+        jack_graph::workers::note_stopped_run(&id);
+    }
     let monitors_stopped = monitors.stop_all();
     // #371: a cancelled token stops the child's *loop*; it does not signal the shell the child is
     // blocked in. `tasks.cancel` alone therefore flipped a flag while a live `bash` child kept

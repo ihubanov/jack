@@ -5266,19 +5266,6 @@ pub fn turn_intent(settings: &VerificationSettings, calls: &[ToolCall]) -> TurnI
 /// store is empty", after the done-check asked for the removal to be shown again). A not-found error
 /// is the answer an absence goal wants, so it may not refuse the claim. An empty `goals` slice keeps
 /// the old behaviour exactly.
-///
-/// **#956b**: the run's own `ask` is the second such fact, and it excuses (4) only. The measured
-/// defect is the mirror of #821: a graph-subtask helper whose row read "Job 1: run python3 -c
-/// 'print(6*7)' and report output" ran exactly that one command and, having succeeded, was still
-/// refused — twice — with "only 1 real command(s) have executed in this whole run". No run-wide
-/// counter can fix it: the lead had run nothing, so the count was 1 and honest. The number was never
-/// the question. A row that NAMES the one command it wants has already answered it — that command
-/// **is** the whole job, and having run it and succeeded the helper is done — so (4) is excused when
-/// the ask names the command that actually ran and that command did not fail, decided by
-/// [`ask_named_the_command_that_ran`] from the log and the ask's own words, never by a flag or a
-/// tool name, exactly as [`proves_an_absence`] decides its excuse. Narrow both ways: the `<= 1` bar
-/// and checks (1)-(3) are untouched, an ask naming a *different* command still refuses, and a helper
-/// that ran nothing has no command to match.
 #[must_use]
 pub fn execution_evidence(
     calls: &[ToolCall],
@@ -5286,7 +5273,6 @@ pub fn execution_evidence(
     intent: TurnIntent,
     earlier: usize,
     goals: &[String],
-    ask: &str,
 ) -> Option<StopVerdict> {
     // #821: ONE fact, read once, for the two checks it excuses. A not-found error on an absence
     // goal is not a fault to fix and not "too little evidence" — it IS the evidence: the run asked
@@ -5294,17 +5280,12 @@ pub fn execution_evidence(
     // So it excuses check (1) (the error is the answer) AND check (4) (the one command that
     // produced it is the check the task wanted), and nothing else changes.
     let proved_by_absence = proves_an_absence(calls, goals);
-    // #956b: ONE fact again, read once and used for check (4) only. The row asked for exactly the
-    // command that ran and it worked, so the single action IS the evidence the row wanted and the
-    // count cannot be "too few" of anything.
-    let ask_is_evidence = ask_named_the_command_that_ran(calls, ask);
     let refusal = terminal_error(calls, goals)
         .or_else(|| parse_error_no_command(previous))
         .or_else(|| discarded_commands(previous))
         .or_else(|| {
-            // (4) is a completion-claim bar; a maintenance turn makes no completion claim, and a
-            // helper whose own ask named the command it ran has already met the bar.
-            if intent == TurnIntent::Maintenance || proved_by_absence || ask_is_evidence {
+            // (4) is a completion-claim bar; a maintenance turn makes no completion claim.
+            if intent == TurnIntent::Maintenance || proved_by_absence {
                 None
             } else {
                 too_few_commands(calls, earlier)
@@ -5336,141 +5317,6 @@ fn proves_an_absence(calls: &[ToolCall], goals: &[String]) -> bool {
         && goals
             .iter()
             .any(|goal| goal_kind(goal) == GoalKind::Absence)
-}
-
-/// The `command` a shell call actually ran, read from its own argument JSON.
-///
-/// `None` for a non-shell call, a non-JSON input, or an input whose command was capped away — the
-/// narrow read [`written_path`] already does for a write's target, and `None` simply means "this call
-/// can never match an ask".
-fn ran_command(call: &ToolCall) -> Option<String> {
-    if !COMMAND_TOOLS.iter().any(|tool| tool == &call.name) {
-        return None;
-    }
-    let input: Value = serde_json::from_str(&call.input).ok()?;
-    let command = input.get("command").and_then(Value::as_str)?.trim();
-    (!command.is_empty()).then(|| command.to_string())
-}
-
-/// Whitespace-collapsed text, so a row that wraps a long command over two lines still matches the
-/// one line the shell actually ran.
-fn collapsed(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// **#956b**: did the run's own ask name the command that actually ran, and did it succeed?
-///
-/// True only when all three hold: the ask names a command ([`ran_command`]) verbatim, that command
-/// ran as a shell call, and it did not fail. The row asked for the thing and the log shows the thing
-/// working — the end-state the ask names — so the one action IS the evidence that row wanted, and
-/// "too few commands" is the wrong bar for it.
-///
-/// Deliberately narrow in the two directions a wrong answer would hurt:
-///
-/// - **It must be a command**, not any word the ask happens to hold. A row saying "report the
-///   contents of `Cargo.toml`" names a path, and the run's single `Read` is not a command — check
-///   (4)'s own research exemption already covers that, and widening here would excuse `Edit`s no row
-///   asked for.
-/// - **The command must have SUCCEEDED.** A row asking for a command the run tried and failed is not
-///   done, and the count is not why.
-///
-/// A row naming two commands is not excused by running one of them: what ran is the only thing
-/// compared, and both run means two actions, which clears (4) on its own.
-///
-/// **#974 review** — the first cut asked `ask.contains(command)`, and that was wrong in two ways a
-/// row can actually take, so the rule is now stated and checked rather than left to `contains`:
-///
-/// - **The command must stand as a WHOLE** ([`stands_whole`]). Substring matching found the `ls`
-///   inside `tools` and the `cat` inside `concat`, and took a hit for the command.
-/// - **The ask must name no SECOND command left unrun.** Otherwise "run A and run B, report both"
-///   is excused by A alone. Seen by code: every backquoted span that is command-like must have run,
-///   and a command followed by `and`/`then` and then run/execute means another one was asked for.
-///   Where a span is ambiguous it is treated as a command, because the doubt is resolved towards
-///   no excuse.
-fn ask_named_the_command_that_ran(calls: &[ToolCall], ask: &str) -> bool {
-    let ask = collapsed(ask);
-    if ask.is_empty() {
-        return false;
-    }
-    calls.iter().any(|call| {
-        if call.failed {
-            return false;
-        }
-        let Some(command) = ran_command(call) else {
-            return false;
-        };
-        let command = collapsed(&command);
-        if command.is_empty() || !stands_whole(&ask, &command) {
-            return false;
-        }
-        !names_an_unrun_command(&ask, &command, calls)
-    })
-}
-
-/// Whether `command` stands in `ask` on its own boundaries, so a substring does not count.
-///
-/// A boundary is the start or the end of the ask, or a char that can neither continue nor prefix a
-/// command word: quotes and backticks obviously, but also `-`, `_`, `.` and `/` are NOT boundaries,
-/// so `ls` misses inside `tools` and `cat` misses inside `concat`.
-fn stands_whole(ask: &str, command: &str) -> bool {
-    ask.match_indices(command).any(|(index, _)| {
-        let before_ok = ask[..index]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')));
-        let after_ok = ask[index + command.len()..]
-            .chars()
-            .next()
-            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')));
-        before_ok && after_ok
-    })
-}
-
-/// Whether the ask names a command that did NOT run, which voids the excuse even though the one
-/// command it did run was named correctly.
-///
-/// Backquoted spans are read as commands one by one. A span that is plainly a path (`Cargo.toml`,
-/// `run.log`, `a/b.rs` — a dot with no space, or a slash) is skipped; anything else is a command and
-/// must match something the run actually ran. Without backquotes the fallback is positional: after
-/// the named command, an `and`/`then` that is followed by run/execute names another command the ask
-/// expects, so one run is not the job.
-fn names_an_unrun_command(ask: &str, command: &str, calls: &[ToolCall]) -> bool {
-    let spans: Vec<&str> = ask.split('`').skip(1).step_by(2).collect();
-    if !spans.is_empty() {
-        let ran: Vec<String> = calls
-            .iter()
-            .filter(|call| !call.failed)
-            .filter_map(ran_command)
-            .map(|ran| collapsed(&ran))
-            .collect();
-        return spans.iter().filter(|span| !is_a_path(span)).any(|span| {
-            let span = collapsed(span);
-            !span.is_empty() && !ran.iter().any(|ran| ran == &span)
-        });
-    }
-    // No backquotes: look only at the rest of the command's own clause.
-    let Some((index, _)) = ask.match_indices(command).next() else {
-        return false;
-    };
-    let rest = &ask[index + command.len()..];
-    let clause = rest.split(['.', ',', ';', '\n']).next().unwrap_or(rest);
-    let words: Vec<&str> = clause.split_whitespace().collect();
-    words.iter().enumerate().any(|(at, word)| {
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric());
-        matches!(word, "and" | "then")
-            && words[at + 1..].iter().take(4).any(|next| {
-                next.to_ascii_lowercase().starts_with("run")
-                    || next.to_ascii_lowercase().starts_with("execut")
-                    || next.to_ascii_lowercase().starts_with("relaunch")
-            })
-    })
-}
-
-/// Whether a backquoted span is a file path rather than a command: a slash anywhere, or a dot with
-/// no space in it (`run.log`, `Cargo.toml`). Both are things a row names to read or report.
-fn is_a_path(span: &str) -> bool {
-    let span = span.trim();
-    span.contains('/') || (span.contains('.') && !span.contains(char::is_whitespace))
 }
 
 /// (1) A terminal error is visible in the last output.
@@ -5624,9 +5470,6 @@ impl EvidenceBudget {
     ///
     /// **#821**: `goals` is the open goal text, read by check (1) so a not-found answer to an
     /// absence goal is treated as the proof it is.
-    ///
-    /// **#956b**: `ask` is the run's own ask, read by check (4) so a helper whose row named the one
-    /// command it ran — and which ran it — is not refused for "too few commands".
     pub fn check(
         &mut self,
         calls: &[ToolCall],
@@ -5634,12 +5477,11 @@ impl EvidenceBudget {
         intent: TurnIntent,
         earlier: usize,
         goals: &[String],
-        ask: &str,
     ) -> Option<StopVerdict> {
         if self.rejections >= EXECUTION_EVIDENCE_MAX_REJECTIONS {
             return None;
         }
-        let verdict = execution_evidence(calls, previous, intent, earlier, goals, ask)?;
+        let verdict = execution_evidence(calls, previous, intent, earlier, goals)?;
         self.rejections += 1;
         Some(verdict)
     }
@@ -6307,9 +6149,8 @@ pub fn code_evidence(
     intent: TurnIntent,
     earlier: usize,
     goals: &[String],
-    ask: &str,
 ) -> CodeFallback {
-    match budget.check(calls, previous, intent, earlier, goals, ask) {
+    match budget.check(calls, previous, intent, earlier, goals) {
         Some(verdict) => CodeFallback::Refused(verdict),
         None => CodeFallback::Unreachable,
     }
@@ -8611,15 +8452,8 @@ mod tests {
     fn a_failing_last_call_refuses_the_claim() {
         // Check (1). The run's own output ends on an error, so it cannot also be done.
         let calls = vec![ToolCall::new("Bash", true, "exit status 1")];
-        let refusal = execution_evidence(
-            &calls,
-            PreviousTurn::default(),
-            TurnIntent::Task,
-            0,
-            &[],
-            "",
-        )
-        .expect("a visible terminal error must refuse the claim");
+        let refusal = execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &[])
+            .expect("a visible terminal error must refuse the claim");
         assert_eq!(refusal.axis, AXIS_VERIFICATION);
         assert_eq!(
             refusal.score, 0.0,
@@ -8642,14 +8476,7 @@ mod tests {
             ToolCall::new("Bash", false, "ok").with_effect(1, true),
         ];
         assert_eq!(
-            execution_evidence(
-                &calls,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ""
-            ),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None
         );
     }
@@ -8671,15 +8498,8 @@ mod tests {
             .with_effect(0, true),
             ToolCall::new("Read", false, "the file's contents").with_effect(1, false),
         ];
-        let refusal = execution_evidence(
-            &calls,
-            PreviousTurn::default(),
-            TurnIntent::Task,
-            5,
-            &[],
-            "",
-        )
-        .expect("a failed state-changing call is not excused by a trailing read");
+        let refusal = execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 5, &[])
+            .expect("a failed state-changing call is not excused by a trailing read");
         assert_eq!(refusal.axis, AXIS_VERIFICATION);
         assert!(
             refusal.reason.contains("ERROR"),
@@ -8697,7 +8517,7 @@ mod tests {
             ran_command: false,
         };
         assert!(
-            execution_evidence(&[], faulted, TurnIntent::Task, 0, &[], "").is_some(),
+            execution_evidence(&[], faulted, TurnIntent::Task, 0, &[]).is_some(),
             "a parse fault with nothing run must refuse"
         );
         let cleared = PreviousTurn {
@@ -8706,7 +8526,7 @@ mod tests {
             ran_command: true,
         };
         assert_eq!(
-            execution_evidence(&[], cleared, TurnIntent::Task, 0, &[], ""),
+            execution_evidence(&[], cleared, TurnIntent::Task, 0, &[]),
             None,
             "a command that actually ran makes the parse fault moot"
         );
@@ -8720,16 +8540,13 @@ mod tests {
             discarded: true,
             ran_command: false,
         };
-        assert!(execution_evidence(&[], discarded, TurnIntent::Task, 0, &[], "").is_some());
+        assert!(execution_evidence(&[], discarded, TurnIntent::Task, 0, &[]).is_some());
         let ran = PreviousTurn {
             parse_fault: false,
             discarded: true,
             ran_command: true,
         };
-        assert_eq!(
-            execution_evidence(&[], ran, TurnIntent::Task, 0, &[], ""),
-            None
-        );
+        assert_eq!(execution_evidence(&[], ran, TurnIntent::Task, 0, &[]), None);
     }
 
     #[test]
@@ -8739,21 +8556,14 @@ mod tests {
         let single = vec![acted("Edit")];
         assert_eq!(real_action_count(&single), 1);
         assert!(
-            execution_evidence(
-                &single,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ""
-            )
-            .is_some(),
+            execution_evidence(&single, PreviousTurn::default(), TurnIntent::Task, 0, &[])
+                .is_some(),
             "a one-action run must refuse the claim"
         );
         let two = vec![acted("Edit"), acted("Bash")];
         assert_eq!(real_action_count(&two), 2);
         assert_eq!(
-            execution_evidence(&two, PreviousTurn::default(), TurnIntent::Task, 0, &[], ""),
+            execution_evidence(&two, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None,
             "two real actions clear check (4)"
         );
@@ -8782,8 +8592,7 @@ mod tests {
                 PreviousTurn::default(),
                 TurnIntent::Task,
                 0,
-                &absence,
-                ""
+                &absence
             ),
             None,
             "the not-found answer is the check the absence goal asked for"
@@ -8792,250 +8601,9 @@ mod tests {
         // STATE goal is still refused.
         let state = vec!["the config contains a version line".to_string()];
         assert!(
-            execution_evidence(
-                &calls,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &state,
-                ""
-            )
-            .is_some(),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &state)
+                .is_some(),
             "a not-found error proves nothing about a state goal"
-        );
-    }
-
-    // --- #956b: a helper's own ask naming its one command is the evidence -----------------
-
-    /// A `Bash` call that ran `command` and succeeded — the shape a graph-subtask row asks for.
-    fn ran(command: &str) -> ToolCall {
-        ToolCall::new("Bash", false, "42")
-            .with_input(&format!(r#"{{"command":"{command}"}}"#))
-            .with_effect(0, true)
-    }
-
-    /// The row text a graph helper is briefed with, exactly as the smoke run's read.
-    const ONE_COMMAND_ASK: &str = "Job 1: run python3 -c 'print(6*7)' and report output";
-
-    #[test]
-    fn a_helper_whose_own_ask_named_the_command_it_ran_is_not_refused() {
-        // #956b, the defect. The row named one command; the helper ran exactly it, and it worked.
-        // That one action IS the whole job, so check (4)'s "only 1 real command" is the wrong bar.
-        // Precondition first: the bar it clears is real — one action, refused without the ask.
-        let calls = vec![ran("python3 -c 'print(6*7)'")];
-        assert_eq!(real_action_count(&calls), 1);
-        assert!(
-            execution_evidence(
-                &calls,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ""
-            )
-            .is_some(),
-            "precondition: with no ask the one command is still refused"
-        );
-        assert_eq!(
-            execution_evidence(
-                &calls,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ONE_COMMAND_ASK
-            ),
-            None,
-            "the ask named the one command, so running it well is the evidence the row wanted"
-        );
-    }
-
-    #[test]
-    fn the_named_command_failing_still_refuses() {
-        // The excuse rests on the command having WORKED. A row asking for a command the helper tried
-        // and failed is not done, and "too few commands" is not why — check (1) names the failure.
-        let calls = vec![
-            ToolCall::new("Bash", true, "Traceback (most recent call last)")
-                .with_input(r#"{"command":"python3 -c 'print(6*7)'"}"#)
-                .with_effect(0, true),
-        ];
-        let refusal = execution_evidence(
-            &calls,
-            PreviousTurn::default(),
-            TurnIntent::Task,
-            0,
-            &[],
-            ONE_COMMAND_ASK,
-        )
-        .expect("a FAILED named command is not evidence the row was served");
-        assert!(
-            refusal.reason.contains("ERROR"),
-            "check (1) names the failure: {}",
-            refusal.reason
-        );
-    }
-
-    #[test]
-    fn a_different_command_from_the_one_the_ask_named_does_not_excuse() {
-        // The excuse is the ask naming THIS command, not any command. The helper ran something else,
-        // so the row's own check never happened and (4) still refuses.
-        let calls = vec![ran("ls -la")];
-        let refusal = execution_evidence(
-            &calls,
-            PreviousTurn::default(),
-            TurnIntent::Task,
-            0,
-            &[],
-            ONE_COMMAND_ASK,
-        )
-        .expect("a command the ask did not name does not serve the row");
-        assert!(
-            refusal.reason.contains("only 1 real command(s)"),
-            "the count is the refusal: {}",
-            refusal.reason
-        );
-    }
-
-    #[test]
-    fn a_helper_that_ran_nothing_is_still_refused_by_the_ask_excuse() {
-        // An ask naming a command proves nothing if the helper never ran it, so the excuse must not
-        // let a run with no command through. `earlier: 1` keeps the run out of (4)'s research
-        // exemption, which a bare empty log would otherwise take.
-        assert!(
-            execution_evidence(
-                &[],
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                1,
-                &[],
-                ONE_COMMAND_ASK
-            )
-            .is_some(),
-            "the ask alone does not stand in for the command"
-        );
-    }
-
-    /// **#974 review, fault 2a.** `ask.contains(command)` found a command inside a longer word, so
-    /// the ask "report the tools directory" excused an `ls` it never named. The command has to stand
-    /// as a whole.
-    #[test]
-    fn a_command_found_inside_a_longer_word_does_not_excuse() {
-        let calls = vec![ran("ls")];
-        let ask = "Job 1: report what is in the tools directory";
-        assert!(
-            !ask_named_the_command_that_ran(&calls, ask),
-            "`ls` is inside `tools`, not a name of its own"
-        );
-        assert!(
-            execution_evidence(
-                &calls,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ask
-            )
-            .is_some(),
-            "so the count still refuses"
-        );
-    }
-
-    /// And a quoted `ls` DOES excuse — the whole-word rule must not close the arm.
-    #[test]
-    fn a_quoted_command_that_ran_excuses_where_a_word_it_sits_in_does_not() {
-        let calls = vec![ran("ls")];
-        assert!(
-            ask_named_the_command_that_ran(&calls, "Job 1: run `ls` and report output"),
-            "a backquoted command is named as itself"
-        );
-    }
-
-    /// **#974 review, fault 2b.** A row naming TWO commands is not served by running one of them.
-    /// Both spans are backquoted, only the first ran, so there is no excuse.
-    #[test]
-    fn a_row_naming_two_commands_is_not_excused_by_one_run() {
-        let calls = vec![ran("cargo fmt --all -- --check")];
-        let ask =
-            "run `cargo fmt --all -- --check` and `cargo clippy --all-targets` then report both";
-        assert!(
-            !ask_named_the_command_that_ran(&calls, ask),
-            "the clippy half never ran"
-        );
-        assert!(
-            execution_evidence(
-                &calls,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ask
-            )
-            .is_some(),
-            "two commands, one run is not the row done"
-        );
-    }
-
-    /// The same when both commands DID run: the second span matches, so the excuse stands.
-    #[test]
-    fn a_row_naming_two_commands_is_excused_when_both_ran() {
-        let calls = vec![
-            ran("cargo fmt --all -- --check"),
-            ran("cargo clippy --all-targets"),
-        ];
-        let ask =
-            "run `cargo fmt --all -- --check` and `cargo clippy --all-targets` then report both";
-        assert!(
-            ask_named_the_command_that_ran(&calls, ask),
-            "both spans ran, so nothing is left unrun"
-        );
-    }
-
-    /// **#974 review, fault 2c.** Without backquotes the fallback is positional: "then run" after the
-    /// command says another one is wanted, so the single run is not the job.
-    #[test]
-    fn a_command_followed_by_then_run_names_a_second_command() {
-        let calls = vec![ran("cargo test -p jack-core")];
-        let ask = "Job 1: run cargo test -p jack-core then run it again on the build host";
-        assert!(
-            !ask_named_the_command_that_ran(&calls, ask),
-            "`then run` asks for a second command"
-        );
-        assert!(
-            execution_evidence(
-                &calls,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ask
-            )
-            .is_some(),
-            "so the count still refuses"
-        );
-    }
-
-    #[test]
-    fn a_lead_turn_with_no_single_named_command_keeps_the_old_bar() {
-        // A prose operator ask names no one command, so nothing here can vouch for the single call
-        // and check (4) refuses exactly as before. The excuse is for a row, not for a lead turn.
-        let ask = "Two independent jobs, plan them as two todo items and have both done. \
-                   Job 1: report what is in the directory. Job 2: tell me the disk usage.";
-        let calls = vec![ran("ls -la")];
-        assert!(
-            !ask_named_the_command_that_ran(&calls, ask),
-            "a prose ask that does not quote the command names nothing"
-        );
-        assert!(
-            execution_evidence(
-                &calls,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ask
-            )
-            .is_some(),
-            "the throttle the bar exists for is unchanged on a lead turn"
         );
     }
 
@@ -9051,8 +8619,7 @@ mod tests {
                 PreviousTurn::default(),
                 TurnIntent::Task,
                 0,
-                &[],
-                ""
+                &[]
             )
             .is_some(),
             "precondition: the turn count alone still refuses"
@@ -9063,8 +8630,7 @@ mod tests {
                 PreviousTurn::default(),
                 TurnIntent::Task,
                 38,
-                &[],
-                ""
+                &[]
             ),
             None,
             "a run whose earlier turns already acted is not refused for this turn's one call"
@@ -9076,8 +8642,7 @@ mod tests {
                 PreviousTurn::default(),
                 TurnIntent::Task,
                 1,
-                &[],
-                ""
+                &[]
             ),
             None
         );
@@ -9088,12 +8653,11 @@ mod tests {
         // The other half of the same bug: a turn that made NO call at all. With earlier work done
         // the claim is not "nothing ran", so check (4) must not fire on an empty log.
         assert!(
-            execution_evidence(&[], PreviousTurn::default(), TurnIntent::Task, 0, &[], "")
-                .is_none(),
+            execution_evidence(&[], PreviousTurn::default(), TurnIntent::Task, 0, &[]).is_none(),
             "precondition: an empty log alone is exempt (a research run)"
         );
         assert_eq!(
-            execution_evidence(&[], PreviousTurn::default(), TurnIntent::Task, 5, &[], ""),
+            execution_evidence(&[], PreviousTurn::default(), TurnIntent::Task, 5, &[]),
             None
         );
     }
@@ -9104,14 +8668,7 @@ mod tests {
         // read-only turn stays exempt.
         let research = vec![ToolCall::new("Grep", false, "3 matches")];
         assert_eq!(
-            execution_evidence(
-                &research,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ""
-            ),
+            execution_evidence(&research, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None
         );
     }
@@ -9201,14 +8758,7 @@ mod tests {
         ];
         assert_eq!(real_action_count(&research), 0);
         assert_eq!(
-            execution_evidence(
-                &research,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ""
-            ),
+            execution_evidence(&research, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None
         );
     }
@@ -9222,14 +8772,7 @@ mod tests {
         for i in 0..EXECUTION_EVIDENCE_MAX_REJECTIONS {
             assert!(
                 budget
-                    .check(
-                        &failing,
-                        PreviousTurn::default(),
-                        TurnIntent::Task,
-                        0,
-                        &[],
-                        ""
-                    )
+                    .check(&failing, PreviousTurn::default(), TurnIntent::Task, 0, &[])
                     .is_some(),
                 "rejection {} is still within the budget",
                 i + 1
@@ -9237,14 +8780,7 @@ mod tests {
         }
         assert_eq!(budget.rejections(), EXECUTION_EVIDENCE_MAX_REJECTIONS);
         assert_eq!(
-            budget.check(
-                &failing,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ""
-            ),
+            budget.check(&failing, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None,
             "at the cap the claim is let through, whatever the checks say"
         );
@@ -9261,14 +8797,7 @@ mod tests {
         let mut budget = EvidenceBudget::new();
         let clean = vec![acted("Bash"), acted("Bash")];
         assert_eq!(
-            budget.check(
-                &clean,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ""
-            ),
+            budget.check(&clean, PreviousTurn::default(), TurnIntent::Task, 0, &[]),
             None
         );
         assert_eq!(budget.rejections(), 0);
@@ -9304,7 +8833,6 @@ mod tests {
                 turn_intent(&settings, &calls),
                 0,
                 &[],
-                ""
             ),
             None,
             "a resume write is not a completion claim, so the >1-action bar does not apply"
@@ -9325,7 +8853,6 @@ mod tests {
                 turn_intent(&settings, &calls),
                 0,
                 &[],
-                ""
             )
             .is_some(),
             "a one-action task claim must still be refused"
@@ -9339,15 +8866,7 @@ mod tests {
         let settings = VerificationSettings::default();
         assert_eq!(turn_intent(&settings, &calls), TurnIntent::Task);
         assert!(
-            execution_evidence(
-                &calls,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ""
-            )
-            .is_some(),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &[]).is_some(),
             "with no declaration there is no maintenance intent"
         );
     }
@@ -9363,15 +8882,7 @@ mod tests {
         let settings = with_maintenance_paths(&["/runs/lane-3"]);
         assert_eq!(turn_intent(&settings, &calls), TurnIntent::Task);
         assert!(
-            execution_evidence(
-                &calls,
-                PreviousTurn::default(),
-                TurnIntent::Task,
-                0,
-                &[],
-                ""
-            )
-            .is_some(),
+            execution_evidence(&calls, PreviousTurn::default(), TurnIntent::Task, 0, &[]).is_some(),
             "one command is still one action"
         );
     }
@@ -9405,8 +8916,7 @@ mod tests {
                 PreviousTurn::default(),
                 TurnIntent::Maintenance,
                 0,
-                &[],
-                ""
+                &[]
             )
             .is_some(),
             "a failed bookkeeping write still refuses"

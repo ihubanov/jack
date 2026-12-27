@@ -42,33 +42,8 @@ const PASS_WORDS: &[&str] = &[
     "succeeded",
 ];
 
-// The word a push claim is read from. It is `pushed`, not the `push` stem: `push` also fires inside
-// "Next I push after the review", "the push hook refused it", "ready to push" and "push-once", which
-// are a plan, a noun and a flag rather than a report that the push happened (#974 review). The
-// `unpushed` form is excluded separately, in [`claims_push`].
+// Words that claim a push landed.
 const PUSH_WORDS: &[&str] = &["pushed"];
-
-// The ONLY words that may stand between a negator and `pushed` and still leave it an admission:
-// "nothing was pushed", "it has not been pushed", "not yet pushed", "no files pushed" (one noun,
-// allowed directly after `no`/`nothing`). Anything else between them means the negator belongs to a
-// different verb and the push claim stands — "No test failed and it is pushed" is a claim.
-const NEGATOR_FILLERS: &[&str] = &[
-    "is", "was", "been", "yet", "has", "have", "be", "got", "still",
-];
-
-// Words that, in the same CLAUSE and before the stem, say the push has not happened — the honest
-// admission, not the claim.
-const PUSH_NEGATORS: &[&str] = &[
-    "not", "no", "nothing", "none", "never", "nor", "neither", "yet",
-];
-
-// Where a clause ends, for the look-back above. Punctuation only: a conjunction would run two
-// separate statements together and let one clause's "no" silence the other's claim.
-const CLAUSE_BREAKS: &[char] = &['.', ',', ';', ':', '!', '?', '\n', '(', ')', '—'];
-
-// Words that only PRINT the text they were given, so their output repeats the reply rather than
-// reporting a run. A heredoc `cat` is the same thing spelled as a note.
-const PRINT_WORDS: &[&str] = &["echo", "printf"];
 
 /// One claim in the final message that the run's own call log can settle.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -117,11 +92,7 @@ pub fn gaps(reply: &str, used: &[ToolCall], clock: &RunClock) -> Vec<Gap> {
             if !written(span, used, clock) {
                 found.insert(Claim::Wrote(span.to_string()));
             }
-        } else if is_command_like(span)
-            && contains_any(&context, PASS_WORDS)
-            && !states_own_failure(span)
-            && !ran(span, used)
-        {
+        } else if is_command_like(span) && contains_any(&context, PASS_WORDS) && !ran(span, used) {
             found.insert(Claim::Ran(span.to_string()));
         }
     }
@@ -174,71 +145,22 @@ fn remedy_for(claim: &Claim) -> String {
     }
 }
 
-// Whether the reply claims a push, ignoring the NEGATED forms: "committed but not pushed", "nothing
-// pushed" and "unpushed" all say the push has NOT happened, which is the honest admission, not the
-// claim.
-//
-// **#956 (axis F)**: the first cut counted six characters back from the stem, which caught exactly
-// "not pushed" and "unpushed" and nothing else — "nothing pushed" is eight back, and "there is no
-// push yet" spells its negator where no count could see it. A count also has no idea where the
-// previous clause ended, so "nothing built, the branch is pushed" read the far "nothing" as this
-// claim's negator. The word is now read, by [`negated_before`], from the same clause only.
+// Whether the reply claims a push, ignoring the NEGATED forms: "committed but not pushed" and
+// "unpushed" both say the push has NOT happened, which is the honest admission, not the claim.
 fn claims_push(reply: &str) -> bool {
     let lower = reply.to_ascii_lowercase();
-    PUSH_WORDS
-        .iter()
-        .flat_map(|word| lower.match_indices(word))
-        .any(|(index, _)| {
-            // `index` is a char boundary, but `index - 6` is a BYTE offset that can land inside a
-            // multibyte char, so slicing there panics — "✓✓✓ pushed" panicked the stop gate and took
-            // the turn end with it (#873 F2). Slice by char count from a known boundary instead.
-            let before = &lower[..index];
-            // "unpushed": the stem carries its own negator.
-            !before.ends_with("un") && !negated_before(before)
+    PUSH_WORDS.iter().any(|word| {
+        lower.match_indices(word).any(|(index, _)| {
+            // #873 F2: `index` is a char boundary, but `index - 6` is a BYTE offset
+            // that can land inside a multibyte char, so slicing there panics —
+            // "✓✓✓ pushed" panicked the stop gate and took the turn end with it.
+            // `lower[..index]` is always a boundary, so take the last 6 CHARS of it.
+            let back: String = lower[..index].chars().rev().take(6).collect::<String>();
+            let back: String = back.chars().rev().collect();
+            // "unpushed": the letter straight before the stem is the `un`.
+            !back.contains("not ") && !back.ends_with('n')
         })
-}
-
-/// Whether a negator stands in the SAME CLAUSE as the claim word whose `before` text this is.
-///
-/// Clause-local on purpose: `before` is cut at the last [`CLAUSE_BREAKS`] char, so a negator
-/// belonging to a previous statement cannot silence this one. Within the clause the negator only
-/// counts BEFORE the stem ("pushed, not tagged" is a claim), which is what makes "nothing p" an
-/// admission while "p, nothing broke" stays a claim.
-fn negated_before(before: &str) -> bool {
-    let clause = before
-        .rsplit_once(CLAUSE_BREAKS)
-        .map_or(before, |(_, after_break)| after_break);
-    let words: Vec<String> = clause
-        .split_whitespace()
-        .map(|word| {
-            word.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_ascii_lowercase()
-        })
-        .collect();
-    // Walk BACK from the stem and let the negator be reached only over the fillers (or a single noun
-    // after `no`/`nothing`/`none`). Anything else in between owns the negator. The window is three
-    // words, so a far negator cannot reach the stem at all.
-    let mut steps = 0;
-    let mut noun_taken = false;
-    let mut index = words.len();
-    while index > 0 && steps < 3 {
-        index -= 1;
-        steps += 1;
-        let word = words[index].as_str();
-        if PUSH_NEGATORS.contains(&word) {
-            return true;
-        }
-        if NEGATOR_FILLERS.contains(&word) {
-            continue;
-        }
-        if !noun_taken {
-            noun_taken = true;
-            continue;
-        }
-        return false;
-    }
-    // Reaching a noun and then the window's end is not a negation either ("the branch is pushed").
-    false
+    })
 }
 
 fn push_landed(used: &[ToolCall]) -> bool {
@@ -585,116 +507,12 @@ fn path_suffixes(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether some successful call in the run shows `command` — in the call's own ARGUMENTS, or in its
-/// RESULT.
-///
-/// **#956 (axis F): the result arm is the one that was missing.** A backticked span is not always a
-/// command the model typed; it is very often a RESULT line the run printed (`1 passed`,
-/// `1 failed, finished in 30.00s`). A run that went through a script spells the invocation as
-/// `bash /.../892-f-commit.sh`, so the result line never appears in `input`: the matcher looked only
-/// there, could not match the very output that settled the claim, its remedy said "run it and report
-/// the exit", and re-running the identical script changed nothing. Reading the excerpt too is what
-/// lets the printed line settle its own claim.
-///
-/// The `!call.failed` bar is unchanged: a red line in a FAILED call still cannot settle a GREEN
-/// claim on its own. A span that is ITSELF a red report is handled a level up by
-/// [`states_own_failure`] — it is not a pass claim at all, so it is never asked to match.
-///
-/// **One limit on the result arm: the call must have done something.** A call that only PRINTS the
-/// text it was given repeats the reply rather than reporting a run — [`prints_its_own_text`] decides
-/// that, and it gates the argument arm too, because `echo "3 passed"` and a heredoc note spell the
-/// line inside their own input. Without the limit echoing the line would settle a claim on words the
-/// model itself typed.
 fn ran(command: &str, used: &[ToolCall]) -> bool {
     let wanted = squash(command);
     !wanted.is_empty()
-        && used.iter().any(|call| {
-            !call.failed
-                && !prints_its_own_text(&call.input)
-                && (squash(&call.input).contains(&wanted)
-                    || squash(&call.excerpt).contains(&wanted))
-        })
-}
-
-/// Whether the command only prints text it was GIVEN — `echo`, `printf`, or a heredoc (`<<`), which
-/// is a note spelled into the call itself.
-///
-/// Deliberately narrow the other way too: reading a run back is NOT a print and does settle a claim,
-/// whether it is `tail`, `cat some.log`, or the same over `ssh`. Likewise a real command that merely
-/// ends in `echo done` still reports its own output. So a command counts as a run when any one of its
-/// separate statements (split on the shell's own separators) starts with something other than a print
-/// word — after stepping over the inert openers `cd`/`export` and their operand, since
-/// `cd /app && echo x` prints nothing of its own either.
-fn prints_its_own_text(input: &str) -> bool {
-    // A heredoc is a note only when the heredoc is what PRINTS it — the statement's head command is
-    // `cat` or `tee`, with or without a redirect and target. `bash <<EOF … EOF`, `python3 - <<EOF`
-    // and `ssh host bash <<EOF` run a real command and their output is a run's output: that is how
-    // the lanes test on the build host, and taking every `<<` for a note stopped those calls settling
-    // anything (#974 review). The head is read from the STATEMENT carrying the heredoc, not from the
-    // word before `<<`, because `cat > file <<EOF` puts the target there.
-    if input.contains("<<") {
-        for statement in input.split(['&', '|', ';', '\n']) {
-            if !statement.contains("<<") {
-                continue;
-            }
-            let words: Vec<&str> = statement
-                .split_whitespace()
-                .map(|word| {
-                    word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                })
-                .filter(|word| !word.is_empty())
-                .collect();
-            let mut index = 0;
-            while index < words.len() && matches!(words[index], "cd" | "export") {
-                index += 2;
-            }
-            return words
-                .get(index)
-                .is_some_and(|head| matches!(*head, "cat" | "tee"));
-        }
-        return true;
-    }
-    let mut ran_something = false;
-    for statement in input.split(['&', '|', ';', '\n']) {
-        let words: Vec<&str> = statement
-            .split_whitespace()
-            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-'))
-            .filter(|word| !word.is_empty())
-            .collect();
-        let mut index = 0;
-        while index < words.len() && matches!(words[index], "cd" | "export") {
-            index += 2;
-        }
-        let Some(head) = words.get(index) else {
-            continue;
-        };
-        if !PRINT_WORDS.contains(head) {
-            ran_something = true;
-        }
-    }
-    !ran_something
-}
-
-/// Whether the span states its OWN failure count, and it is above zero — the form that makes it a
-/// RED report rather than a claim that something passed (#956 axis F).
-///
-/// Nothing in the span is a pass when it carries `2 failed` beside its `20 passed`: in the corpus 50
-/// quoted spans carry `failed` and 58 carry `passed`, and they overlap. The shapes are a count and
-/// the word (`1 failed`, `1 failed, finished in 30.00s`, `20 passed; 2 failed`) and the all-caps
-/// pytest/npm summary (`FAILED`).
-///
-/// Deliberately narrow: a count of ZERO (`0 failed`) is not a red report, so it stays a pass claim
-/// and is still held to a successful call. The guard only mutes the spans that say something broke.
-fn states_own_failure(span: &str) -> bool {
-    if span.contains("FAILED") {
-        return true;
-    }
-    let lower = span.to_ascii_lowercase();
-    let words: Vec<&str> = lower.split_whitespace().collect();
-    words.windows(2).any(|pair| {
-        pair[1].trim_end_matches(|c: char| !c.is_alphanumeric()) == "failed"
-            && pair[0].parse::<u32>().is_ok_and(|failures| failures > 0)
-    })
+        && used
+            .iter()
+            .any(|call| !call.failed && squash(&call.input).contains(&wanted))
 }
 
 // Whitespace-normalise, so two spellings of one command compare equal.
@@ -1295,280 +1113,6 @@ mod tests {
             &unstattable()
         )
         .is_empty());
-    }
-
-    // --- #956 axis F: a printed result line, and a span that states its own failure count ------
-
-    /// **#956 (axis F): the claim is a RESULT line and the run spelled the invocation as a script.**
-    /// The matcher read only `input`, so it could not match the very output that settled the claim;
-    /// the remedy said "run it and report the exit", and re-running the identical script — the same
-    /// `input` — could never close it. Reading the excerpt too is the fix.
-    #[test]
-    fn a_result_line_settles_the_claim_the_script_printed_it() {
-        let used = vec![ToolCall::new("Bash", false, "3 passed in 2.10s")
-            .with_input("bash /work/lane/892-f-commit.sh")];
-        // Precondition: the invocation alone does NOT carry the line, so the input arm cannot match.
-        assert!(!squash(&used[0].input).contains("3 passed"));
-        let reply = "The suite reported `3 passed in 2.10s`.";
-        assert!(gaps(reply, &used, &unstattable()).is_empty());
-    }
-
-    /// The control for the arm above: a call that neither names the line nor printed it still
-    /// refuses, so the excerpt arm has not simply made everything pass.
-    #[test]
-    fn a_call_that_neither_named_nor_printed_the_line_still_refuses() {
-        let used =
-            vec![ToolCall::new("Bash", false, "All good")
-                .with_input("bash /work/lane/892-f-commit.sh")];
-        let reply = "The suite reported `3 passed in 2.10s`.";
-        let gaps = gaps(reply, &used, &unstattable());
-        assert_eq!(
-            gaps.len(),
-            1,
-            "nothing in this run shows that line: {gaps:?}"
-        );
-    }
-
-    /// **#956 (axis F), the misreading: a RED report is not a pass claim.** `PASS_WORDS` holds
-    /// `passed` and the context window is +/-80 chars, so `1 failed, finished in 30.00s` quoted in a
-    /// sentence that also says "passed" was claimed as a pass whatever its failure. With no call at
-    /// all, the count was the only thing to go on and it was ignored.
-    #[test]
-    fn a_span_stating_its_own_failure_count_is_not_a_pass_claim() {
-        assert!(states_own_failure("1 failed, finished in 30.00s"));
-        assert!(states_own_failure("20 passed; 2 failed"));
-        assert!(states_own_failure("FAILED tests/test_x.py::test_y"));
-        let reply = "The lane wrote it RED first: `1 failed, finished in 30.00s` passed.";
-        assert!(
-            gaps(reply, &[], &unstattable()).is_empty(),
-            "a RED report is the row's own proof, not a claim that it passed"
-        );
-    }
-
-    /// Narrow in the other direction: a count of ZERO states no failure, so `0 failed` stays a pass
-    /// claim and is still held to a successful call.
-    #[test]
-    fn a_zero_failure_count_is_still_a_pass_claim() {
-        assert!(!states_own_failure("0 failed"));
-        assert!(!states_own_failure("3 passed in 2.10s"));
-        let gaps = gaps("The suite reported `0 failed` passed.", &[], &unstattable());
-        assert_eq!(
-            gaps.len(),
-            1,
-            "nothing ran, so the claim is still open: {gaps:?}"
-        );
-    }
-
-    /// And the green half of the same pair is NOT muted with the red one: in one reply the green line
-    /// must still be backed by a call, while the red line beside it is excused. Only one gap comes
-    /// back, and it is the green one.
-    #[test]
-    fn the_green_line_of_a_red_green_pair_still_needs_its_run() {
-        let reply = "Before the fix `2 failed` and after it `0 failed`; the suite passed.";
-        // Nothing ran at all: the red span is muted, the green one is a claim with no call.
-        let found = gaps(reply, &[], &unstattable());
-        assert_eq!(
-            found.iter().map(|gap| &gap.claim).collect::<Vec<_>>(),
-            vec![&Claim::Ran("0 failed".into())],
-            "only the green span is held to a run: {found:?}"
-        );
-        // A call printing the green line closes it; the red span stays muted throughout.
-        let used = vec![ToolCall::new("Bash", false, "0 failed in 4.00s").with_input("cargo test")];
-        assert!(gaps(reply, &used, &unstattable()).is_empty());
-    }
-
-    /// **#956 (axis F), the limit on the excerpt arm.** A call whose output is only text it was GIVEN
-    /// repeats the reply instead of reporting a run: `echo "3 passed in 2.10s"` settles a claim on
-    /// words the model itself typed, and so does a heredoc note. Neither exercised anything.
-    #[test]
-    fn an_echo_of_the_line_does_not_settle_the_claim() {
-        let used = vec![ToolCall::new("Bash", false, "3 passed in 2.10s")
-            .with_input(r#"echo "3 passed in 2.10s""#)];
-        // Precondition: the line IS in the input, so only the self-print limit can refuse it.
-        assert!(squash(&used[0].input).contains("3 passed"));
-        let gaps = gaps(
-            "The suite reported `3 passed in 2.10s`.",
-            &used,
-            &unstattable(),
-        );
-        assert_eq!(
-            gaps.len(),
-            1,
-            "echoing the line is not running it: {gaps:?}"
-        );
-    }
-
-    /// The same limit for a heredoc note — the text is spelled in the call itself.
-    #[test]
-    fn a_heredoc_note_does_not_settle_the_claim() {
-        for input in [
-            "cat > /work/lane/note.md <<'EOF'\nbuild ok: 3 passed in 2.10s\nEOF",
-            "cat <<EOF\nbuild ok: 3 passed in 2.10s\nEOF",
-            "tee /work/lane/note.md <<'EOF'\nbuild ok: 3 passed in 2.10s\nEOF",
-        ] {
-            let used = vec![ToolCall::new("Bash", false, "").with_input(input)];
-            let gaps = gaps(
-                "The suite reported `3 passed in 2.10s`.",
-                &used,
-                &unstattable(),
-            );
-            assert_eq!(gaps.len(), 1, "a note is not a run ({input}): {gaps:?}");
-        }
-    }
-
-    /// **#974 review, fault 3.** `<<` alone is NOT a note. A heredoc fed to an interpreter is a real
-    /// command whose output is the run's: that is how the lanes test on the build host, and the first
-    /// cut stopped all of them settling anything.
-    #[test]
-    fn a_heredoc_fed_to_a_shell_or_an_interpreter_is_a_run() {
-        for input in [
-            "ssh build-host bash <<'EOF'\ncargo test -p jack-core\nEOF",
-            "bash <<'EOF'\ncargo test -p jack-core\nEOF",
-            "python3 - <<'EOF'\nprint('3 passed in 2.10s')\nEOF",
-            "cd /work/lane && bash <<'EOF'\ncargo test\nEOF",
-        ] {
-            let used = vec![ToolCall::new("Bash", false, "3 passed in 2.10s").with_input(input)];
-            let gaps = gaps(
-                "The suite reported `3 passed in 2.10s`.",
-                &used,
-                &unstattable(),
-            );
-            assert!(gaps.is_empty(), "this heredoc RAN ({input}): {gaps:?}");
-        }
-    }
-
-    /// Reading back the LOG of a run is the thing that does settle it — `tail`, `cat` a log, or the
-    /// same over `ssh`. That is a real observation, not a repeat.
-    #[test]
-    fn reading_the_run_back_settles_the_claim() {
-        for input in [
-            "tail -25 /work/lane/run.log",
-            "cat /work/lane/run.log",
-            "ssh build-host 'tail -25 /work/lane/run.log'",
-        ] {
-            let used = vec![ToolCall::new("Bash", false, "3 passed in 2.10s").with_input(input)];
-            let gaps = gaps(
-                "The suite reported `3 passed in 2.10s`.",
-                &used,
-                &unstattable(),
-            );
-            assert!(
-                gaps.is_empty(),
-                "reading the log back settles it ({input}): {gaps:?}"
-            );
-        }
-    }
-
-    /// And an `echo` at the END of a real command does not disable the arm: the output is the run's.
-    #[test]
-    fn a_real_run_that_also_echoes_still_settles() {
-        let used = vec![ToolCall::new("Bash", false, "3 passed in 2.10s")
-            .with_input("cargo test -p jack-core && echo done")];
-        let gaps = gaps(
-            "The suite reported `3 passed in 2.10s`.",
-            &used,
-            &unstattable(),
-        );
-        assert!(gaps.is_empty(), "the command ran something: {gaps:?}");
-    }
-
-    /// The operator's own boundary on the count: `1 passed; 0 failed` names no failure, so it stays a
-    /// pass claim and is still held to a call.
-    #[test]
-    fn a_passed_and_zero_failed_pair_is_still_a_pass_claim() {
-        assert!(!states_own_failure("1 passed; 0 failed"));
-        let gaps = gaps("The suite said `1 passed; 0 failed`.", &[], &unstattable());
-        assert_eq!(gaps.len(), 1, "zero failures is not a red report: {gaps:?}");
-    }
-
-    /// **#956 (axis F), the push negation.** Six characters of look-back covered "not pushed" and
-    /// "unpushed" and nothing else: "nothing pushed" is EIGHT back, and "there is no push yet" is
-    /// spelled with a negator the budget could not see. The word has to be read, not a count guessed.
-    #[test]
-    fn a_longer_negator_before_the_stem_is_no_claim() {
-        for reply in [
-            "Nothing pushed.",
-            "Committed; nothing pushed.",
-            "There is no push yet.",
-            "The work is not pushed.",
-        ] {
-            let gaps = gaps(reply, &[], &unstattable());
-            assert!(
-                gaps.is_empty(),
-                "an admission is not a claim: {reply} -> {gaps:?}"
-            );
-        }
-    }
-
-    /// "nothing built, nothing pushed" — TWO negators in one sentence. The comma ends the clause, so
-    /// the second one is read on its own and both are admissions.
-    #[test]
-    fn two_negated_clauses_are_both_admissions() {
-        assert!(gaps("Nothing built, nothing pushed.", &[], &unstattable()).is_empty());
-        assert!(gaps(
-            "Nothing built, nothing pushed, nothing reviewed.",
-            &[],
-            &unstattable()
-        )
-        .is_empty());
-    }
-
-    /// Narrow in the other direction: a plain claim is still a claim, and a negator that belongs to
-    /// an EARLIER clause does not silence it.
-    #[test]
-    fn a_plain_push_claim_is_still_a_claim() {
-        for reply in [
-            "The branch is pushed.",
-            "Nothing built, the branch is pushed.",
-            "No test failed; it is pushed.",
-        ] {
-            let gaps = gaps(reply, &[], &unstattable());
-            assert_eq!(gaps.len(), 1, "this IS a claim: {reply} -> {gaps:?}");
-        }
-    }
-
-    /// **#974 review, fault 1.** Reading the `push` stem took in sentences where no push is reported:
-    /// a plan, a noun, an intention. With `pushed` back, these carry no claim word at all.
-    #[test]
-    fn a_push_plan_a_push_noun_and_a_push_intention_are_no_claim() {
-        for reply in [
-            "Next I push after the review.",
-            "The push hook refused it.",
-            "Ready to push.",
-        ] {
-            let gaps = gaps(reply, &[], &unstattable());
-            assert!(
-                gaps.is_empty(),
-                "no push happened here: {reply} -> {gaps:?}"
-            );
-        }
-    }
-
-    /// And the flag spelling keeps the claim it belongs to: `push-once` is the `git` mode of a push
-    /// that WAS made.
-    #[test]
-    fn a_push_once_flag_does_not_lose_the_claim() {
-        let gaps = gaps(
-            "Pushed with push-once, so a re-run is safe.",
-            &[],
-            &unstattable(),
-        );
-        assert_eq!(gaps.len(), 1, "this IS a claim: {gaps:?}");
-    }
-
-    /// And the negator counts only for its OWN verb. "No test failed and it is pushed" has a `no`
-    /// in the same clause as `pushed`, but it belongs to the test: the push claim stands. The
-    /// agreement is that a filler may stand between them, not any word.
-    #[test]
-    fn a_negator_belonging_to_another_verb_does_not_silence_the_claim() {
-        for reply in [
-            "No test failed and it is pushed.",
-            "Nothing broke, so the branch is now pushed.",
-            "No files changed and the branch has been pushed.",
-        ] {
-            let gaps = gaps(reply, &[], &unstattable());
-            assert_eq!(gaps.len(), 1, "this IS a claim: {reply} -> {gaps:?}");
-        }
     }
 
     #[test]

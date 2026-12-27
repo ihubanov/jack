@@ -1238,6 +1238,7 @@ pub fn subtask_prompt(graph: &Graph, id: &str) -> String {
              sibling's part; if the row cannot be done without one, say which and stop.",
         );
     }
+
     if !derived.is_empty() {
         // #952 re-review: the WORDS are untrusted and must clear nothing. An observation is another
         // helper's report — it quotes tool output, a web page, a peer — so rendering it outside the

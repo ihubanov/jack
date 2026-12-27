@@ -137,6 +137,9 @@ pub mod planner_spend;
 // (#609). The claim directory, journal and per-subtask executor
 // are parameters, so the loop that calls it is `#610` MR 5's to land.
 pub mod graph_workers;
+// #942: was this call's round admitted by the operator's ctrl+k? Task-scoped, not thread-scoped,
+// because the answer migrates across an `await` on the multi-threaded runtime.
+pub mod keyed_round;
 // #515: the reply-language guard — Hunch judges every assistant text turn before it is shown or
 // saved, and a wrong-language turn is redone once. The anchor states the language; this enforces it.
 pub mod language_guard;

@@ -4507,6 +4507,26 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             Some(token) => token.is_cancelled(),
             None => false,
         };
+        // #942 review: was it the OPERATOR's ctrl+k that ended this child, rather than a finished
+        // work, a spent budget, or Esc? `stopped_run_held` is exactly that question — the key notes
+        // every run it cancels, and the hold is spent only when the report has been delivered, so it
+        // is still held while this report is being built. A report that says "cancelled" reads as a
+        // failure the lead should retry; the operator ended it on purpose, so it must say so.
+        let _held_join = jack_graph::workers::stopped_run_held(&agent_id);
+        {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("/work/project/probe970c.log")
+            {
+                let _ = writeln!(
+                    f,
+                    "JOIN id={agent_id:?} cancelled={cancelled} held={_held_join}"
+                );
+            }
+        }
+        let stopped_by_key = cancelled && _held_join;
         match run {
             Ok(result) => {
                 // #723 (a): a child that spent its read budget and never wrote anything produced no
@@ -4546,7 +4566,12 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 let brief = child.brief();
                 // #441: the append is applied AFTER `ReportFold`, so a long partial report can be
                 // cut without ever cutting the one line that makes it readable as PARTIAL.
-                let content = if cancelled && text.trim().is_empty() {
+                let content = if stopped_by_key && text.trim().is_empty() {
+                    // #942 review: the operator ended this on purpose. "cancelled" reads as a
+                    // failure to retry; this says who ended it, so the lead does not restart the
+                    // work the operator just stopped.
+                    crate::agent::STOPPED_BY_OPERATOR.to_string()
+                } else if cancelled && text.trim().is_empty() {
                     "subagent cancelled before it finished".to_string()
                 } else {
                     // Folded, not forwarded: the lead receives a bounded summary of the child's
@@ -4597,7 +4622,11 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     content,
                     blocks: None,
                     transcript: None,
-                    is_error: exhausted,
+                    // #942 review v2: `&& !stopped_by_key`. A run the operator ended is not a
+                    // failure, so it must not be FLAGGED as one either: `is_error` is what the
+                    // pool exhausts on and what a lead branches on, so leaving it set makes a
+                    // careful lead retry exactly the work the operator just stopped.
+                    is_error: exhausted && !stopped_by_key,
                     // #120 F1: the child's own `Edit`/`Write` count as typed data on the spawn
                     // result, so the pool's end-of-subtask verdict reads a count rather than
                     // inferring one from the report's prose (#702).
@@ -4809,7 +4838,13 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
             // #932 state as the pool gate: a stop in force, and not yet liftable because no newer
             // operator message has been read. Reading one releases it, and so does the plan act
             // (which lifts `stopped_at` outright, making this arm vanish).
-            if jack_graph::workers::pool_is_stopped() && !jack_graph::workers::pool_may_lift_stop()
+            // #942: `in_keyed_round` exempts the round the key ITSELF forced. That round is not the
+            // stopped work continuing — it is the answer to the key, and refusing its dispatch left
+            // it unable to hand anything on (gate959). Rounds that began before the key stay
+            // refused, which is the arm above.
+            if jack_graph::workers::pool_is_stopped()
+                && !jack_graph::workers::pool_may_lift_stop()
+                && !crate::keyed_round::in_keyed_round()
             {
                 jack_provider::debug::log("gate942: agent refused, stop in force");
                 return ToolOutput {
@@ -8445,6 +8480,7 @@ mod tests {
     /// it, and the child's report arrives later through the background-child notification path.
     #[tokio::test]
     async fn a_long_foreground_child_is_promoted_and_the_lead_keeps_its_turn() {
+        let _cell = jack_graph::workers::test_serial();
         let gate = Gate::closed();
         let tasks = crate::TaskRegistry::shared();
         let channel = NotificationChannel::new();
@@ -9941,6 +9977,7 @@ mod tests {
     /// without the control, a notice arriving from any other observer call would look like a pass.
     #[tokio::test]
     async fn the_still_running_hint_reaches_the_leads_observer() {
+        let _cell = jack_graph::workers::test_serial();
         // Deterministic budgets: a ZERO `hint` fires at the hand-off seam without a timer at all
         // (`promotion::after` returns immediately for a zero delay and spawns no thread), and a
         // ZERO `promote` suspends the gated child on its first poll. So the hint-then-promotion
@@ -10079,6 +10116,7 @@ mod tests {
     /// the spawn, in one model call.
     #[tokio::test]
     async fn a_promoted_childs_report_reaches_the_lead_on_its_next_turn() {
+        let _cell = jack_graph::workers::test_serial();
         let gate = Gate::closed();
         let tasks = crate::TaskRegistry::shared();
         let channel = NotificationChannel::new();
