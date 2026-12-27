@@ -1192,58 +1192,6 @@ fn proc_starttime(pid: u64) -> Option<u64> {
     after.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// Is `unit` the scope `pid` actually sits in (#959 review, L1)?
-///
-/// A start-spawned watcher created its unit itself, so it needs no check. An attach-armed one takes
-/// the unit from the node record, which is the first place that value is evidence rather than a
-/// fact of this process: a record whose `scope` outlived its node names a unit that may now be some
-/// OTHER node's live scope, and `systemctl --user stop` would take that node down first.
-///
-/// **A LIVE pid must be shown to be in the unit; a DEAD one is taken at its word.** While the node
-/// runs, `/proc/<pid>/cgroup` answers directly and is the check. Once it is dead that file is gone,
-/// and the unit stop exists precisely for that state (#749: the node's managed engine is still in
-/// the cgroup, and the deterministic unit name collides with the next start), so requiring a cgroup
-/// of a corpse would disable the stop exactly when it is needed. A dead pid's unit is the one it
-/// was recorded in, which is what the caller wants stopped.
-#[cfg(unix)]
-fn unit_is_ours(pid: u64, unit: &str) -> bool {
-    if !is_alive(pid) {
-        return true;
-    }
-    let Ok(cgroup) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
-        return false;
-    };
-    cgroup_names_unit(&cgroup, unit)
-}
-
-/// Whether `cgroup` NAMES `unit`, decided on whole path components.
-///
-/// Split from [`unit_is_ours`] so the decision is a pure function of a text and can be a row: the
-/// runner's own cgroup is a `.service` (or a bare job path, on a container with no systemd at all),
-/// so a row that could only ask about `/proc/<our pid>/cgroup` proved nothing about the shapes it
-/// did not have — and it panicked outright on a box with no `.scope` anywhere.
-///
-/// Component equality, not `contains`: `jack-node-1.scope` must not be satisfied by
-/// `jack-node-12.scope`, which a substring test would accept and so stop a stranger's unit.
-///
-/// A whole-line match is also accepted, for the shape that has no component at all: a container
-/// with no systemd reports a bare `0::/`, and there the only name available is that line.
-#[cfg(unix)]
-fn cgroup_names_unit(cgroup: &str, unit: &str) -> bool {
-    !unit.is_empty()
-        && (cgroup
-            .lines()
-            .filter_map(|l| l.rsplit('/').next())
-            .any(|name| name == unit)
-            || cgroup.lines().any(|l| l.trim() == unit))
-}
-
-/// Windows: no cgroups, so nothing to check the unit against; the callers' stop is a no-op there.
-#[cfg(not(unix))]
-fn unit_is_ours(_pid: u64, _unit: &str) -> bool {
-    true
-}
-
 /// Stop a node's scope UNIT, not merely its pid (#749).
 ///
 /// Killing the node is not enough to release its scope: the node spawns SAGE's managed engine
@@ -3808,10 +3756,6 @@ pub(crate) fn ensure() -> Result<String, String> {
         // attaches rather than restarts.
         #[cfg(unix)]
         demote_from_sentinel(&home);
-        // #923: an attach is the only moment after the start that can repair a lost watcher. It
-        // runs under the lock this whole branch already holds, so two attachers cannot both start
-        // one, and it waits for no lock of its own.
-        arm_watcher_for_attach(&home);
     }
     // #436 S3 / #447: what the first-run judge provisioning did, carried into the gate report so a
     // failed install/start is never replaced by a later green read without a trace. An attacher
@@ -8452,17 +8396,10 @@ fn watchdog_bin() -> Option<std::path::PathBuf> {
 /// would appear on every start on a host where it happens.
 #[cfg(unix)]
 fn spawn_watchdog(home: &Path, unit: Option<&str>, node_pid: Option<u64>) {
+    let me = std::process::id();
     let Some(bin) = watchdog_bin() else {
         return;
     };
-    spawn_watchdog_with(home, unit, node_pid, &bin);
-}
-
-/// [`spawn_watchdog`] with the binary chosen by the caller, so a test can point the spawn at a
-/// stand-in without the process-global `JACK_BIN` that a parallel suite cannot set for one case.
-#[cfg(unix)]
-fn spawn_watchdog_with(home: &Path, unit: Option<&str>, node_pid: Option<u64>, bin: &Path) {
-    let me = std::process::id();
     let mut cmd = std::process::Command::new(bin);
     cmd.arg("sage")
         .arg("watch")
@@ -8503,13 +8440,7 @@ fn spawn_watchdog_with(home: &Path, unit: Option<&str>, node_pid: Option<u64>, b
             });
         }
     }
-    // #923: record that a watcher of THIS node lives, so a later attach does not start a second
-    // one. The pid must be the CHILD's, not this process's — the reader then asks whether that
-    // process is still that process, and this process outlives its own spawn. Written from the
-    // handle for that reason, and after `setsid` so the recorded pid is the session leader.
-    if let Ok(child) = spawn_detached(&mut cmd) {
-        jack_core::scratch::write_watcher(home, child.id());
-    }
+    let _ = spawn_detached(&mut cmd);
 }
 
 /// Windows has no `systemd-run` scope and no `SIGTERM`; the node is a child of this process there,
@@ -8517,55 +8448,6 @@ fn spawn_watchdog_with(home: &Path, unit: Option<&str>, node_pid: Option<u64>, b
 /// site keeps `spawn_and_wait` free of a `cfg`.
 #[cfg(not(unix))]
 fn spawn_watchdog(_home: &Path, _unit: Option<&str>, _node_pid: Option<u64>) {}
-
-/// Make sure a watcher for the node in `home` LIVES, and start one if it does not (#923).
-///
-/// The gap this closes: a watcher is spawned by a START, so a node whose watcher died — killed, a
-/// host tick, an OOM — had none at all, because nothing but another start would ever spawn one. A
-/// lazy reaper only notices a node with nobody on it, so a node that keeps being attached to
-/// outlives all its watchers and nothing ends it.
-///
-/// Called from the `already_running` branch of [`ensure`], where the start lock is ALREADY held for
-/// the whole attach-or-start: two sessions attaching together therefore cannot both decide to start
-/// one, and the attach path waits for no lock it does not already hold — the property that keeps
-/// #200's first paint where it is.
-///
-/// The unit and the node pid come from the NODE RECORD, not from this process: this process did not
-/// start that node, so it is not its owner, and the watcher must be able to stop the node it guards.
-#[cfg(unix)]
-fn arm_watcher_for_attach(home: &Path) {
-    let Some(bin) = watchdog_bin() else {
-        return;
-    };
-    arm_watcher_for_attach_with(home, &bin);
-}
-
-/// [`arm_watcher_for_attach`] with the watcher binary chosen by the caller, for a test.
-#[cfg(unix)]
-fn arm_watcher_for_attach_with(home: &Path, bin: &Path) {
-    if jack_core::scratch::watcher_is_live(home, home) {
-        return;
-    }
-    if read_sentinel_json(home).is_none() {
-        // The record is what says which node and which unit to guard. Without it a watcher could
-        // only guess, and a watcher that stops the wrong thing is worse than one that is late.
-        return;
-    }
-    let unit = scope_unit_of(home);
-    let node_pid = read_sentinel_json(home).as_ref().and_then(pid_of);
-    spawn_watchdog_with(home, unit.as_deref(), node_pid, bin);
-}
-
-/// The scope unit the node at `home` runs in, if the record names one (#923).
-fn scope_unit_of(home: &Path) -> Option<String> {
-    read_sentinel_json(home)?
-        .get("scope")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
-}
-
-#[cfg(not(unix))]
-fn arm_watcher_for_attach(_home: &Path) {}
 
 /// How often the watchdog looks at its owner (#903). A second is quick enough that a test run does
 /// not accumulate a node per case, and cheap enough that a long-lived node pays almost nothing: one
@@ -8579,7 +8461,7 @@ const WATCH_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 /// be shorter than "morning after", because the failure being fixed is a node alive with no owner
 /// for HOURS, wedging the host. Two minutes holds a first-setup climb (#364) and still reaps a
 /// leaked fixture well inside one test run's tail.
-pub(crate) const WATCH_ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
+const WATCH_ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// Is the node this watchdog was spawned for still the live node — i.e. still the node the sentinel
 /// at `home` names (#705)?
@@ -8682,7 +8564,6 @@ pub(crate) fn watch(
     parent_start: Option<&str>,
     unit: Option<&str>,
     node_pid: Option<u64>,
-    grace: std::time::Duration,
 ) -> std::process::ExitCode {
     use std::process::ExitCode;
     // The node THIS watchdog owns (#705): pid and starttime at spawn. `own_start` is read from the
@@ -8691,51 +8572,6 @@ pub(crate) fn watch(
     // back to the pre-#705 gate — the shared home + attachers — rather than exit on a guess.
     let own = node_pid.map(|p| (p, proc_starttime(p)));
     let mut gone_for: Option<std::time::Instant> = None;
-    // #923: a watcher started by an ATTACH guards a node it did not start, so what it stops comes
-    // from the node record, not from this process. Both are read once: the unit is a spawn-time
-    // property and the record cannot name a different one later.
-    let unit = unit.map(str::to_string).or_else(|| scope_unit_of(home));
-    let unit = unit.as_deref();
-
-    // #923 (3): the FIRST thing it does is read who is attached, and an unreadable record makes it
-    // WAIT rather than decide. `owner_is_gone` folds "no sentinel" into "gone", which for a record
-    // that is merely mid-rewrite would stop a node that is perfectly healthy — the one mistake a
-    // backstop must not make. A missing HOME is not that case: it is not coming back, and it is the
-    // test-suite shape, so that one still reaps at once.
-    // #959 review (1): the wait has an END. Waiting only on the record looped for ever when a node
-    // ended normally while its watcher started — the record is removed, the home stays a directory,
-    // so neither arm of the old condition ever became true: one leaked process per time. Our own
-    // node being gone is knowable without any record, and is the honest end.
-    //
-    // #959 review (2): that end only exists when there is an identity to ask. A watchdog started
-    // without `--node-pid` (an old build, or `sage watch` typed by hand) has none, so the identity
-    // arm can never fire for it and the wait needed an END of its own: the grace bounds it. An
-    // unreadable record alone must still not stop a healthy node, so the grace is what decides
-    // rather than the absence.
-    let started = std::time::Instant::now();
-    while read_sentinel_json(home).is_none() && home.is_dir() {
-        if let Some((own_pid, own_start)) = own {
-            if !process_matches(own_pid, own_start) {
-                return ExitCode::SUCCESS;
-            }
-        }
-        if started.elapsed() >= grace {
-            // The grace is spent with no record. With an identity of our own, leave the wait and
-            // let the main loop decide — `own_node_gone` exits at once on a still-absent record.
-            // With none, the main loop would serve a SECOND grace for the same absence, so end
-            // here: there is nothing left to guard and, with no record, nothing to stop.
-            if own.is_none() {
-                return ExitCode::SUCCESS;
-            }
-            break;
-        }
-        std::thread::sleep(WATCH_TICK);
-    }
-    // #923: a duty record, cleared on the way out so the next attach is not told a live watcher
-    // exists when this one has just left. Written here rather than by the spawner because a
-    // `sage watch` run by hand is a watcher too.
-    let me = std::process::id();
-    jack_core::scratch::write_watcher(home, me);
     loop {
         // #705: FIRST ask whether our OWN node is still the live node. If it is GONE (dead, pid
         // recycled) or is NO LONGER the sentinel's node (a restart replaced it), exit at once —
@@ -8746,13 +8582,9 @@ pub(crate) fn watch(
         // `stop_orphan` identity-checks, so a recycled pid is never signalled.
         if let Some((own_pid, own_start)) = own {
             if own_node_gone(home, own_pid, own_start) {
-                // #923 (4): a watcher whose node is long gone ends itself. The removed-home fast
-                // path is a stop; with the home still here there is nothing left to guard, and a
-                // watcher that stayed would answer "a watcher lives" for a node that ended.
                 if !home.is_dir() {
                     stop_orphan(home, unit, own);
                 }
-                jack_core::scratch::clear_watcher(home, me);
                 return ExitCode::SUCCESS;
             }
         }
@@ -8763,15 +8595,13 @@ pub(crate) fn watch(
             // same second, not two minutes into the next test.
             if !home.is_dir() {
                 stop_orphan(home, unit, own);
-                jack_core::scratch::clear_watcher(home, me);
                 return ExitCode::SUCCESS;
             }
             let since = *gone_for.get_or_insert_with(std::time::Instant::now);
-            if since.elapsed() >= grace {
+            if since.elapsed() >= WATCH_ORPHAN_GRACE {
                 // Our node is still the sentinel's live node here (the `own_node_gone` check above
                 // would have exited otherwise), so this stop targets the node we DO own.
                 stop_orphan(home, unit, own);
-                jack_core::scratch::clear_watcher(home, me);
                 return ExitCode::SUCCESS;
             }
         } else {
@@ -8798,14 +8628,10 @@ pub(crate) fn watch(
 /// The sentinel is re-read rather than relying on `own` alone because a restarted/removed home is
 /// where the sentinel disappears first — it lives IN the home — so the spawn-time identity carries
 /// the removed-home case.
-///
-/// **The UNIT is evidence, not a spawn-time fact, unless it was created here.** A start-spawned
-/// watcher had the unit it made itself; an attach-armed one takes it from the node record
-/// ([`scope_unit_of`]), so a record whose `scope` outlived its node would otherwise stop some other
-/// node's live scope first. The recorded pid is what makes the unit trustworthy — it is already
-/// identity-checked below — so the unit is used only while that pid really sits in it (#959 review,
-/// L1). The pid path follows either way.
 fn stop_orphan(home: &Path, unit: Option<&str>, own: Option<(u64, Option<u64>)>) {
+    if let Some(unit) = unit {
+        stop_scope_unit(unit);
+    }
     let from_sentinel = read_sentinel_json(home).and_then(|v| {
         let pid = v.get("pid").and_then(serde_json::Value::as_u64)?;
         let starttime = v.get("starttime").and_then(serde_json::Value::as_u64);
@@ -8815,24 +8641,6 @@ fn stop_orphan(home: &Path, unit: Option<&str>, own: Option<(u64, Option<u64>)>)
             .map(str::to_string);
         Some((pid, starttime, comm))
     });
-    // The cgroup test needs a pid, so the unit stop moves below the read rather than staying first.
-    // Only a unit that pid is in can be this node's.
-    //
-    // The pid comes from the record, else from `own` (#959 review). With the home REMOVED the record
-    // is gone with it — that is the documented fast path, where the caller knows its own identity and
-    // nothing else — and keying the unit stop on the record alone silently dropped the unit stop on
-    // exactly that path. Then the managed engine stays in the dead node's cgroup and the next start
-    // collides on the deterministic unit name (#749). The unit is checked against whichever pid we
-    // have; only with neither is there nothing to check and so no unit stop.
-    if let Some(unit) = unit {
-        let target = from_sentinel
-            .as_ref()
-            .map(|(pid, _, _)| *pid)
-            .or(own.map(|(pid, _)| pid));
-        if target.is_some_and(|pid| unit_is_ours(pid, unit)) {
-            stop_scope_unit(unit);
-        }
-    }
     // #705: when we know our OWN node identity, a sentinel naming a DIFFERENT node is not ours to
     // stop — refuse rather than signal the current node. Use our own identity as the stop target
     // (comm unknown; identity is pid + starttime). With no readable starttime for our own pid we
@@ -14172,33 +13980,6 @@ mod tests {
             .expect("spawn a stand-in process")
     }
 
-    /// The unit name a live process actually sits in, read from its own cgroup. Used to ask
-    /// [`unit_is_ours`] about a REAL cgroup instead of a guessed one: the last path component of a
-    /// cgroup line is the name any `systemctl` unit string would have to contain.
-    ///
-    /// Nothing here may panic on a shape this box does not have. A developer machine runs the row
-    /// inside a systemd session, so a `*.scope` component is there — a CI container does not run
-    /// systemd at all and its cgroup is a bare `/` or a job path, so requiring the `.scope` suffix
-    /// made this row green locally and red in CI (the #959 push, run 52032759727).
-    #[cfg(unix)]
-    fn scope_unit_of_pid(pid: u64) -> String {
-        let raw = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).expect("read the cgroup");
-        let last_of = |l: &str| l.rsplit('/').next().unwrap_or("").to_string();
-        raw.lines()
-            .map(last_of)
-            .find(|s| s.contains(".scope"))
-            // No scope anywhere: take any real component, and if there is no component at all (a
-            // container with no systemd reports a bare `0::/`) take the whole line, which
-            // [`cgroup_names_unit`] also matches.
-            .or_else(|| raw.lines().map(last_of).find(|s| !s.is_empty()))
-            .or_else(|| {
-                raw.lines()
-                    .map(|l| l.trim().to_string())
-                    .find(|s| !s.is_empty())
-            })
-            .unwrap_or_default()
-    }
-
     /// Is `child` still running across `window`? A signalled stand-in dies promptly, so a short
     /// poll separates "survived" from "was stopped by the code under test" without depending on an
     /// exact signal timing.
@@ -14249,14 +14030,7 @@ mod tests {
         std::thread::spawn(move || {
             // A live spawner AND a live attacher: `owner_is_gone` is false for as long as they
             // live, so on main this call never returns at all.
-            let _ = tx.send(watch(
-                &h,
-                me,
-                None,
-                None,
-                Some(REPLACED_NODE),
-                WATCH_ORPHAN_GRACE,
-            ));
+            let _ = tx.send(watch(&h, me, None, None, Some(REPLACED_NODE)));
         });
         let exited = rx.recv_timeout(Duration::from_secs(20)).is_ok();
         let alive = survived(&mut new_node, Duration::from_millis(1500));
@@ -14274,601 +14048,6 @@ mod tests {
             alive,
             "the watchdog must NOT stop the node it was not spawned for (pid {new_pid})"
         );
-    }
-
-    /// #923 (3) and (4): a watcher started by an ATTACH keeps guarding, so a record it cannot read
-    /// is a reason to WAIT — and once its node really ends, it clears its own record and goes.
-    ///
-    /// The exit this guards against is the `own_node_gone` fast path, which treats a removed
-    /// sentinel as "nothing left to own". A start always has its sentinel before the watcher runs;
-    /// an attach can spawn onto a record that is mid-rewrite, so on main such a watcher leaves
-    /// within one tick and the node is unguarded again — the whole gap of this issue.
-    #[cfg(unix)]
-    #[test]
-    fn watchdog_923_waits_out_an_unreadable_record_and_clears_its_own() {
-        let home = temp_home("923-wait");
-        let mut node = stand_in_process();
-        let node_pid = u64::from(node.id());
-        let thread_home = home.clone();
-        // No sentinel at all: the record is absent, the way a mid-rewrite one reads.
-        let watcher = std::thread::spawn(move || {
-            watch(
-                &thread_home,
-                std::process::id(),
-                None,
-                None,
-                Some(node_pid),
-                WATCH_ORPHAN_GRACE,
-            )
-        });
-
-        // Three ticks with nothing to read: the watcher must still be there.
-        std::thread::sleep(WATCH_TICK * 3);
-        assert!(
-            !watcher.is_finished(),
-            "a watcher whose record is unreadable must wait, not exit (#923: an attach can spawn \
-             onto a record that is being rewritten)"
-        );
-
-        // The record comes back naming the node: the watcher still does not leave.
-        let start = proc_starttime(node_pid);
-        write_sentinel_json(
-            &home,
-            &serde_json::json!({
-                "pid": node_pid,
-                "starttime": start,
-                "attachers": [ self_attacher() ],
-            }),
-        )
-        .expect("write the sentinel");
-        std::thread::sleep(WATCH_TICK * 2);
-        assert!(
-            !watcher.is_finished(),
-            "with the record readable and its node the current one, the watcher keeps guarding"
-        );
-
-        // The node ends for real: the watcher must go, and clear its duty record on the way out.
-        let _ = node.kill();
-        let _ = node.wait();
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline && !watcher.is_finished() {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert!(
-            watcher.is_finished(),
-            "a watcher whose node is gone must end itself (#923)"
-        );
-        assert!(
-            jack_core::scratch::read_watcher(&home).is_none(),
-            "the watcher must clear its own record, or the next attach is told a watcher lives \
-             when none does (#923)"
-        );
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// #959 review (1): the wait for an unreadable record has an END — its own node being gone.
-    ///
-    /// The loop as written ends only on a readable record or a removed home. A node that ends
-    /// normally while its watcher starts removes the record and leaves the directory, so the
-    /// watcher waits for ever: one leaked process per time. The end must be its OWN node (pid and
-    /// start time) being gone, which is knowable here without any record.
-    #[cfg(unix)]
-    #[test]
-    fn watchdog_959_stops_waiting_once_its_own_node_is_gone() {
-        let home = temp_home("959-end");
-        let mut node = stand_in_process();
-        let node_pid = u64::from(node.id());
-        let thread_home = home.clone();
-        let watcher = std::thread::spawn(move || {
-            watch(
-                &thread_home,
-                std::process::id(),
-                None,
-                None,
-                Some(node_pid),
-                WATCH_ORPHAN_GRACE,
-            )
-        });
-
-        // Two ticks with nothing to read: it waits, which is the state the bug needs.
-        std::thread::sleep(WATCH_TICK * 2);
-        assert!(
-            !watcher.is_finished(),
-            "with no record the watcher must still be waiting, or this row measures nothing"
-        );
-
-        // The node ends for real. No record is ever written, and the home stays a directory.
-        let _ = node.kill();
-        let _ = node.wait();
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline && !watcher.is_finished() {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let ended = watcher.is_finished();
-        let _ = std::fs::remove_dir_all(&home);
-        assert!(
-            ended,
-            "the wait must end when its own node is gone: with no record and the home still a \
-             directory it otherwise waits for ever, one leaked watcher per time (#959)"
-        );
-    }
-
-    /// #959 review (2): with NO identity of its own the wait still has an end — the grace.
-    ///
-    /// The identity arm above only exists when `--node-pid` was passed. An old watchdog (spawned
-    /// by a pre-#959 build) has none, so nothing in the loop can ever fire and the process leaks
-    /// exactly as before: the fix would be incomplete for every watcher already running. The grace
-    /// is the end there. It must NOT fire early — a record that is merely mid-rewrite must not end
-    /// a watcher that is holding a healthy node — so a short innings plus a longer one is measured.
-    #[cfg(unix)]
-    #[test]
-    fn watchdog_959_without_an_identity_ends_on_the_grace_but_not_before_it() {
-        let home = temp_home("959-grace");
-        let grace = WATCH_TICK * 3;
-        let thread_home = home.clone();
-        // `None` for the node pid is the old-build shape.
-        let watcher = std::thread::spawn(move || {
-            watch(&thread_home, std::process::id(), None, None, None, grace)
-        });
-
-        // Inside the grace: still waiting. This is what keeps a mid-rewrite record from stopping
-        // a healthy node.
-        std::thread::sleep(WATCH_TICK);
-        assert!(
-            !watcher.is_finished(),
-            "the grace must not be spent in a single tick, or it is not a grace"
-        );
-
-        // Past it, with the home still a directory and no record ever written: it must end.
-        let deadline = Instant::now() + grace + Duration::from_secs(6);
-        while Instant::now() < deadline && !watcher.is_finished() {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        let ended = watcher.is_finished();
-        let _ = std::fs::remove_dir_all(&home);
-        assert!(
-            ended,
-            "a watchdog with no identity has nothing to ask, so the grace is its only end: \
-             without it the pre-#959 shape loops for ever (#959 review 2)"
-        );
-    }
-
-    /// #959 review (2): the decision, on FIXED cgroup texts.
-    ///
-    /// The runner's own cgroup is a `.service`, or a bare job path on a container with no systemd at
-    /// all — so a row that could only ever ask about this process's own `/proc` entry proved nothing
-    /// about those shapes, and panicked outright where no `.scope` existed (push `8da7f73c9`, run
-    /// 52032759727, both `.scope`-assuming jobs red).
-    ///
-    /// The prefix pair is the reason the test is not `contains`: `jack-sage-node-1.scope` is a
-    /// substring of `jack-sage-node-12.scope`, and accepting that would stop a stranger's unit.
-    #[cfg(unix)]
-    #[test]
-    fn cgroup_names_unit_matches_a_whole_component_and_only_the_named_unit() {
-        let one =
-            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/jack-sage-node-1.scope\n";
-        assert!(
-            cgroup_names_unit(one, "jack-sage-node-1.scope"),
-            "our own scope is ours"
-        );
-        assert!(
-            cgroup_names_unit(
-                "0::/user.slice/user@1000.service/jack-sage-node-7.scope\n",
-                "jack-sage-node-7.scope"
-            ),
-            "a scope is named by its last component at any nesting depth"
-        );
-        assert!(
-            !cgroup_names_unit(one, "jack-sage-node-12.scope"),
-            "'jack-sage-node-1.scope' must not claim 'jack-sage-node-12.scope'"
-        );
-        assert!(
-            cgroup_names_unit(
-                "0::/user.slice/user@1000.service/jack-sage-node-12.scope\n",
-                "jack-sage-node-12.scope"
-            ),
-            "and the longer name is still itself"
-        );
-        assert!(
-            !cgroup_names_unit(
-                "0::/user.slice/user@1000.service/session.slice/jack.service\n",
-                "jack-sage-node-1.scope"
-            ),
-            "a `.service` text is not the scope asked about"
-        );
-        assert!(
-            cgroup_names_unit(
-                "0::/user.slice/user@1000.service/session.slice/jack.service\n",
-                "jack.service"
-            ),
-            "a `.service` text is matched by its own component"
-        );
-        assert!(
-            !cgroup_names_unit("0::/\n", "jack-sage-node-1.scope"),
-            "a bare root names nothing"
-        );
-        assert!(
-            !cgroup_names_unit(one, ""),
-            "an empty unit has nothing to be found"
-        );
-    }
-
-    /// #959 review (L1): the unit is only stopped while the recorded pid is IN it.
-    ///
-    /// An attach-armed watcher takes the unit from the node record ([`scope_unit_of`]). A record
-    /// whose `scope` outlived its node — the node ended, the record still names the scope — would
-    /// otherwise `systemctl --user stop` a scope that is now some OTHER node's, taking that node
-    /// down first. Accepted/refused on the accepted side live in the fixed-text row above; what only
-    /// a real pid can show is the DEAD case, where `/proc/<pid>/cgroup` is gone and the unit must be
-    /// taken at its word (#749: the cgroup outlives the node, which is why the unit stop exists).
-    #[cfg(unix)]
-    #[test]
-    fn unit_is_ours_refuses_a_live_stranger_and_takes_a_dead_pid_at_its_word() {
-        let mut ours = stand_in_process();
-        let our_pid = u64::from(ours.id());
-        assert!(
-            !unit_is_ours(our_pid, "jack-sage-node-9999999999999999.scope"),
-            "a live pid in another unit must be refused, or a stale record stops a stranger"
-        );
-        let _ = ours.kill();
-        let _ = ours.wait();
-        assert!(
-            unit_is_ours(our_pid, "jack-sage-node-9999999999999999.scope"),
-            "a dead pid's /proc entry is gone, so its unit is taken at its word (#749)"
-        );
-    }
-
-    /// #959 review (1): the unit stop must survive a REMOVED home.
-    ///
-    /// With the home gone the record is gone with it — that is the documented fast path, where the
-    /// caller knows its own identity and nothing else. Keying the unit stop on the record alone
-    /// silently dropped it there, leaving the node's managed engine in the dead node's cgroup and
-    /// colliding the next start on the deterministic unit name (#749). The `own` pid must carry it.
-    ///
-    /// A stand-in `systemctl` on PATH records the unit it was asked for, so the assertion is that
-    /// the CALL happens; the real user manager is not involved.
-    #[cfg(unix)]
-    #[test]
-    fn stop_orphan_still_stops_the_unit_when_the_home_is_gone() {
-        let home = temp_home("959-unit-no-record");
-        std::fs::remove_dir_all(&home).expect("the home being gone is the point");
-        let bin = temp_home("959-fake-systemctl");
-        let called = bin.join("called");
-        let script = bin.join("systemctl");
-        // `--user stop <unit>`: the unit is the third argument.
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$3\" >> '{}'\n",
-                called.display()
-            ),
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let old = std::env::var_os("PATH");
-        let mut path = std::ffi::OsString::from(bin.as_os_str());
-        if let Some(old) = &old {
-            path.push(":");
-            path.push(old);
-        }
-        std::env::set_var("PATH", &path);
-
-        let mut ours = stand_in_process();
-        let our_pid = u64::from(ours.id());
-        // The unit must be one our own live pid is really in, so the cgroup check can pass.
-        let unit = scope_unit_of_pid(our_pid);
-        stop_orphan(&home, Some(&unit), Some((our_pid, None)));
-
-        if let Some(old) = old {
-            std::env::set_var("PATH", old);
-        }
-        let _ = ours.kill();
-        let _ = ours.wait();
-        // Read BEFORE the directory goes: the record of the call lives inside it.
-        let seen = std::fs::read_to_string(&called).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&bin);
-
-        assert!(
-            seen.contains(unit.as_str()),
-            "with the record gone the own identity must still get the unit stopped, or the engine \
-             stays in the dead node's cgroup (#749); asked for: {unit:?}, got: {seen:?}"
-        );
-    }
-
-    /// #923 (1) and (2): an attach starts a watcher when none lives, and does NOT start a second
-    /// one when one does — both read from the node's own record, not from the attaching process.
-    #[cfg(unix)]
-    #[test]
-    fn attaching_arms_a_watcher_only_when_none_lives() {
-        let home = temp_home("923-arm");
-        let mut node = stand_in_process();
-        let pid = u64::from(node.id());
-        // NOT `/bin/sh`: run that as `sh sage watch …` and it treats `sage` as a script file, so
-        // the child exits at once and never reads as a live watcher. The stub stays alive.
-        let bin = watcher_bin(&home);
-        write_sentinel_json(
-            &home,
-            &serde_json::json!({
-                "pid": pid,
-                "starttime": proc_starttime(pid),
-                "attachers": [ self_attacher() ],
-                "scope": "jack-node-923.scope",
-            }),
-        )
-        .expect("write the sentinel");
-
-        // No record: the attach must start one, and the record must name that new process.
-        arm_watcher_for_attach_with(&home, &bin);
-        let armed = jack_core::scratch::read_watcher(&home).expect("the attach writes the record");
-        let armed_pid = armed.pid.expect("the record names its watcher");
-        assert_ne!(
-            armed_pid,
-            std::process::id(),
-            "the record names the WATCHER, not the attacher"
-        );
-        assert!(
-            jack_core::scratch::watcher_is_live(&home, &home),
-            "what the attach spawned is a live watcher of this home"
-        );
-
-        // A live watcher already: a second attach must not spawn another.
-        arm_watcher_for_attach_with(&home, &bin);
-        let again = jack_core::scratch::read_watcher(&home).expect("the record survives");
-        assert_eq!(
-            again.pid,
-            Some(armed_pid),
-            "the second attach must leave the live watcher alone"
-        );
-
-        // A record whose process is gone is repaired, not believed.
-        unsafe { libc::kill(armed_pid as i32, libc::SIGKILL) };
-        std::thread::sleep(Duration::from_millis(250));
-        arm_watcher_for_attach_with(&home, &bin);
-        let repaired = jack_core::scratch::read_watcher(&home).expect("the record is rewritten");
-        assert_ne!(
-            repaired.pid,
-            Some(armed_pid),
-            "a dead watcher's record must be replaced, not read as a live one (#923)"
-        );
-
-        // With no sentinel there is nothing to guard, so an attach starts nothing and must not
-        // leave a record behind.
-        let bare = temp_home("923-arm-bare");
-        arm_watcher_for_attach_with(&bare, &bin);
-        assert!(
-            jack_core::scratch::read_watcher(&bare).is_none(),
-            "no sentinel means no watcher, and no record claiming one"
-        );
-
-        if let Some(w) = repaired.pid {
-            unsafe { libc::kill(w as i32, libc::SIGKILL) };
-        }
-        let _ = node.kill();
-        let _ = node.wait();
-        let _ = std::fs::remove_dir_all(&home);
-        let _ = std::fs::remove_dir_all(&bare);
-    }
-
-    /// A stand-in the spawn can use as the WATCHER binary (#923): it stays alive and carries
-    /// `sage watch --home <home>` in its argv, so [`jack_core::scratch::watcher_is_live`] accepts it
-    /// and a row can kill a watcher the way the host does. A full `watch()` run is the other rows'
-    /// job; this one only has to be identifiably a watcher of this home.
-    #[cfg(unix)]
-    fn watcher_bin(home: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = home.join("watch-stub.sh");
-        std::fs::write(&path, "#!/bin/sh\nsleep 300\n").expect("write the watcher stub");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("make the stub executable");
-        path
-    }
-
-    /// #923 (3): a watcher killed while sessions are attached is replaced by the NEXT attach —
-    /// exactly one replacement — and the fourth session's node is never ended by it.
-    #[cfg(unix)]
-    #[test]
-    fn a_killed_watcher_is_replaced_once_by_the_next_attach_and_the_node_lives() {
-        let home = temp_home("923-replace");
-        let mut node = stand_in_process();
-        let pid = u64::from(node.id());
-        let mut holders = Vec::new();
-        let mut attachers = Vec::new();
-        for _ in 0..3 {
-            let holder = stand_in_process();
-            let holder_pid = u64::from(holder.id());
-            attachers.push(serde_json::json!({
-                "pid": holder_pid,
-                "starttime": proc_starttime(holder_pid),
-            }));
-            holders.push(holder);
-        }
-        write_sentinel_json(
-            &home,
-            &serde_json::json!({ "pid": pid, "starttime": proc_starttime(pid), "attachers": attachers }),
-        )
-        .expect("write the sentinel");
-        let bin = watcher_bin(&home);
-
-        arm_watcher_for_attach_with(&home, &bin);
-        let first = jack_core::scratch::read_watcher(&home)
-            .expect("the attach arms a watcher")
-            .pid
-            .expect("the record names it");
-        assert!(
-            jack_core::scratch::watcher_is_live(&home, &home),
-            "what the attach armed is a live watcher of this home"
-        );
-
-        // The watcher dies the way the host kills one: SIGKILL, with no chance to clear its record.
-        unsafe { libc::kill(first as i32, libc::SIGKILL) };
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(
-            !jack_core::scratch::watcher_is_live(&home, &home),
-            "a killed watcher leaves a stale record, and a stale record must read as NO watcher"
-        );
-
-        // The fourth session attaches while the other three are still attached.
-        arm_watcher_for_attach_with(&home, &bin);
-        let second = jack_core::scratch::read_watcher(&home)
-            .expect("the record is repaired")
-            .pid
-            .expect("the record names it");
-        assert_ne!(second, first, "the dead watcher's record is replaced");
-        assert!(
-            jack_core::scratch::watcher_is_live(&home, &home),
-            "the replacement is a live watcher of this home, not another stale record"
-        );
-
-        // Exactly one: a further attach finds it and starts nothing.
-        arm_watcher_for_attach_with(&home, &bin);
-        assert_eq!(
-            jack_core::scratch::read_watcher(&home).and_then(|w| w.pid),
-            Some(second),
-            "a live watcher is never doubled (#923 (2))"
-        );
-
-        // The replacement does not end the healthy node it now guards, with three sessions on it.
-        assert!(
-            survived(&mut node, Duration::from_millis(2500)),
-            "a watcher started by an attach must not stop the node it was armed for (#923 (3))"
-        );
-
-        unsafe { libc::kill(second as i32, libc::SIGKILL) };
-        for holder in &mut holders {
-            let _ = holder.kill();
-            let _ = holder.wait();
-        }
-        let _ = node.kill();
-        let _ = node.wait();
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// #923: a node started BEFORE this build has no watcher entry in its record at all. An attach
-    /// to it arms one, and the absent entry is not a reason to skip the repair.
-    #[cfg(unix)]
-    #[test]
-    fn a_record_with_no_watcher_entry_still_gets_one() {
-        let home = temp_home("923-prebuild");
-        let mut node = stand_in_process();
-        let pid = u64::from(node.id());
-        write_sentinel_json(
-            &home,
-            &serde_json::json!({
-                "pid": pid,
-                "starttime": proc_starttime(pid),
-                "attachers": [ self_attacher() ],
-            }),
-        )
-        .expect("write a record that predates this build");
-
-        assert!(
-            jack_core::scratch::read_watcher(&home).is_none(),
-            "the arm has to be the thing that creates the entry"
-        );
-        arm_watcher_for_attach_with(&home, &watcher_bin(&home));
-        let armed = jack_core::scratch::read_watcher(&home)
-            .expect("an old record gets a watcher entry")
-            .pid
-            .expect("the entry names the watcher");
-        assert!(
-            jack_core::scratch::watcher_is_live(&home, &home),
-            "and what it armed really is a watcher of this home"
-        );
-        assert!(
-            survived(&mut node, Duration::from_millis(1500)),
-            "arming against an old record must not end the node it guards"
-        );
-
-        unsafe { libc::kill(armed as i32, libc::SIGKILL) };
-        let _ = node.kill();
-        let _ = node.wait();
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    /// #923 (3), the other half: once the LAST session leaves, the node ends after the usual grace.
-    /// The attach-armed watcher is a backstop, not a keeper — a node that keeps being attached to
-    /// must not outlive all its sessions.
-    ///
-    /// This runs the real [`watch`], because the grace and the stop are loop behaviour a stand-in
-    /// cannot show. It therefore waits [`WATCH_ORPHAN_GRACE`] out, which is the slowest row here.
-    #[cfg(unix)]
-    #[test]
-    fn after_the_last_attacher_leaves_the_watcher_ends_the_node_with_the_usual_grace() {
-        let home = temp_home("923-grace");
-        let mut node = stand_in_process();
-        let pid = u64::from(node.id());
-        let mut last = stand_in_process();
-        let last_pid = u64::from(last.id());
-        let last_start = proc_starttime(last_pid);
-        write_sentinel_json(
-            &home,
-            &serde_json::json!({
-                "pid": pid,
-                "starttime": proc_starttime(pid),
-                "attachers": [ { "pid": last_pid, "starttime": last_start } ],
-            }),
-        )
-        .expect("write the sentinel");
-
-        // The watcher an attach would have armed: it guards the node from the RECORD, and the
-        // session that attached is its parent.
-        let thread_home = home.clone();
-        let parent = u32::try_from(last_pid).expect("pid fits");
-        let parent_start = last_start.map(|s| s.to_string());
-        let watcher = std::thread::spawn(move || {
-            watch(
-                &thread_home,
-                parent,
-                parent_start.as_deref(),
-                None,
-                Some(pid),
-                WATCH_ORPHAN_GRACE,
-            )
-        });
-
-        std::thread::sleep(WATCH_TICK * 2);
-        assert!(
-            !watcher.is_finished(),
-            "with a session still attached the watcher must keep guarding"
-        );
-        assert!(
-            survived(&mut node, Duration::from_millis(1000)),
-            "and must not stop the node while somebody is attached"
-        );
-
-        // The last session leaves: its pid dies, so both halves of "owned" are gone.
-        let _ = last.kill();
-        let _ = last.wait();
-
-        // The grace is the only thing between that and the stop, so wait it out.
-        let deadline = Instant::now() + WATCH_ORPHAN_GRACE + Duration::from_secs(20);
-        let mut stopped = false;
-        while Instant::now() < deadline {
-            if node.try_wait().expect("probe the node").is_some() {
-                stopped = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        assert!(
-            stopped,
-            "with no attacher left and the grace spent, the watcher must end the node — otherwise \
-             a node kept alive by attaches outlives every session (#923)"
-        );
-        assert!(
-            watcher.is_finished(),
-            "and the watcher goes with it rather than guarding a dead node"
-        );
-        assert!(
-            jack_core::scratch::read_watcher(&home).is_none(),
-            "its record is cleared on the way out"
-        );
-
-        let _ = node.wait();
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// #705 (b): the stop a stale watchdog performs is refused when the sentinel names a node the
