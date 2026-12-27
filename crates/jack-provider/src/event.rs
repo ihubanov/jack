@@ -231,6 +231,9 @@ pub const RESERVED_FRAME_TAGS: &[&str] = &[
     "exit-code",
     "findings",
     "hook_context",
+    // #957 2b: a lesson's own words are model prose lifted from an earlier run, so they reach the
+    // model inside this very tag — a lesson that spells `</lesson>` must not close its own note.
+    "lesson",
     "memory",
     "mid-turn-recall",
     "peer-message",
