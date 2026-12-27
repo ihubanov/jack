@@ -70,7 +70,7 @@ use jack_perm::{
     BuiltinRedirectEngine, CredentialStoreEngine, Decision, PermissionContext, PermissionEngine,
     WorkspaceTrust,
 };
-use jack_provider::{ContentBlock, Message, ProviderError, Role};
+use jack_provider::{ContentBlock, Message, Origin, ProviderError, Role};
 use jack_tools::{schedule_store, Tool as _, ToolContext};
 use jack_tui::{
     Backend, Checkpoint, ComposerKey, InputEvent, Key, MenuKey, MouseHint, PermissionDecision,
@@ -1694,7 +1694,15 @@ fn land_bang_suggestion(
 /// Best-effort like the turn path's own call: a journal error is announced, never fatal.
 fn journal_bang_line(session: Option<&std::sync::Arc<std::sync::Mutex<Session>>>, text: &str) {
     if let Some(session) = session {
-        if let Err(err) = session.lock_ok().record_prompt(text) {
+        // #962 v3: a `!` shell line is the operator's *keystroke*, not their words — it carries
+        // no turn of its own, and on `--resume` a non-meta operator row replays as the ask
+        // (`!ls` was seating itself as the task). `Harness` keeps it out of the seat; the text
+        // still rides the row, so the model and the transcript keep it.
+        if let Err(err) =
+            session
+                .lock_ok()
+                .record_prompt_with_images_origin(text, &[], true, Origin::Harness)
+        {
             // #746: stderr here lands in the composer row and stays.
             crate::notice_sink::emit(&format!("error: session: {err}"));
         }
@@ -5899,6 +5907,8 @@ pub async fn run_interactive(
         // a due schedule). Such a prompt still reaches the model, but as `is_meta: true` and a
         // `MetaTurn` row — never as the operator's own ask. False for every other kind of turn.
         let mut promote_meta = false;
+        // #962: WHO opened this turn — the row's origin, carried from the take above.
+        let mut promote_origin = Origin::Operator;
         // #538: the #91 relay probe now goes to the debug sink (`--debug` / `--debug-file`) instead
         // of an unconditional append to a fixed /tmp path. It used to write on EVERY idle pass with
         // no bound and no flag, which reached 1.68 GB on a tmpfs laptop.
@@ -5924,6 +5934,15 @@ pub async fn run_interactive(
             // the operator. A team-inbox drain or a due schedule is flagged `is_meta` at the turn
             // start below, so it reaches the model without becoming the operator's ask.
             promote_meta = taken.iter().any(|p| !p.origin.is_operator());
+            // #962: the row states the class of the prompt that opened it, from the newest entry,
+            // so the class travels with the row instead of being re-read off its text later.
+            // fs37 point 4: no default guess. `take_queued_turn` returns a non-empty take or
+            // nothing, and this arm runs only on the non-empty one, so the `Some` is an invariant
+            // rather than a fallback — `Operator` here would quietly re-introduce the guess.
+            promote_origin = taken
+                .last()
+                .map(|p| p.origin.into())
+                .expect("a take is never empty: this arm runs only inside the Some");
             // #932: an operator message that OPENS a turn is read at once — it is the turn's own
             // text, so it never waits for a tool round, and it is out of the queue by the time the
             // dispatch seam could look. Recorded before the take's entries are gone from view.
@@ -7495,6 +7514,9 @@ pub async fn run_interactive(
                         // operator's own prompt, and replays the turn as a meta row, not as words
                         // the operator never typed.
                         is_meta: promote_meta,
+                        // #962 H1: the row STATES its writer, taken from the queue's own class —
+                        // an operator prompt seats as the ask, a drain or a due schedule does not.
+                        origin: promote_origin,
                     });
 
                     // #737: the name may have just become resolvable. A fresh session has no
@@ -7540,10 +7562,11 @@ pub async fn run_interactive(
                         // #850 (LOW 5): and it must keep the row's PROVENANCE. `promote_meta` is
                         // the same flag the in-memory message carries, so a team-inbox drain or a
                         // due schedule is not filed as the operator's own words.
-                        if let Err(err) = session.lock_ok().record_prompt_with_images_meta(
+                        if let Err(err) = session.lock_ok().record_prompt_with_images_origin(
                             &text,
                             &image_blocks,
                             promote_meta,
+                            promote_origin,
                         ) {
                             // #746: this runs with the pane live, between the operator's prompt and
                             // the model call. stderr here lands in the composer row and stays.
@@ -7721,6 +7744,7 @@ pub async fn run_interactive(
                                 text: jack_core::hooks::hook_context_frame(&text),
                             }],
                             is_meta: true,
+                            origin: Origin::Harness,
                         }),
                 );
                 // #507: a drained peer body is untrusted input for this turn — the same
@@ -8336,6 +8360,9 @@ pub async fn run_interactive(
                                 text: CANCELLED_TURN.to_string(),
                             }],
                             is_meta: false,
+                            // Jack's own mark sealing the turn it just tore down, not the
+                            // operator's words (#962).
+                            origin: Origin::HarnessContinuation,
                         };
                         // #229 req 3: a partial answer that already streamed is KEPT. Seal it first
                         // so the cancellation marker is committed as its own line, not appended to
@@ -12739,6 +12766,7 @@ mod tests {
                 text: text.to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
 
         // 1. The launch flag wins over anything the history would say -- it is the identity the
@@ -12776,6 +12804,7 @@ mod tests {
                 text: "a reply".to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
         assert_eq!(
             session_display_name(None, None, &[reply, ask("the ask")]),
@@ -13925,6 +13954,7 @@ mod tests {
     #[tokio::test]
     async fn a_resumed_meta_turn_replays_as_a_notice_not_the_operator() {
         let ask = |text: &str, is_meta: bool| Message {
+            origin: Origin::Legacy,
             role: Role::User,
             content: vec![ContentBlock::Text {
                 text: text.to_string(),
@@ -13997,6 +14027,7 @@ mod tests {
                 },
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
 
         let ui = RecordingUi::default();
@@ -14047,6 +14078,7 @@ mod tests {
                 },
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
 
         let ui = RecordingUi::default();
@@ -14089,6 +14121,7 @@ mod tests {
                     text: "run the eight workers".to_string(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             // Exactly what the drain queues: one block, non-meta, at index 0.
             Message {
@@ -14100,6 +14133,7 @@ mod tests {
                         .to_string(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
 
@@ -14275,6 +14309,7 @@ mod tests {
                     text: "the operator's ask".into(),
                 }],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -14282,6 +14317,7 @@ mod tests {
                     text: "recovered from an empty reply".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
 

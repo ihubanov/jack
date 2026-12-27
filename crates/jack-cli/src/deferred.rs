@@ -1376,7 +1376,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_real_turn_loads_the_stub_and_the_next_turn_calls_it() {
         use jack_core::testing::{SharedStub, StubProvider};
-        use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
+        use jack_provider::{ContentBlock, Event, Message, Origin, Quirks, Role, StopReason};
 
         let mut set = tool_set();
         let selector = arm_with(&mut set, &defs(), None);
@@ -1445,6 +1445,7 @@ pub(crate) mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
 
         let first = agent
@@ -1534,7 +1535,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_deferred_tool_loaded_mid_turn_is_callable_on_the_next_step() {
         use jack_core::testing::{SharedStub, StubProvider};
-        use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
+        use jack_provider::{ContentBlock, Event, Message, Origin, Quirks, Role, StopReason};
 
         let mut set = tool_set();
         let selector = arm_with(&mut set, &defs(), None);
@@ -1595,6 +1596,7 @@ pub(crate) mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
 
         // The request shares no token with the pooled tool when the turn STARTS, so only the

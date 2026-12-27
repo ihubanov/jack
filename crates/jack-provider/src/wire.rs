@@ -11,6 +11,7 @@
 //! and decodes whatever body the transport returns, so the decoder is exercised offline by
 //! replaying the captured `.sse` fixtures, and a live transport drops in behind the trait.
 
+use crate::Origin;
 use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::pin::Pin;
@@ -255,6 +256,7 @@ fn encode_request_with_knobs(
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: prefix }],
                 is_meta: false,
+                origin: Origin::Operator,
             },
             None,
         ));
@@ -1531,6 +1533,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }],
             tools: vec![],
             max_tokens: 32,
@@ -1681,6 +1684,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }],
             tools: vec![],
             max_tokens: 32,
@@ -2047,6 +2051,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }],
             tools: vec![ToolDefinition {
                 name: "Bash".into(),
@@ -2098,6 +2103,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }],
             tools: vec![],
             max_tokens: 32000,
@@ -2175,6 +2181,7 @@ mod tests {
                     },
                 ],
                 is_meta: false,
+                origin: Origin::ToolRound,
             }],
             tools: vec![],
             max_tokens: 16,
@@ -2239,6 +2246,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             }],
             tools: vec![],
             max_tokens: 16,
@@ -2289,6 +2297,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             }],
             tools: vec![],
             max_tokens: 16,
@@ -2443,6 +2452,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             }],
             tools: vec![],
             max_tokens: 16,
@@ -2831,6 +2841,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
             // the mid-turn queued prompt, pushed as its own user message right after it
             Message {
@@ -2839,6 +2850,7 @@ mod tests {
                     text: "actually fix the header first".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         let body: Value =

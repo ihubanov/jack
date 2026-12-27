@@ -12,7 +12,7 @@
 //! twice. The resume row is the guard that the single remaining copy is the one a reader reaches.
 
 use jack_core::session::{Session, SessionStore, IMAGE_RECORD_MAX_IMAGE_BYTES};
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 use serde_json::json;
 
 /// A scratch home + cwd pair that is unique per test process.
@@ -59,6 +59,7 @@ fn doubled_result(size: usize) -> Message {
             is_error: false,
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

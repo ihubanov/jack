@@ -969,6 +969,7 @@ fn one_line(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_provider::Origin;
 
     struct RecordingSink {
         records: std::sync::Mutex<Vec<MemoryRecord>>,
@@ -1012,6 +1013,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -1020,6 +1022,7 @@ mod tests {
             role: Role::Assistant,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -1211,6 +1214,7 @@ mod tests {
                     input: serde_json::json!({"file_path": "src/lib.rs"}),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             assistant("first reply"),
             user("second ask"),
@@ -1591,6 +1595,7 @@ mod tests {
                 input,
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -1604,6 +1609,7 @@ mod tests {
                 is_error,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }
     }
 

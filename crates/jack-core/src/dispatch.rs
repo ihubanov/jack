@@ -1481,6 +1481,7 @@ fn truthy(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_provider::Origin;
 
     struct FakeJudge(Option<f64>);
 
@@ -1962,6 +1963,7 @@ mod tests {
         use jack_provider::{ContentBlock, Message, Role, TranscriptEvent};
 
         let user_turn = |blocks: Vec<ContentBlock>, is_meta: bool| Message {
+            origin: Origin::Legacy,
             role: Role::User,
             content: blocks,
             is_meta,

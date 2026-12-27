@@ -26,7 +26,9 @@ use jack_core::{
     EMPTY_REPLY_RETRY_MAX,
 };
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::Value;
 
 /// The finished task whose goals kept being re-demanded. Deliberately carries words the later ask
@@ -42,6 +44,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -50,6 +53,7 @@ fn assistant(text: &str) -> Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -470,6 +474,7 @@ async fn a_long_folded_session_still_resets_the_goals_on_a_new_ask() {
             text: "The turn continues: address this.".into(),
         }],
         is_meta: true,
+        origin: Origin::Legacy,
     });
     messages.push(user(NEW_ASK));
     fold_a_long_session(&mut messages, "watch the download");

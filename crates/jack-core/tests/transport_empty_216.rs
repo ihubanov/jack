@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use jack_core::verify::VerificationSettings;
 use jack_core::{Agent, AgentConfig, TurnOutcome, TurnVerdict};
 use jack_provider::{
-    build_provider, ContentBlock, Message, ProviderError, Role, Transport, WireRequest,
+    build_provider, ContentBlock, Message, Origin, ProviderError, Role, Transport, WireRequest,
     ADAPTER_NAMES,
 };
 
@@ -128,6 +128,7 @@ fn user(text: &str) -> Message {
             text: text.to_string(),
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -141,6 +142,7 @@ fn steer(text: &str) -> Message {
             text: text.to_string(),
         }],
         is_meta: true,
+        origin: Origin::Legacy,
     }
 }
 

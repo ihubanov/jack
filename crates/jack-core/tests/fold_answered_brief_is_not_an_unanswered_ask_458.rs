@@ -22,7 +22,7 @@
 
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, TurnOutcome};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
+use jack_provider::{ContentBlock, Event, Message, Origin, Quirks, Role, StopReason};
 use serde_json::Value;
 
 /// A narrow window so the fold engages on a fixture small enough to read: the fold triggers above
@@ -41,6 +41,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -49,6 +50,7 @@ fn assistant(text: &str) -> Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -71,6 +73,7 @@ fn assistant_with_two_tools(text: &str, ids: [&str; 2]) -> Message {
             },
         ],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -83,6 +86,7 @@ fn tool_use(id: &str) -> Message {
             input: serde_json::json!({ "file_path": "src/watcher.rs" }),
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -96,6 +100,7 @@ fn tool_result(id: &str, filler: &str) -> Message {
             is_error: false,
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -113,6 +118,7 @@ fn two_tool_results(ids: [&str; 2], fillers: [&str; 2]) -> Message {
             })
             .collect(),
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -191,6 +197,7 @@ async fn a_folded_request_carries_the_acknowledgement_of_the_brief_it_presents()
                 input: serde_json::json!({ "file_path": "src/watcher.rs" }),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         history.push(Message {
             role: Role::User,
@@ -201,6 +208,7 @@ async fn a_folded_request_carries_the_acknowledgement_of_the_brief_it_presents()
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
     }
 

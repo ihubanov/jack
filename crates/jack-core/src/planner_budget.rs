@@ -520,6 +520,7 @@ mod tests {
     use jack_provider::{ContentBlock, Role};
 
     use super::*;
+    use jack_provider::Origin;
 
     fn ask(body: &str) -> Message {
         Message {
@@ -528,6 +529,7 @@ mod tests {
                 text: body.to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -540,6 +542,7 @@ mod tests {
                 input: serde_json::json!({"file_path": "/a"}),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -553,6 +556,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }
     }
 
@@ -588,6 +592,7 @@ mod tests {
                 text: "[planner] x".to_string(),
             }],
             is_meta: true,
+            origin: Origin::Legacy,
         }];
         budget.spend();
         assert!(!budget.may_inject(&messages));

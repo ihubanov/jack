@@ -36,7 +36,7 @@ use jack_perm::{
     VerificationBashEngine, WorkspaceTrust,
 };
 use jack_provider::{
-    ContentBlock, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
+    ContentBlock, EventStream, Message, Origin, Provider, ProviderError, Quirks, Request, Role,
     ToolDefinition,
 };
 
@@ -191,6 +191,9 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                     text: job.prompt.clone(),
                 }],
                 is_meta: false,
+                // #962 M2: the task a helper was started with is that helper's ask — `Task`, not
+                // the operator's, so a hook frame in the helper's own run cannot take the seat.
+                origin: Origin::Task,
             }];
             // #306 S2 (note 15459): run the child through a progress observer so the live view
             // (activity, tokens, stall clock) is written from the child's own callbacks, and hand
@@ -2748,6 +2751,7 @@ mod tests {
                 text: spec.prompt.clone(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         child.run(messages).await.expect("child run").messages
     }
@@ -3196,6 +3200,7 @@ mod tests {
                 text: spec.prompt.clone(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         child.run(messages).await.expect("child run").messages
     }
@@ -3508,6 +3513,7 @@ mod tests {
                 text: spec.prompt.clone(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let result = child.run(messages).await.expect("child run");
         (stub.requests(), result.messages)
@@ -3613,6 +3619,7 @@ mod tests {
                 text: spec.prompt.clone(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let _ = child.run(messages).await.expect("child run");
 
@@ -3977,6 +3984,7 @@ mod tests {
                 text: spec.prompt.clone(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let _ = child.run(messages).await.expect("child run");
         stub.requests()
@@ -4171,6 +4179,7 @@ mod tests {
                 text: spec.prompt.clone(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let result = child.run(messages).await.expect("child run");
         let text = first_tool_result_text(&result.messages);
@@ -4456,6 +4465,7 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text { text: long_report }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }],
             outcome: jack_core::TurnOutcome::ChildBound(jack_core::ChildBoundNote {
                 tag: "child-bound:tool-calls",
@@ -4552,6 +4562,7 @@ mod tests {
                     text: progress.into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }],
             outcome: jack_core::TurnOutcome::Degenerate(
                 jack_core::degenerate::DegenerateClass::RepetitionLoop,
@@ -5080,6 +5091,7 @@ mod tests {
                 text: command.into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         child.run(messages).await.expect("child run");
         let requests = stub.requests();
@@ -5426,6 +5438,7 @@ mod tests {
                     text: spec.prompt.clone(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }];
             child.run(messages).await.expect("child run");
             (stub.requests(), reports)
@@ -5560,6 +5573,7 @@ mod tests {
                     text: "run the command".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }];
             let result = child.run(messages).await.expect("child run");
             first_tool_result_text(&result.messages)
@@ -5744,6 +5758,7 @@ mod tests {
                     text: "read then write".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }];
             let result = child.run(messages).await.expect("child run");
             result
@@ -5915,6 +5930,7 @@ mod tests {
                     text: "run the command".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }];
             let result = child.run(messages).await.expect("child run");
             first_tool_result_text(&result.messages)
@@ -6130,6 +6146,7 @@ mod tests {
                     text: "run the commands".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }];
             let result = child.run(messages).await.expect("child run");
             result
@@ -6332,6 +6349,7 @@ mod tests {
                     text: "run the commands".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }];
             let result = child.run(messages).await.expect("child run");
             result
@@ -6456,6 +6474,7 @@ mod tests {
                     text: (*text).into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .collect();
         let result = child.run(messages).await.expect("child run");
@@ -6949,6 +6968,7 @@ mod tests {
                     text: "run the command".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }];
             let result = child.run(messages).await.expect("child run");
             first_tool_result_text(&result.messages)
@@ -7126,6 +7146,7 @@ mod tests {
                         text: "help".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }])
                 .await;
             (child, result)
@@ -7284,6 +7305,7 @@ mod tests {
                         text: "help".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }])
                 .await;
             (child, result)
@@ -7500,6 +7522,7 @@ mod tests {
                         text: "help".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }])
                 .await;
             (child, result)

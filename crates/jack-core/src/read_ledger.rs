@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 use serde_json::Value;
 
 /// The most distinct files one ledger renders. A turn reading more than this is far beyond the
@@ -77,6 +77,7 @@ pub(crate) fn ledger_message(messages: &[Message]) -> Option<Message> {
         role: Role::User,
         content: vec![ContentBlock::Text { text }],
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     })
 }
 
@@ -510,6 +511,7 @@ mod tests {
 
     fn text(role: Role, body: &str, is_meta: bool) -> Message {
         Message {
+            origin: Origin::Legacy,
             role,
             content: vec![ContentBlock::Text {
                 text: body.to_string(),
@@ -527,6 +529,7 @@ mod tests {
                 input,
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -540,6 +543,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }
     }
 
@@ -553,6 +557,7 @@ mod tests {
                 is_error: true,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }
     }
 

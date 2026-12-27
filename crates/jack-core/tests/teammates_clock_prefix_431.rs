@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, TaskEntry, TaskStatus, ToolOutput, ToolRunner, TurnOutcome};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 
 const ASK: &str = "the archive gate rejects our bundle; work out why";
 const SYSTEM_PROMPT: &str = "You are a careful engineer. Read before you claim.";
@@ -30,6 +32,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

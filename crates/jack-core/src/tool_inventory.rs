@@ -32,7 +32,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 
 /// The header line of the one-time tool inventory.
 ///
@@ -142,6 +142,7 @@ pub fn inventory_message(tools: &Inventory) -> Option<Message> {
         role: Role::User,
         content: vec![ContentBlock::Text { text }],
         is_meta: true,
+        origin: Origin::Harness,
     })
 }
 

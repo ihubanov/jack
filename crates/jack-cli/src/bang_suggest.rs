@@ -14,6 +14,7 @@
 //! provider and the supersede rules, and the untrusted-shell origin (#486) is applied there. The
 //! two decisions that are worth testing without a terminal live here: WHAT the model is asked
 //! (no tools, one line, no dialog) and HOW its reply is folded into a single row.
+use jack_provider::Origin;
 
 /// The most characters a suggestion row keeps. One row of a normal terminal is ~80 cells and the
 /// row is prefixed by its chord, so the text is bounded here and ellipsised rather than wrapped —
@@ -186,6 +187,7 @@ pub fn run_review(
                 text: review_prompt(&command, &stdout, &stderr, exit, recent),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         }],
         // NEVER a tool: a review that could call one would be a turn again, and a turn is what
         // #547 took off the operator's critical path.

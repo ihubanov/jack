@@ -31,7 +31,9 @@ use jack_core::planner::{Decomposition, Frontier, PlannedNode, PlannerSettings, 
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, ToolOutput, ToolRunner};
 use jack_graph::{EdgeKind, GraphEvent, Journal, NodeKind, NodeState};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::{json, Value};
 
 /// Prefix the decomposition steer carries. Pinned so a rename shows up as a failure rather than as
@@ -43,6 +45,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

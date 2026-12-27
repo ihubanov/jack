@@ -48,7 +48,7 @@ use jack_mcp::{
 // No executor is involved: both shipped decoders answer `Poll::Ready` from an already-open reader,
 // and `block_on` is forbidden here (nesting a runtime inside the MCP transport's own would panic).
 use futures_core::Stream;
-use jack_provider::{ContentBlock, Message, Provider, Request, Role, StopReason};
+use jack_provider::{ContentBlock, Message, Origin, Provider, Request, Role, StopReason};
 
 /// The session cap on answered sampling requests (`JACK_SAMPLING_BUDGET`).
 ///
@@ -325,6 +325,8 @@ impl RedSquareProbe {
                 role: Role::User,
                 content: blocks,
                 is_meta: false,
+                // #962: one message IS this sub-run's whole ask, so it is all the operator there is.
+                origin: Origin::Operator,
             }],
             tools: Vec::new(),
             // One word is the whole answer — but a reasoning model fills its scratchpad FIRST.
@@ -531,6 +533,8 @@ fn message_to_provider(message: &SamplingMessage) -> Message {
         role,
         content,
         is_meta: false,
+        // #962: a row of the conversation handed down to the host run — the ask for that run.
+        origin: Origin::Operator,
     }
 }
 

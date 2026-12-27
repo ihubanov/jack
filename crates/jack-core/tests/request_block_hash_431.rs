@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, TaskEntry, TaskStatus, TurnOutcome};
 use jack_provider::debug::DebugSink;
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
+use jack_provider::{ContentBlock, Event, Message, Origin, Quirks, Role, StopReason};
 
 const ASK: &str = "the release archive gate rejects our bundle every time; work out why";
 const CHANGED_ASK: &str = "a different question entirely: name the default log level";
@@ -58,6 +58,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -123,6 +124,7 @@ fn foldable_history() -> Vec<Message> {
             text: "an earlier answer".into(),
         }],
         is_meta: false,
+        origin: Origin::Operator,
     });
     for i in 0..12 {
         let id = format!("read-{i}");
@@ -134,6 +136,7 @@ fn foldable_history() -> Vec<Message> {
                 input: serde_json::json!({ "file_path": "report.md" }),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         history.push(Message {
             role: Role::User,
@@ -144,6 +147,7 @@ fn foldable_history() -> Vec<Message> {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
     }
     history.push(user("and now a fresh ask"));

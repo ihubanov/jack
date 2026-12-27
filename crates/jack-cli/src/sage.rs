@@ -5326,6 +5326,8 @@ fn ask_second_opinion(content: &str) -> SecondOpinion {
                 text: rejudge_prompt(content),
             }],
             is_meta: false,
+            // #962: the re-judge prompt IS that one-shot sub-run's ask.
+            origin: jack_provider::Origin::Operator,
         }],
         tools: Vec::new(),
         // The answer is one letter, but the call has to afford the SCRATCHPAD that comes first. On a
@@ -10354,7 +10356,7 @@ mod tests {
         use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
         use jack_core::{Agent, AgentConfig};
         use jack_provider::{
-            ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition,
+            ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
         };
 
         let store = Arc::new(jack_tasks::LocalTaskStore::new(scratch_dir(
@@ -10416,6 +10418,8 @@ mod tests {
                     text: "work out why the release gate rejects our archive".into(),
                 }],
                 is_meta: false,
+                // A one-shot side run: the prompt is Jack's own, not the operator's.
+                origin: Origin::Harness,
             }])
             .await
             .expect("turn");

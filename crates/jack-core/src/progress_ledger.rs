@@ -14,7 +14,7 @@
 //! carries every run: that repetition is the quantity the model cannot see once the rounds are
 //! folded away.
 
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 use serde_json::Value;
 
 use crate::read_ledger;
@@ -37,6 +37,7 @@ pub(crate) fn progress_message(messages: &[Message]) -> Option<Message> {
         role: Role::User,
         content: vec![ContentBlock::Text { text }],
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     })
 }
 
@@ -368,6 +369,7 @@ mod tests {
 
     fn text(role: Role, body: &str, is_meta: bool) -> Message {
         Message {
+            origin: Origin::Legacy,
             role,
             content: vec![ContentBlock::Text {
                 text: body.to_string(),
@@ -385,6 +387,7 @@ mod tests {
                 input,
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -398,6 +401,7 @@ mod tests {
                 is_error,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }
     }
 
@@ -612,6 +616,7 @@ mod tests {
                     },
                 ],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             result("a", "one", false),
         ];

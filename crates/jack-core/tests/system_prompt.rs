@@ -7,7 +7,7 @@
 //! predicate must FAIL on a request with no system (today's pre-fix capture).
 
 use jack_core::{AgentConfig, JACK_SYSTEM_PROMPT};
-use jack_provider::{encode_request, ContentBlock, Message, Request, Role};
+use jack_provider::{encode_request, ContentBlock, Message, Origin, Request, Role};
 
 /// The predicate the gate asserts: the encoded body carries a non-null `system` block whose
 /// text names Jack.
@@ -34,6 +34,7 @@ fn request_with(system: Option<String>) -> Request {
                 text: "who are you?".into(),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         }],
         tools: vec![],
         max_tokens: 16,

@@ -16,6 +16,7 @@
 //! The grammar and the turn's behavior are reproduced from the captured fixtures and spec
 //! pages, never from a source tree.
 
+use jack_provider::Origin;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -384,6 +385,7 @@ fn provider_dump(name: &str) -> ExitCode {
             role: Role::User,
             content: vec![ContentBlock::Text { text: "hi".into() }],
             is_meta: false,
+            origin: Origin::Operator,
         }],
         tools: vec![],
         max_tokens: 16,

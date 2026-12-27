@@ -21,7 +21,7 @@
 //! Counting is by TOOL NAME and command shape, not by result: the failure this guards is the
 //! child spending rounds exploring, whether or not each read succeeded.
 
-use jack_provider::{ContentBlock, Message, Role, ToolDefinition};
+use jack_provider::{ContentBlock, Message, Origin, Role, ToolDefinition};
 use serde_json::Value;
 
 /// How many read-only tool calls a sub-agent may make since its last edit before the harness
@@ -160,6 +160,7 @@ pub(crate) fn verification_renewal_text(window: usize, prior_uses: usize) -> Mes
             ),
         }],
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     }
 }
 
@@ -180,6 +181,7 @@ pub(crate) fn verification_report_request(uses: usize) -> Message {
             ),
         }],
         is_meta: true,
+    origin: Origin::HarnessContinuation,
     }
 }
 
@@ -1514,6 +1516,7 @@ fn armed_inspection_nudge(reads: usize) -> Message {
             ),
         }],
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     }
 }
 
@@ -1590,6 +1593,7 @@ pub(crate) fn report_request(reads: usize) -> Message {
             ),
         }],
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     }
 }
 
@@ -2116,6 +2120,7 @@ fn lead_nudge(reads: usize) -> Message {
             ),
         }],
         is_meta: true,
+    origin: Origin::HarnessContinuation,
     }
 }
 
@@ -2134,6 +2139,7 @@ fn nudge(reads: usize) -> Message {
             ),
         }],
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     }
 }
 
@@ -2151,6 +2157,7 @@ mod tests {
                 input: Value::Null,
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -2263,6 +2270,7 @@ mod tests {
                 },
             ],
             is_meta: false,
+            origin: Origin::ToolRound,
         });
         messages.push(call("Read"));
         assert_eq!(
@@ -2304,6 +2312,7 @@ mod tests {
                 input: serde_json::json!({ "command": command }),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -2315,6 +2324,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -2562,6 +2572,7 @@ mod tests {
                 text: "new turn: fix the pty test".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         for _ in 0..ARMED_INSPECTION_BUDGET {
             messages.push(call("Read"));
@@ -2594,6 +2605,7 @@ mod tests {
                 text: "<read-budget>harness feedback</read-budget>".into(),
             }],
             is_meta: true,
+            origin: Origin::Legacy,
         });
         assert_eq!(
             reads_this_turn(&messages),
@@ -2621,6 +2633,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         });
         assert_eq!(
             reads_this_turn(&messages),

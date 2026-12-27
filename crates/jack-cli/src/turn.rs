@@ -31,7 +31,7 @@ use jack_perm::{
     Decision, PermissionContext, PermissionEngine, PermissionRequest, PermissionRule, RulesEngine,
     Ruleset, WorkspaceTrust,
 };
-use jack_provider::{ContentBlock, Message, Provider, Role, ToolDefinition};
+use jack_provider::{ContentBlock, Message, Origin, Provider, Role, ToolDefinition};
 use jack_tools::{Tool as _, ToolContext};
 use jack_tui::stream_json::{AssistantEvent, ResultEvent, SessionInit};
 use jack_tui::{stream_json, RunUsage, StopReason};
@@ -1111,6 +1111,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
             text: prompt.to_string(),
         }],
         is_meta: false,
+        origin: Origin::Operator,
     });
     // #592: arm the deliverable check with THIS run's task statement. #822 made it unconditional
     // (the switch is gone): the axis (E) stop-gate arm is the real enforcement and it must always
@@ -1242,6 +1243,7 @@ pub async fn run_turn(prompt: &str, format: &str, launch: Launch<'_>) -> ExitCod
                     text: jack_core::hooks::hook_context_frame(&text),
                 }],
                 is_meta: true,
+                origin: Origin::Harness,
             }),
     );
     // #529: the plain `-p` stream-json path emits the SAME frame group the held session does, so it
@@ -2171,6 +2173,7 @@ async fn relay_background(
                     text: jack_core::BACKGROUND_RELAY_PROMPT.to_string(),
                 }],
                 is_meta: true,
+                origin: Origin::TaskNotification,
             });
             // #678: a new relay turn is starting, so no frame describes it yet. Cleared BEFORE the
             // request: a stop that lands while this relay is still working must still write a stop
@@ -2814,6 +2817,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.clone() }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         // #878 review: the same opening drain `run_turn` does (`:1098`) — `SessionStart` and this
         // turn's `UserPromptSubmit` have already fired inside `begin_turn`, so their context is
@@ -2830,6 +2834,7 @@ pub async fn run_held(format: &str, launch: Launch<'_>) -> ExitCode {
                         text: jack_core::hooks::hook_context_frame(&text),
                     }],
                     is_meta: true,
+                    origin: Origin::Harness,
                 }),
         );
         if let Some(session) = prep.session.as_mut() {
@@ -3381,6 +3386,7 @@ pub(crate) fn restore_todos_from_graph(messages: &mut Vec<Message>, graph_path: 
         role: Role::User,
         content: vec![ContentBlock::Text { text }],
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     });
 }
 
@@ -9835,6 +9841,7 @@ mod hook_event_tests {
                     text: PROMPT.to_owned(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -9842,6 +9849,7 @@ mod hook_event_tests {
                     text: REPLY_MARKER.to_owned(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         finish_turn(

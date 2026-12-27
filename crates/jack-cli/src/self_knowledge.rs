@@ -24,7 +24,7 @@
 //! model cannot follow inside one turn was the whole answer. [`matching_config_rows`] copies the
 //! few `config` rows the prompt actually names.
 
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 use serde_json::Value;
 
 /// The marker the injected turn carries. Detection keys on it, so the injection is idempotent and a
@@ -152,6 +152,7 @@ pub fn inject(history: &mut Vec<Message>, prompt: &str, map: &Value) {
         role: Role::User,
         content: vec![ContentBlock::Text { text }],
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     });
 }
 
@@ -379,6 +380,7 @@ mod tests {
                 text: prompt.to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }]
     }
 
@@ -477,6 +479,7 @@ mod tests {
                 text: "and the plugin dirs?".to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         inject(&mut history, "and the plugin dirs?", &map());
         assert_eq!(history.len(), after_first + 1);

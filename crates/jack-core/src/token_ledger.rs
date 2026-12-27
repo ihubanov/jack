@@ -399,10 +399,12 @@ fn append_to(dir: &Path, session_id: &str, line: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_provider::Origin;
     use jack_provider::{ContentBlock, Role};
 
     fn text_message(text: &str, is_meta: bool) -> Message {
         Message {
+            origin: Origin::Legacy,
             role: Role::User,
             content: vec![ContentBlock::Text {
                 text: text.to_string(),
