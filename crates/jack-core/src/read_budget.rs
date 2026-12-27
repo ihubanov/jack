@@ -244,7 +244,10 @@ pub(crate) fn reads_since_edit(messages: &[Message]) -> usize {
 ///
 /// #723 (a): a child that ends on its read budget with **zero** edits produced nothing, and the
 /// graph must not record that as a finished subtask.
-pub(crate) fn write_calls(messages: &[Message]) -> usize {
+///
+/// `pub` since #973: the background join settles a parked row by the foreground rules, and one of
+/// those rules is `landed=none` — which needs the child's own count, counted the same way here.
+pub fn write_calls(messages: &[Message]) -> usize {
     messages
         .iter()
         .flat_map(|message| &message.content)

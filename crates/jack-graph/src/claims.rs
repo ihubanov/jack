@@ -416,21 +416,36 @@ impl Claims {
 /// retry) returns the subtask to `Open` so the planner can hand it out again. A **hard** tool
 /// failure (the command itself is wrong) is `Exhausted`, because retrying it unchanged would burn
 /// rounds to reach the same error.
+///
+/// A **parked** row (#973) is not a failure at all: the work is still going somewhere the pool
+/// cannot see — a subtask that moved to the background — so the row is `Paused`. That is the state
+/// #246 built for exactly this shape: unfinished, out of the pool so it is not handed out beside
+/// anything, still visible and still the plan's next step.
+///
+/// `Running` would look closer, but the claim is released when the round ends, so a `Running` row
+/// with no claim file is re-offered to the next round's CAS and re-dispatched — the very double
+/// start #973 is about. `Paused` is already excluded from the frontier, and it is the state the
+/// restart path produces for a dead holder anyway, so a parked row that loses its process is freed
+/// by the mechanism that already exists: the resume sweep pauses it (it already is), and the
+/// operator or the lead resumes it.
 #[must_use]
 pub fn retry_state_for(failure: &Failure) -> NodeState {
     match failure {
         Failure::Transient => NodeState::Open,
         Failure::Hard => NodeState::Exhausted,
+        Failure::Parked => NodeState::Paused,
     }
 }
 
-/// The two failure classes a claim can end in (§5).
+/// The failure classes a claim can end in (§5), plus the not-a-failure park (#973).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     /// Provider or model error — retryable.
     Transient,
     /// The tool itself failed (bad command, missing file) — not retried unchanged.
     Hard,
+    /// Still running out of sight (#973): not a failure, and not done. Parks the row.
+    Parked,
 }
 
 /// A unique token for one claim.

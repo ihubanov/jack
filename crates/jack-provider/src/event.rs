@@ -234,6 +234,7 @@ pub const RESERVED_FRAME_TAGS: &[&str] = &[
     "memory",
     "mid-turn-recall",
     "peer-message",
+    "graph-reports",
     "progress-ledger",
     "project-data",
     "read-budget",
