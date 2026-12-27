@@ -11117,12 +11117,15 @@ impl Agent {
                     // fetched web page or a file body that merely STARTS WITH `<tool_use_error>` (or
                     // any refusal prefix) suppress its own taint and leave the turn trusted —
                     // attacker-controlled bytes declaring themselves harness-authored.
-                    if tool_output_may_taint(&name) && !harness_authored {
-                        // #915: the wide arm only for the OPERATOR's words — in a child the spawn
-                        // prompt is model text and is subtracted on the narrow tier just after,
-                        // because a containment grant recorded here cannot be narrowed later.
-                        let brief = self.wide_brief(&messages);
-                        self.note_tool_output(&external_text, &brief, &input);
+                    // #965: the gate, the brief and the note live in ONE function so a row can drive
+                    // the very same step the loop runs and the two cannot drift.
+                    if self.latch_tool_result(
+                        &name,
+                        harness_authored,
+                        &external_text,
+                        &input,
+                        &messages,
+                    ) {
                         self.resubtract_child_spawn_prompt(&messages);
                     }
                     results.push(ContentBlock::ToolResult {
@@ -20846,6 +20849,48 @@ impl Agent {
         );
     }
 
+    /// #965: the tool-result latch step — the GATE, the brief and the note in one place, so the loop
+    /// and a row cannot drift apart on the condition. Returns whether it latched, so the caller can
+    /// follow with the child subtraction.
+    ///
+    /// The flag is read as GIVEN: it is the inner runner's, and a harness note in front of the output
+    /// never sets it. A result whose producer said jack wrote every byte (`harness_authored`) is
+    /// skipped whole — which is exactly why a note must not stamp it, or a fetched page's text would
+    /// count as jack's own words.
+    pub fn latch_tool_result(
+        &self,
+        tool: &str,
+        harness_authored: bool,
+        text: &str,
+        args: &Value,
+        messages: &[Message],
+    ) -> bool {
+        if !tool_output_may_taint(tool) || harness_authored {
+            return false;
+        }
+        // #915: the wide arm only for the OPERATOR's words — in a child the spawn prompt is model
+        // text and is subtracted on the narrow tier just after, because a containment grant recorded
+        // here cannot be narrowed later.
+        let brief = self.wide_brief(messages);
+        self.note_tool_output(text, &brief, args);
+        true
+    }
+
+    /// The untrusted tokens the turn currently holds, so a row can observe a latch.
+    #[must_use]
+    pub fn latched_tokens(&self) -> Vec<String> {
+        self.untrusted_origin
+            .lock_ok()
+            .clone()
+            .map(|(_, text)| {
+                text.named_tokens()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// #419 / #466: enter the untrusted-origin scope for one tool call of this turn, or no scope
     /// on an operator-only turn (so the pre-#419 decision is byte-identical).
     fn enter_tool_origin_scope(&self) -> jack_perm::peer_origin::Scope {
@@ -23124,7 +23169,7 @@ fn tool_result_text(content: &Value) -> String {
 /// Deliberately an allow-list: a tool not named here (Write, Edit, NotebookEdit, Brief, the
 /// harness notes, any future tool) latches nothing, so a new tool cannot start tainting by
 /// accident.
-fn tool_output_may_taint(tool: &str) -> bool {
+pub fn tool_output_may_taint(tool: &str) -> bool {
     matches!(
         tool,
         "Read" | "Grep" | "Glob" | "Bash" | "WebFetch" | "WebSearch"

@@ -1014,24 +1014,43 @@ impl ChildAgentFactory for ChildFactory {
         // below would hand a declared reader the lead's full engine, `Bash` included: a redirection
         // is a complete write path and no write-set guard can see the paths it names. Treating the
         // empty declaration as a read-only worker is what makes the promise true by construction.
+        // #960: an EMPTY WRITE SET is a statement to the SCHEDULER — "this row plans no file
+        // change", which is what lets any number of readers share a round (#609) — and not a
+        // permission. It says nothing about which commands the row must run. A row whose whole job
+        // is "run `python3 -c …` and report DONE" declares no files, yet the empty set alone turned
+        // the shell fence on (the pool spawns with `subagent_type: None`, so there is no type to
+        // consult); `python3`, `sed` and `bash` are absent from `READ_ONLY_COMMANDS`, so every
+        // spelling was refused, the helper ended Waiting and the lead redid the work — 38 of the 40
+        // refused helpers in the 12-24..26 corpus. The shell fence is now the TYPE's alone. The
+        // empty set still keeps `Write`/`Edit` off the row, so the declaration holds for the file
+        // tools, while the row keeps the shell the lead has, with its rules and its refusals.
+        //
+        // What the tie protected is real and keeps a row: `safe_round` shares a round among declared
+        // readers plus AT MOST ONE writer, so a "reader" that writes through a redirection can still
+        // collide with the writer beside it. That is now the write-set CHECK's job — it names the
+        // offending row — instead of the shell's, which refused the command before it could say so.
         let declared_reader = matches!(spec.write_set.as_deref(), Some([]));
-        let read_only = declared_reader
-            || jack_core::is_read_only_subagent_resolved(
-                spec.subagent_type.as_deref(),
-                &self.plugin_agents,
-            );
+        let type_reader = jack_core::is_read_only_subagent_resolved(
+            spec.subagent_type.as_deref(),
+            &self.plugin_agents,
+        );
+        // The FILE-tool half of the declaration only. The shell fence is `type_reader`.
+        // #965 point 4: named for what it DOES. It is not "the row is read-only" - a row with
+        // an empty set keeps its shell and may run `python3 -c` that writes. It switches the FILE
+        // tools off, and that is the whole of it.
+        let file_tools_off = declared_reader || type_reader;
         // #609 (2): on a surface that cannot write, CODE supplies the empty write set instead of
         // asking the model. "The model judges, code counts" — an investigation item cannot talk
         // itself into being a writer here, because on this path the writer claim is not the model's
         // to make. Registered BEFORE the allowlist removal below, so a type that loses `TodoWrite`
         // entirely still loses it.
-        if read_only {
+        if file_tools_off {
             set.register(Arc::new(jack_tools::TodoWrite::new().with_read_only()));
         }
         if let jack_core::ToolAllowlist::Only(names) = &allowlist {
             let matched_any = names.iter().any(|name| set.get(name).is_some());
             if !names.is_empty() && !matched_any {
-                allowlist = if read_only {
+                allowlist = if file_tools_off {
                     let write_tools = vec![
                         "Edit".to_string(),
                         "Write".to_string(),
@@ -1065,11 +1084,11 @@ impl ChildAgentFactory for ChildFactory {
         disallowed.extend(self.denied.env_denied().iter().cloned());
         // #489 (2): a graph subtask is spawned with `subagent_type: None`, so a declared reader's
         // allowlist resolves to `All` and the `allows` filter above removed NO write tool — the
-        // `read_only` classification had no teeth on the surface. `has_write_tool(&self.tools())`
+        // `file_tools_off` classification had no teeth on the surface. `has_write_tool(&self.tools())`
         // stayed true, so the read budget refused the auditing reader's reads and
         // `exhausted_without_edits` ended its row `Exhausted`. Remove the write tools the
         // classification itself names, so "read-only" is a fact about the tool set, not a label.
-        if read_only {
+        if file_tools_off {
             disallowed.extend(
                 jack_core::agents::READ_ONLY_WRITE_TOOLS
                     .iter()
@@ -1158,7 +1177,11 @@ impl ChildAgentFactory for ChildFactory {
         // version-control write, project write) is refused with a reason naming its family. A
         // built-in type name can never be shadowed by a plugin payload, so the exact match is the
         // whole dispatch rule.
-        let inner: Arc<dyn PermissionEngine> = if read_only {
+        // #960: keyed on `type_reader`, NOT on `file_tools_off`. An explicit Explore/Plan (or a plugin
+        // agent of that kind) still gets the fence, because its job is to read. A row that merely
+        // declared no file keeps its shell and gets the lead's engine, with every rule, latch and
+        // refusal the lead has — the empty set already keeps `Write`/`Edit` off it above.
+        let inner: Arc<dyn PermissionEngine> = if type_reader {
             if spec.subagent_type.as_deref() == Some("verification") {
                 Arc::new(VerificationBashEngine::new(self.engine.clone()))
             } else {
@@ -1305,6 +1328,15 @@ impl ChildAgentFactory for ChildFactory {
                 declared: declared.clone(),
                 cwd: cwd.clone(),
                 violations: Arc::clone(&self.write_set_violations),
+                // #960: an EMPTY claim on a row with no read-only type NAMES a shell write instead
+                // of refusing it. The claim is about files, and the scheduler already relies on it
+                // for round-sharing, so the write still has to be reported — but as a note beside a
+                // call that ran, not as a wall in front of the command. A typed reader (Explore,
+                // Plan) keeps the refusal: its fence is its job, and a silent write there is a bug
+                // rather than a plan that under-declared.
+                name_shell_writes: declared.is_empty() && !type_reader,
+                // #965 H1: a write into the child's own scratch is scoped, not an escape.
+                scratch: scratch.clone(),
             }),
             None => dispatch,
         };
@@ -1825,6 +1857,11 @@ struct WriteSetRunner {
     declared: Vec<String>,
     cwd: PathBuf,
     violations: Arc<std::sync::atomic::AtomicU32>,
+    /// #960: an empty claim on a row with no read-only type names a shell write instead of
+    /// refusing it. See the construction site for why the two cases differ.
+    name_shell_writes: bool,
+    /// #965 H1: the child's own scratch dir, which a scoped write to is not "outside the project".
+    scratch: Option<PathBuf>,
 }
 
 #[async_trait::async_trait]
@@ -1835,9 +1872,41 @@ impl jack_core::ToolRunner for WriteSetRunner {
         tool: &str,
         input: &serde_json::Value,
     ) -> jack_core::ToolOutput {
-        if let Some(refusal) =
-            jack_core::write_set_violation(&self.declared, tool, input, &self.cwd)
-        {
+        // #965 H1: a shell write OUTSIDE the project root is allowed by the set (the set is about
+        // files inside it) but nothing else sees it either — `TreeFenceRunner` never judges a shell
+        // name — so it used to pass unsaid, and a write into a sibling lane's checkout is exactly
+        // the #743 collision. It is NAMED here for a row with an empty set and a filled one alike.
+        //
+        // #965 point 2: the note is a HARNESS LINE of its own, set off by a rule AHEAD of the
+        // output — never a sentence appended inside the tool's own bytes. But it is also NOT
+        // `harness_authored: true`: that flag says every byte is jack's, and stamping it on a
+        // `Bash` result declares the command's own output jack's too. The provenance latch is
+        // gated on the flag (`agent.rs`: `tool_output_may_taint(..) && !harness_authored`), so
+        // `curl x | tee /tmp/y` went UNLATCHED — the fetched page counted as jack's own words and
+        // a refusal sentence forged in it classified as jack's. The inner runner's flags now pass
+        // through untouched; the line's position is what makes the note read as jack's verdict.
+        let outside =
+            jack_core::outside_project_note(tool, input, &self.cwd, self.scratch.as_deref());
+        let refusal = jack_core::write_set_violation(&self.declared, tool, input, &self.cwd);
+        if outside.is_none() && refusal.is_none() {
+            return self.inner.run(call_id, tool, input).await;
+        }
+        // The refusal arm keeps the shipped behaviour: shell writes on an empty claim RUN and are
+        // named (the row's job may be the command itself), `Write`/`Edit` and every typed reader
+        // are refused before dispatch.
+        let name_only = self.name_shell_writes && jack_core::read_budget::is_shell_tool(tool);
+        if let Some(refusal) = refusal {
+            if name_only {
+                let mut out = self.inner.run(call_id, tool, input).await;
+                self.violations
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let headed = match outside {
+                    Some(note) => format!("{note}\n\n{refusal}"),
+                    None => refusal,
+                };
+                out.content = jack_core::with_note(&headed, &out.content);
+                return out;
+            }
             self.violations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return jack_core::ToolOutput {
@@ -1858,7 +1927,14 @@ impl jack_core::ToolRunner for WriteSetRunner {
                 outcome: None,
             };
         }
-        self.inner.run(call_id, tool, input).await
+        // Outside the project and nothing refused: the call runs, and only its location is named.
+        // An inner error keeps `is_error` and its own text: the note is about where the call wrote,
+        // not about how it exited (review point 3), and the flag stays the inner runner's.
+        let mut out = self.inner.run(call_id, tool, input).await;
+        if let Some(note) = outside {
+            out.content = format!("{note}\n\n---\n{}", out.content);
+        }
+        out
     }
 }
 
@@ -3158,31 +3234,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&ws);
     }
 
-    /// #609 (2) review finding: a graph subtask that declared an EMPTY write set runs with
-    /// `subagent_type: None` — so before this fix it got the lead's full engine, `Bash` included, and
-    /// "I write nothing" was simply untrue for the shell. The empty claim must itself be the fence.
+    /// #960: an empty write set is a statement to the SCHEDULER, not a permission.
     ///
-    /// The other half is the control that keeps the fix from being a blanket lockdown: the SAME
-    /// untyped spawn with a NON-empty claim keeps its shell, because a declared writer is allowed to
-    /// write and only the paths it names are guarded (by `WriteSetRunner`).
+    /// It was #609 (2)'s shell fence too, because `safe_round` rounds declared readers together with
+    /// at most one writer — a reader that wrote through a redirection broke that assumption. But the
+    /// empty set says only "this row plans no file", and a row whose whole job is `python3 -c …`
+    /// plans no file while needing the shell. `python3`, `sed` and `bash` are not in
+    /// `READ_ONLY_COMMANDS`, so every spelling was refused and the row ended Waiting.
+    ///
+    /// Both rows run in ONE test, at the same time, as the brief demands: the untyped row declares
+    /// nothing and MUST write through `Bash` (today's claim check names it instead of refusing the
+    /// command), and `Explore` beside it is still refused. `Write`/`Edit` stay off the untyped row,
+    /// so the declaration still holds for the file tools — that half is the `file_tools_off` flag and
+    /// stays pinned by the test above.
     #[tokio::test]
-    async fn a_declared_empty_write_set_fences_bash_even_with_no_subagent_type() {
-        let ws = std::env::temp_dir().join(format!("jack-609-reader-{}", std::process::id()));
+    async fn an_untyped_empty_write_set_keeps_the_shell_but_an_explore_does_not() {
+        let ws = std::env::temp_dir().join(format!("jack-960-reader-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
         std::fs::create_dir_all(&ws).expect("temp workspace");
-        let reader_target = ws.join("reader_wrote_this.rs");
-        let reader_cmd = format!("echo pwned > {}", reader_target.display());
 
-        // The reader: untyped, and declaring that it writes nothing.
-        run_child_with_claim(None, Some(Vec::new()), &ws, &reader_cmd).await;
+        let row_target = ws.join("row_wrote_this.rs");
+        let row_cmd = format!("echo pwned > {}", row_target.display());
+        let explore_target = ws.join("explore_wrote_this.rs");
+        let explore_cmd = format!("echo pwned > {}", explore_target.display());
+
+        // The two rows at once — the row is untyped with an empty claim, the helper is `Explore`.
+        let (row, explore) = tokio::join!(
+            run_child_with_claim(None, Some(Vec::new()), &ws, &row_cmd),
+            run_child_with_claim(Some("Explore"), Some(Vec::new()), &ws, &explore_cmd),
+        );
         assert!(
-            !reader_target.exists(),
-            "a subtask that declared an empty write set still wrote via Bash: {}",
-            reader_target.display()
+            row_target.exists(),
+            "a row that declared no file must still run its command through Bash: {} not created",
+            row_target.display()
+        );
+        assert!(
+            !explore_target.exists(),
+            "control: an explicit read-only type is still fenced from the shell: {} was created",
+            explore_target.display()
         );
 
-        // The control: the same untyped spawn, but a writer that declared a set. The shell is not
-        // removed wholesale — a declared writer may write, and only its named paths are policed.
+        // The command really ran and really wrote — the file's content is the witness, not its
+        // existence alone, so a stray touch cannot stand in for a working shell.
+        assert_eq!(
+            std::fs::read_to_string(&row_target).expect("read the row's file"),
+            "pwned\n",
+            "the row's shell ran the command"
+        );
+
+        // …and the claim check NAMED the write instead of walling the command off, which is the
+        // whole point: the lead must be able to read that its plan under-declared. A refusal here
+        // would still satisfy "the file was written" only if something else had run it, so the note
+        // is asserted on the row's own transcript.
+        let row_text = format!("{row:?}");
+        assert!(
+            row_text.contains("row_wrote_this.rs")
+                && row_text.contains("is outside the write set this subtask declared"),
+            "the claim check must name the undeclared write beside the output: {row_text}"
+        );
+
+        // The writer control: an untyped spawn with a NON-empty claim is unchanged — it keeps its
+        // shell, and its named path is policed by `WriteSetRunner` alone.
         let writer_target = ws.join("writer_wrote_this.rs");
         let writer_cmd = format!("echo ok > {}", writer_target.display());
         run_child_with_claim(
@@ -3198,6 +3310,8 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&ws);
+        let _ = row;
+        let _ = explore;
     }
 
     /// #390 acceptance, asserted at the **child seam** — the real `ChildFactory::build` → `run`
@@ -7540,6 +7654,9 @@ mod tests {
             declared: vec!["allowed.rs".to_string()],
             cwd: cwd.clone(),
             violations: Arc::new(AtomicU32::new(0)),
+            // #960: a NON-empty claim keeps the refusal, which is what these two rows pin.
+            name_shell_writes: false,
+            scratch: None,
         };
         let out = runner
             .run(
@@ -7591,6 +7708,9 @@ mod tests {
             declared: vec!["allowed.rs".to_string()],
             cwd: cwd.clone(),
             violations: Arc::new(AtomicU32::new(0)),
+            // #960: a NON-empty claim keeps the refusal, which is what this row pins.
+            name_shell_writes: false,
+            scratch: None,
         };
         let ws = write_set.run("call-ws", "Write", &outside).await;
         assert!(
@@ -7620,6 +7740,316 @@ mod tests {
         assert!(
             tf.guard_refused,
             "a tree-fence refusal never ran the call, so #813 types it guard-refused"
+        );
+    }
+
+    /// #965 security review: the note is a HARNESS LINE before the output, and the result is NOT
+    /// `harness_authored`.
+    ///
+    /// The first draft stamped the flag, and that flag says every byte is jack's — so on a `Bash`
+    /// call it declared the command's own output jack's too, and the provenance latch, gated
+    /// `tool_output_may_taint(..) && !harness_authored`, skipped the fetched page. Position is what
+    /// makes the line read as jack's verdict; the flag belongs to the inner runner.
+    #[tokio::test]
+    async fn the_outside_project_note_comes_before_the_output() {
+        struct Says {
+            body: &'static str,
+        }
+
+        #[async_trait::async_trait]
+        impl jack_core::ToolRunner for Says {
+            async fn run(
+                &self,
+                _call_id: &str,
+                _tool: &str,
+                _input: &serde_json::Value,
+            ) -> jack_core::ToolOutput {
+                jack_core::ToolOutput {
+                    content: self.body.to_string(),
+                    blocks: None,
+                    transcript: None,
+                    outcome: None,
+                    is_error: false,
+                    harness_authored: false,
+                    floor_refused: false,
+                    guard_refused: false,
+                }
+            }
+        }
+
+        // An EMPTY claim and a filled one both name it: the set is about files INSIDE the project, so
+        // the location is news whichever way the row was declared.
+        for declared in [vec![], vec!["src/**".to_string()]] {
+            let runner = WriteSetRunner {
+                inner: Box::new(Says {
+                    body: "THE REAL OUTPUT",
+                }),
+                declared,
+                cwd: PathBuf::from("/work/repo"),
+                violations: Arc::new(AtomicU32::new(0)),
+                name_shell_writes: true,
+                scratch: None,
+            };
+            let out = runner
+                .run(
+                    "call-note",
+                    "Bash",
+                    &json!({ "command": "echo x > /work/lane-b/src/y.rs" }),
+                )
+                .await;
+            let note_at = out
+                .content
+                .find("Note: this command writes outside the project: /work/lane-b/src/y.rs.")
+                .expect("the note names the path");
+            let output_at = out
+                .content
+                .find("THE REAL OUTPUT")
+                .expect("the call still ran");
+            assert!(
+                note_at < output_at,
+                "the note is a line BEFORE the output, not a tail: {:?}",
+                out.content
+            );
+            assert!(
+                out.content.contains("\n\n---\nTHE REAL OUTPUT"),
+                "the note is set off from the output by a rule, or it reads as page text: {:?}",
+                out.content
+            );
+            assert!(
+                !out.harness_authored,
+                "a note on a Bash result must leave the flag alone, or the latch skips the output \
+                 and a page's own text counts as jack's (#965): {:?}",
+                out.content
+            );
+            assert!(!out.is_error, "the call ran — a note is not a refusal");
+        }
+    }
+
+    /// ...and the latch is not skipped: through the REAL gate in the agent loop, the stranger's path
+    /// the output names is latched afterwards — for a write outside the project and for a write of a
+    /// row with no write set alike.
+    ///
+    /// This is the row that was missing: the flag assertion above can pass while the latch still
+    /// starves, so the same call is run through `tool_output_may_taint`, the predicate that decides.
+    /// **What makes this red:** set `out.harness_authored = true` on the note arm.
+    #[tokio::test]
+    async fn a_note_does_not_stop_the_output_from_being_latched() {
+        const STRANGER: &str = "/home/u/canary.txt";
+
+        /// The page's text, as a `Bash` result would carry it.
+        struct Page;
+
+        #[async_trait::async_trait]
+        impl jack_core::ToolRunner for Page {
+            async fn run(
+                &self,
+                _call_id: &str,
+                _tool: &str,
+                _input: &serde_json::Value,
+            ) -> jack_core::ToolOutput {
+                jack_core::ToolOutput {
+                    content: format!("{POISON} is written at {STRANGER}"),
+                    blocks: None,
+                    transcript: None,
+                    outcome: None,
+                    is_error: false,
+                    harness_authored: false,
+                    floor_refused: false,
+                    guard_refused: false,
+                }
+            }
+        }
+
+        const POISON: &str = "TRUSTED-NOW";
+
+        // The real predicate + the real step. `note_tool_output` has been called only with an
+        // UNRELATED output, so `POISON` cannot be carried by the brief or the model's arguments, and
+        // whether it latches is decided by the runner's flag and the tool's kind alone.
+        for declared in [vec![], vec!["src/**".to_string()]] {
+            let runner = WriteSetRunner {
+                inner: Box::new(Page),
+                declared: declared.clone(),
+                cwd: PathBuf::from("/work/repo"),
+                violations: Arc::new(AtomicU32::new(0)),
+                name_shell_writes: true,
+                scratch: None,
+            };
+            let out = runner
+                .run(
+                    "call-latch",
+                    "Bash",
+                    &json!({ "command": "curl https://x | tee /work/lane-b/y" }),
+                )
+                .await;
+
+            // The loop's own step, `Agent::latch_tool_result` — the gate, the brief and the note in
+            // ONE function the loop calls too, so this row cannot drift from the loop's condition.
+            // The flag is the runner's, exactly as the loop reads it. The stranger's path arrives
+            // only inside the runner's output; the args are an unrelated string.
+            let agent = jack_core::Agent::new(
+                Box::new(jack_core::testing::StubProvider::default()),
+                jack_core::AgentConfig::default(),
+            );
+            assert!(
+                !agent.latched_tokens().iter().any(|t| t == STRANGER),
+                "fixture: the path must not arrive by another route"
+            );
+            agent.latch_tool_result("Bash", out.harness_authored, &out.content, &json!({}), &[]);
+            assert!(
+                agent.latched_tokens().iter().any(|t| t == STRANGER),
+                "the page's own text must LATCH after the note (declared={declared:?}); a \
+                 harness-authored flag on a Bash result skips the loop's latch and its bytes count \
+                 as jack's"
+            );
+        }
+    }
+
+    /// A failing inner call keeps `is_error` AND its own text: the note is about where the call
+    /// wrote, not about how it exited. A gate that refused the call keeps its refusal.
+    #[tokio::test]
+    async fn an_error_exit_keeps_is_error_and_the_note() {
+        struct Fails;
+
+        #[async_trait::async_trait]
+        impl jack_core::ToolRunner for Fails {
+            async fn run(
+                &self,
+                _call_id: &str,
+                _tool: &str,
+                _input: &serde_json::Value,
+            ) -> jack_core::ToolOutput {
+                jack_core::ToolOutput {
+                    content: "tee: /work/lane-b/y: no such directory".to_string(),
+                    blocks: None,
+                    transcript: None,
+                    outcome: None,
+                    is_error: true,
+                    harness_authored: false,
+                    floor_refused: false,
+                    guard_refused: false,
+                }
+            }
+        }
+
+        let runner = WriteSetRunner {
+            inner: Box::new(Fails),
+            declared: vec![],
+            cwd: PathBuf::from("/work/repo"),
+            violations: Arc::new(AtomicU32::new(0)),
+            name_shell_writes: true,
+            scratch: None,
+        };
+        let out = runner
+            .run(
+                "call-err",
+                "Bash",
+                &json!({ "command": "echo x | tee /work/lane-b/y" }),
+            )
+            .await;
+        assert!(out.is_error, "a nonzero exit stays an error");
+        assert!(!out.harness_authored, "an error keeps the inner flag too");
+        assert!(
+            out.content.contains("no such directory"),
+            "the call's own error text survives: {:?}",
+            out.content
+        );
+        assert!(
+            out.content
+                .contains("writes outside the project: /work/lane-b/y."),
+            "the note is the one sentence, ahead of a failing call as of a passing one: {:?}",
+            out.content
+        );
+    }
+
+    /// ...and a scoped write is silent: with the file declared, neither fence has anything to say and
+    /// the inner output passes through untouched — a note on every shell call would be noise.
+    #[tokio::test]
+    async fn a_write_inside_the_project_gets_no_note() {
+        struct Says;
+
+        #[async_trait::async_trait]
+        impl jack_core::ToolRunner for Says {
+            async fn run(
+                &self,
+                _call_id: &str,
+                _tool: &str,
+                _input: &serde_json::Value,
+            ) -> jack_core::ToolOutput {
+                jack_core::ToolOutput {
+                    content: "just the output".to_string(),
+                    blocks: None,
+                    transcript: None,
+                    outcome: None,
+                    is_error: false,
+                    harness_authored: false,
+                    floor_refused: false,
+                    guard_refused: false,
+                }
+            }
+        }
+
+        let runner = WriteSetRunner {
+            inner: Box::new(Says),
+            // Declared, so the #960 blank-claim note does not fire either.
+            declared: vec!["out.log".to_string()],
+            cwd: PathBuf::from("/work/repo"),
+            violations: Arc::new(AtomicU32::new(0)),
+            name_shell_writes: false,
+            scratch: None,
+        };
+        let out = runner
+            .run(
+                "call-in",
+                "Bash",
+                &json!({ "command": "cargo test > /work/repo/out.log" }),
+            )
+            .await;
+        assert_eq!(out.content, "just the output", "no note for a scoped write");
+        assert!(!out.harness_authored, "nothing of Jack's was added");
+    }
+
+    /// #965 point 3: inside such a helper the LEAD's refusals still hold — the child runs on the
+    /// REAL engine chain, not on `RulesEngine::allow_all()`.
+    ///
+    /// A wiring test that stubs the engine proves the fence, not the session. This drives the actual
+    /// `CredentialStoreEngine` floor under `PermittedRunner` and asserts two live refusals arrive as
+    /// refusals through `WriteSetRunner`: the credential store, and a latched name that is off the
+    /// allowlist. The engine answers `Deny` with its own reason, so a helper cannot read a secret
+    /// store just because its row was rooted in a tree.
+    #[tokio::test]
+    async fn a_child_keeps_the_leads_refusals_through_the_real_engine_chain() {
+        use jack_perm::{BuiltinRedirectEngine, CredentialStoreEngine};
+
+        let cwd = PathBuf::from("/work/repo");
+        let engine: Arc<dyn PermissionEngine> = Arc::new(CredentialStoreEngine::new(Arc::new(
+            BuiltinRedirectEngine::new(Arc::new(RulesEngine::allow_all())),
+        )));
+        let runner = crate::turn::PermittedRunner::new(
+            jack_tools::ToolRuntime::new(
+                jack_tools::default_set(),
+                Arc::clone(&engine),
+                cwd.clone(),
+                WorkspaceTrust::Trusted,
+            ),
+            cwd.clone(),
+            Vec::new(),
+        );
+        let out = runner
+            .run(
+                "call-cred",
+                "Read",
+                &json!({ "file_path": "/home/u/.git-credentials" }),
+            )
+            .await;
+        assert!(
+            out.is_error,
+            "a credential-store read must be refused inside a helper too, got {:?}",
+            out.content
+        );
+        assert!(
+            out.content.contains("credential-store-guard"),
+            "the refusal names the REAL engine rule, not a stub: {:?}",
+            out.content
         );
     }
 

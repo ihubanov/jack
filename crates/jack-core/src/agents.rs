@@ -1054,9 +1054,16 @@ pub fn write_set_violation(
     // leaves unbound.
     //
     // A path outside `cwd` is also allowed here, which is a deliberate difference from the
-    // structured tools: "which tree" is `TreeFenceRunner`'s question and `Bash` has always been
-    // outside it, so `cargo test > /tmp/out.log` must keep working. The write SET is about which
-    // files inside the project two workers may share, and only those are compared.
+    // structured tools: `cargo test > /tmp/out.log` must keep working, and the write SET is about
+    // which files inside the project two workers may share.
+    //
+    // #965 H1: the old comment justified that skip with "‘which tree’ is `TreeFenceRunner`'s
+    // question" — and that was wrong, because `TreeFenceRunner` never sees shell at all
+    // (`outside_tree_violation` goes through `write_target_path`, which answers `None` for any name
+    // outside `WRITE_TOOL_NAMES`). So an absolute target outside the tree was neither refused nor
+    // named, and it is the exact path that produced #743: a write landing in a sibling lane's
+    // checkout. It stays ALLOWED — this is a location, not a permission — but
+    // [`outside_project_writes`] now NAMES it, so the row's result carries the warning.
     if crate::read_budget::is_shell_tool(tool) {
         if !crate::read_budget::has_shell_write(tool, input)
             && crate::read_budget::is_read_only_call(tool, input)
@@ -1100,8 +1107,147 @@ pub fn write_set_violation(
     None
 }
 
-/// Whether one written path is inside the set `declared` — the rule both the structured tools and
-/// (through [`write_set_violation`]) the shell share, so the two cannot disagree.
+/// #965 H1: the shell writes in a call whose target lies OUTSIDE the subtask's project root — a
+/// note, never a refusal.
+///
+/// [`write_set_violation`] `continue`s past such a target, because the write set is about files
+/// inside the project and `cargo test > /tmp/out.log` has always been free. But "outside the tree"
+/// on `Bash` was believed to be `TreeFenceRunner`'s question, and it is not one: that runner goes
+/// through [`write_target_path`], which answers `None` for every name outside `WRITE_TOOL_NAMES`, so
+/// a shell write into a SIBLING lane's checkout passed with a clean result — the #743 collision.
+///
+/// So the location is named instead. The caller decides how it reads (a harness line ahead of the
+/// output); `/dev/null` and the child's own scratch are not news and are left out — the scratch is
+/// resolved beside or inside the child's root and a scoped write there is the normal case.
+/// Collapse `.` and `..` lexically, so `cwd.join("../lane-b/y.rs")` compares as the sibling it is.
+/// [`std::path::Path::starts_with`] goes component by component and would otherwise accept
+/// `/work/repo/../lane-b` as being below `/work/repo`. No filesystem access: `lane-b` need not exist.
+fn lexically_collapsed(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// #965 H1: the paths a shell call writes that fall OUTSIDE the child's project root, so the caller
+/// can name the location — `TreeFenceRunner` never judges a shell name.
+///
+/// [`write_set_violation`] `continue`s past such a target, because the write set is about files
+/// inside the project and `cargo test > /tmp/out.log` has always been free. But "outside the tree"
+/// on `Bash` was believed to be `TreeFenceRunner`'s question, and it is not one: that runner goes
+/// through [`write_target_path`], which answers `None` for every name outside `WRITE_TOOL_NAMES`, so
+/// a shell write into a SIBLING lane's checkout passed with a clean result — the #743 collision.
+///
+/// So the location is named instead. The caller decides how it reads (a harness line ahead of the
+/// output); `/dev/null` and the child's own scratch are not news and are left out — the scratch is
+/// resolved beside or inside the child's root and a scoped write there is the normal case.
+///
+/// Collapse `.` and `..` lexically, so `cwd.join("../lane-b/y.rs")` compares as the sibling it is.
+/// [`std::path::Path::starts_with`] goes component by component and would otherwise accept
+/// `/work/repo/../lane-b` as being below `/work/repo`. No filesystem access: `lane-b` need not exist.
+#[must_use]
+pub fn outside_project_writes(
+    tool: &str,
+    input: &Value,
+    cwd: &std::path::Path,
+    scratch: Option<&std::path::Path>,
+) -> Vec<String> {
+    if !crate::read_budget::is_shell_tool(tool) {
+        return Vec::new();
+    }
+    let root = lexically_collapsed(cwd);
+    let scratch = scratch.map(lexically_collapsed);
+    let paths = crate::read_budget::shell_write_paths(tool, input)
+        .unwrap_or_else(|| crate::read_budget::visible_targets(tool, input));
+    let mut outside = Vec::new();
+    for raw in paths {
+        // A `$` token is a variable, not a path: its value is in no text, so its location is
+        // unknown rather than outside — the refusal arm already says so.
+        if raw.contains('$') {
+            continue;
+        }
+        let absolute = if std::path::Path::new(&raw).is_absolute() {
+            std::path::PathBuf::from(&raw)
+        } else {
+            cwd.join(&raw)
+        };
+        let absolute = lexically_collapsed(&absolute);
+        if absolute.starts_with(&root)
+            || absolute == std::path::Path::new("/dev/null")
+            || scratch.as_ref().is_some_and(|s| absolute.starts_with(s))
+        {
+            continue;
+        }
+        outside.push(raw);
+    }
+    outside
+}
+
+/// #965 security review: the ONE sentence the runner puts ahead of a result whose call wrote outside
+/// the project — `None` when the call wrote nowhere outside, so a scoped call stays silent.
+///
+/// One sentence, because the note is a line of chrome, not a second result: an earlier draft said it
+/// three times ("writes outside this project (…), which no fence reads: the write is outside the
+/// project this row is rooted in: no fence sees it").
+///
+/// The caller must NOT stamp the result `harness_authored` for this: the flag says every byte is
+/// jack's, and a note on a `Bash` call would then declare the command's own output jack's too — so
+/// the provenance latch (`Agent::note_tool_output`, gated on `harness_authored`) would skip a fetched
+/// page's text and a forged refusal sentence inside it would classify as jack's. The flag is left
+/// exactly as the inner runner set it; the position carries the meaning instead. [`with_note`] is
+/// the assembly, and [`OUTSIDE_NOTE_RULE`] is the thing that carries it.
+#[must_use]
+pub fn outside_project_note(
+    tool: &str,
+    input: &Value,
+    cwd: &std::path::Path,
+    scratch: Option<&std::path::Path>,
+) -> Option<String> {
+    let outside = outside_project_writes(tool, input, cwd, scratch);
+    if outside.is_empty() {
+        return None;
+    }
+    // A token is the command's own bytes, so a newline or a tab in it would break the line, and an
+    // unescaped one is how attacker-controlled text escapes the note's own frame.
+    let mut named: Vec<String> = outside
+        .iter()
+        .take(OUTSIDE_NOTE_PATHS)
+        .map(|raw| raw.chars().flat_map(char::escape_default).collect())
+        .collect();
+    if outside.len() > OUTSIDE_NOTE_PATHS {
+        named.push(format!("and {} more", outside.len() - OUTSIDE_NOTE_PATHS));
+    }
+    Some(format!(
+        "Note: this command writes outside the project: {}.",
+        named.join(", ")
+    ))
+}
+
+/// The rule that sets a harness line off from the output it judges, on its own line: with no field on
+/// [`crate::ToolOutput`] to park a harness line beside the payload, this is what makes the note's
+/// frame visible to the reader. Two newlines each side so it cannot be read as part of either.
+pub const OUTSIDE_NOTE_RULE: &str = "\n\n---\n";
+
+/// Put a harness line — a note or a refusal this fence wrote — ahead of the call's own output.
+#[must_use]
+pub fn with_note(line: &str, output: &str) -> String {
+    format!("{line}{OUTSIDE_NOTE_RULE}{output}")
+}
+
+/// How many paths the note names before it starts counting instead — enough to identify the write,
+/// short enough that a globby command cannot bury the output it is attached to.
+const OUTSIDE_NOTE_PATHS: usize = 5;
+
 fn write_path_violation(declared: &[String], raw: &str, cwd: &std::path::Path) -> Option<String> {
     let path = std::path::Path::new(raw);
     let absolute = if path.is_absolute() {
@@ -11556,6 +11702,104 @@ mod tests {
             ),
             None,
             "the same `cd` call is allowed once the real target is declared"
+        );
+    }
+
+    /// #965 H1: a shell write OUTSIDE the project root is NAMED (it stays allowed).
+    ///
+    /// The old code `continue`d past every target not below `cwd`, on the belief that
+    /// `TreeFenceRunner` covered the shell. It does not — it goes through `write_target_path`, which
+    /// answers `None` for a name outside `WRITE_TOOL_NAMES` — so a write into a sibling lane's
+    /// checkout passed with a clean result, which is the #743 collision. The note is not a refusal
+    /// and must not become one: /tmp and /dev/null stay free, and so does the child's own scratch.
+    #[test]
+    fn a_shell_write_outside_the_project_is_named_but_not_refused() {
+        let cwd = std::path::Path::new("/work/repo");
+        let scratch = std::path::Path::new("/work/repo/.tmp-abc");
+        let bash = |command: &str| serde_json::json!({ "command": command });
+
+        // An absolute path into a sibling checkout, and the same place spelled relatively.
+        for command in [
+            "echo x > /work/lane-b/src/y.rs",
+            "echo x > ../lane-b/src/y.rs",
+            // A subdirectory of the root itself is NOT outside: `..` collapses, not mere prefixes.
+            "echo x > /work/repo/sub/deep.rs",
+        ] {
+            let named = outside_project_writes("Bash", &bash(command), cwd, Some(scratch));
+            let expect_outside = !command.contains("/work/repo/sub/");
+            assert_eq!(
+                !named.is_empty(),
+                expect_outside,
+                "`{command}` outside={expect_outside}, named={named:?}"
+            );
+        }
+        // `/work/repo2` shares the root's prefix but is a SIBLING — component-wise, not textual.
+        let named = outside_project_writes(
+            "Bash",
+            &bash("echo x > /work/repo2/src/y.rs"),
+            cwd,
+            Some(scratch),
+        );
+        assert_eq!(
+            named,
+            vec!["/work/repo2/src/y.rs".to_string()],
+            "a prefix-sharing sibling is outside"
+        );
+
+        // The write set does not judge any of them, so the note is the only witness — proving the
+        // two halves agree that these calls are ALLOWED.
+        let declared = vec!["src/**".to_string()];
+        for command in ["echo x > /tmp/out.log", "echo x > /work/lane-b/src/y.rs"] {
+            assert_eq!(
+                write_set_violation(&declared, "Bash", &bash(command), cwd),
+                None,
+                "`{command}` is allowed — outside the project is a location, not a permission"
+            );
+        }
+    }
+
+    /// The two exclusions: /tmp is free, and the child's own scratch is scoped work.
+    #[test]
+    fn the_own_scratch_shape_and_dev_null_are_not_outside() {
+        let cwd = std::path::Path::new("/work/repo");
+        let scratch = std::path::Path::new("/work/repo/.tmp-abc");
+        for command in [
+            "echo x > /dev/null",
+            "echo x > .tmp-abc/out.txt",
+            "cargo test > .tmp-abc/log 2>&1",
+        ] {
+            let named = outside_project_writes(
+                "Bash",
+                &serde_json::json!({ "command": command }),
+                cwd,
+                Some(scratch),
+            );
+            assert!(named.is_empty(), "`{command}` is not news, got {named:?}");
+        }
+        // Without a scratch armed the same relative path is still inside the root, so it stays
+        // quiet either way — the exclusion is for an ABSOLUTE scratch, which is the shipped shape.
+        let named = outside_project_writes(
+            "Bash",
+            &serde_json::json!({ "command": "echo x > /work/repo/.tmp-abc/out.txt" }),
+            cwd,
+            Some(scratch),
+        );
+        assert!(named.is_empty(), "an absolute scratch write is scoped");
+    }
+
+    /// A non-shell tool is not this helper's business — `TreeFenceRunner` already refuses those.
+    #[test]
+    fn only_shell_calls_are_examined_here() {
+        let cwd = std::path::Path::new("/work/repo");
+        let named = outside_project_writes(
+            "Edit",
+            &serde_json::json!({ "file_path": "/work/lane-b/src/y.rs" }),
+            cwd,
+            None,
+        );
+        assert!(
+            named.is_empty(),
+            "an Edit outside the tree is the fence's question"
         );
     }
 
