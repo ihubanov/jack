@@ -685,9 +685,26 @@ struct Segment {
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     Word(String),
-    Separator,
+    Separator(SepKind),
     InRedirect,
     OutRedirect,
+}
+
+/// How one command segment is separated from the next (#876 token judge).
+///
+/// [`tokenize`] used to collapse `\n`, `;`, `|` and `&` into ONE separator, which is all the
+/// program list needed. The token judge has to walk the line with a working directory, so the kind
+/// is what tells it whether the next segment inherits that directory.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum SepKind {
+    /// `&&`, `;`, newline: the right-hand segment runs after the left one, in the same shell.
+    Sequence,
+    /// `|`: both sides run at once, in the SAME directory.
+    Pipeline,
+    /// A lone `&`: the left side is backgrounded, so what it does to the shell is unknown.
+    Background,
+    /// `||`: the right side may run with the left side's directory change never applied.
+    Alternative,
 }
 
 /// The program basename of every command segment `command` runs, each shell's inline script and
@@ -781,9 +798,31 @@ fn tokenize(command: &str) -> Vec<Token> {
                 }
             }
             ' ' | '\t' | '\r' => flush(&mut tokens, &mut word, &mut have_word),
-            '\n' | ';' | '|' | '&' => {
+            '\n' | ';' => {
                 flush(&mut tokens, &mut word, &mut have_word);
-                tokens.push(Token::Separator);
+                tokens.push(Token::Separator(SepKind::Sequence));
+            }
+            '|' => {
+                flush(&mut tokens, &mut word, &mut have_word);
+                // `||` is an alternative; a single `|` is a pipeline. Either way the `|` is consumed.
+                let kind = if chars.peek() == Some(&'|') {
+                    chars.next();
+                    SepKind::Alternative
+                } else {
+                    SepKind::Pipeline
+                };
+                tokens.push(Token::Separator(kind));
+            }
+            '&' => {
+                flush(&mut tokens, &mut word, &mut have_word);
+                // `&&` sequences; a lone `&` backgrounds the left side.
+                let kind = if chars.peek() == Some(&'&') {
+                    chars.next();
+                    SepKind::Sequence
+                } else {
+                    SepKind::Background
+                };
+                tokens.push(Token::Separator(kind));
             }
             '<' => {
                 strip_fd_number(&mut word, &mut have_word);
@@ -841,7 +880,7 @@ fn segments(tokens: &[Token]) -> Vec<Segment> {
     while i < tokens.len() {
         match &tokens[i] {
             Token::Word(word) => current.words.push(word.clone()),
-            Token::Separator => {
+            Token::Separator(_) => {
                 if !current.words.is_empty() || !current.output_redirects.is_empty() {
                     result.push(std::mem::take(&mut current));
                 }
@@ -1279,7 +1318,8 @@ pub(crate) fn ssh_remote_ranges(command: &str) -> Vec<std::ops::Range<usize>> {
         return Vec::new();
     }
     let mut ranges = Vec::new();
-    for segment in span_segments(command) {
+    let (segments, _) = span_segments(command);
+    for segment in segments {
         let words: Vec<String> = segment.words.iter().map(|word| word.text.clone()).collect();
         let Some(index) = command_index(&words) else {
             continue;
@@ -1313,6 +1353,71 @@ struct SpanSegment {
     words: Vec<WordSpan>,
     /// The word now being read is a redirect target and takes its `local` flag.
     pending_local: bool,
+    /// How this segment is separated from the one before it (#876 token judge).
+    sep: Option<SepKind>,
+}
+
+/// One word of a shell line as the token judge sees it (#876): the literal text after quote
+/// removal, and whether it carries an expansion the local shell performs.
+pub(crate) struct JudgeWord {
+    pub(crate) text: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    /// The word carries a `$`/`` ` `` OUTSIDE single quotes, so its value is not literal.
+    pub(crate) expanded: bool,
+    /// The word is a redirect target (`< x`, `> x`, `&> x`), never a command operand.
+    pub(crate) redirect: bool,
+}
+
+/// One command segment as the token judge sees it.
+pub(crate) struct JudgeSegment {
+    pub(crate) words: Vec<JudgeWord>,
+    /// How this segment was separated from the previous one; `None` for the first.
+    pub(crate) sep: Option<SepKind>,
+}
+
+/// Split `command` for the token judge (#876): segments in line order, each with its separator and
+/// its words as literals.
+///
+/// This is [`span_segments`] plus the one fact the judge needs and no other caller does — the
+/// separator KIND. `None` means the judge cannot answer and the caller keeps main's rule.
+///
+/// A line carrying a heredoc answers `None`, for two reasons. The body is lifted out before
+/// splitting, so the offsets would no longer line up with the raw line the caller tokenises; and
+/// the `<<EOF` is consumed with the body, so the judge never sees a delimiter as an operand at all.
+/// Marking the last surviving word as the delimiter was wrong — in `cat <<EOF | tee out.txt` that
+/// word is `out.txt`, a real operand — and no field is needed once heredocs are not judged.
+/// So is an UNTERMINATED heredoc: its body has no knowable end (`$((1<<3))` reads `3))` as a
+/// delimiter) and the same fallback keeps every line after it from being eaten.
+/// An unterminated QUOTE also answers `None`, as [`span_segments`] does.
+pub(crate) fn judge_segments(command: &str) -> Option<Vec<JudgeSegment>> {
+    let (kept, heredocs, unterminated) = split_heredocs(command);
+    if unterminated || !heredocs.is_empty() {
+        return None;
+    }
+    let (spans, complete) = span_segments(&kept);
+    if !complete {
+        return None;
+    }
+    Some(
+        spans
+            .into_iter()
+            .map(|span| JudgeSegment {
+                words: span
+                    .words
+                    .into_iter()
+                    .map(|word| JudgeWord {
+                        text: word.text,
+                        start: word.start,
+                        end: word.end,
+                        expanded: word.local_expansion,
+                        redirect: word.local,
+                    })
+                    .collect(),
+                sep: span.sep,
+            })
+            .collect(),
+    )
 }
 
 /// Split `command` into segments of [`WordSpan`]s.
@@ -1321,7 +1426,7 @@ struct SpanSegment {
 /// byte offsets, because the ranges must agree with the caller's tokens word for word and neither
 /// [`Token`] nor [`Segment`] carries a position. [`tokenize`] itself is left alone: every other
 /// caller wants the words only.
-fn span_segments(command: &str) -> Vec<SpanSegment> {
+fn span_segments(command: &str) -> (Vec<SpanSegment>, bool) {
     let mut segments: Vec<SpanSegment> = Vec::new();
     let mut current = SpanSegment::default();
     let mut word = String::new();
@@ -1365,7 +1470,13 @@ fn span_segments(command: &str) -> Vec<SpanSegment> {
             '\\' => {
                 start.get_or_insert(index);
                 if let Some((next_index, next)) = chars.next() {
-                    word.push(next);
+                    // `\` before a newline is a LINE CONTINUATION: the shell joins the two halves
+                    // into one word (`c\<newline>d /home/u` is `cd /home/u`), so the newline is
+                    // consumed and NOT put in the word. Pushed, `cd` broke into `c\` and `d`, the
+                    // command word was never seen, and the `cd` went unjudged.
+                    if next != '\n' {
+                        word.push(next);
+                    }
                     end = next_index + next.len_utf8();
                 }
             }
@@ -1378,7 +1489,7 @@ fn span_segments(command: &str) -> Vec<SpanSegment> {
                     &mut local_expansion,
                 );
             }
-            '\n' | ';' | '|' | '&' => {
+            '\n' | ';' | '|' => {
                 flush_span(
                     &mut current,
                     &mut word,
@@ -1388,6 +1499,57 @@ fn span_segments(command: &str) -> Vec<SpanSegment> {
                 );
                 if !current.words.is_empty() {
                     segments.push(std::mem::take(&mut current));
+                    // #876: the kind is attached to the segment it introduces, which is the fresh
+                    // `current` — so it is written once and never carried across iterations.
+                    current.sep = Some(match c {
+                        '\n' | ';' => SepKind::Sequence,
+                        _ => {
+                            if chars.peek().map(|(_, c)| *c) == Some('|') {
+                                chars.next();
+                                SepKind::Alternative
+                            } else {
+                                SepKind::Pipeline
+                            }
+                        }
+                    });
+                    current.pending_local = false;
+                }
+            }
+            '&' => {
+                flush_span(
+                    &mut current,
+                    &mut word,
+                    &mut start,
+                    end,
+                    &mut local_expansion,
+                );
+                // #876: an `&` belonging to a REDIRECT is not a separator. `&>f` and `&>>f` send
+                // both streams to a LOCAL file, so the word after them is a redirect target and
+                // the segment carries on — taken as a lone `&` it read as a BACKGROUND on the spot
+                // and split the command in the middle of the operator.
+                if chars.peek().map(|(_, c)| *c) == Some('>') {
+                    chars.next();
+                    if chars.peek().map(|(_, c)| *c) == Some('>') {
+                        chars.next();
+                    }
+                    // #623/#876: zsh's clobber spellings take the same suffix as the plain
+                    // redirects above — `&>!` and `&>|` are operators too, and the `!` left
+                    // standing reads as a word.
+                    if matches!(chars.peek().map(|(_, c)| *c), Some('!') | Some('|')) {
+                        chars.next();
+                    }
+                    current.pending_local = true;
+                    continue;
+                }
+                if !current.words.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                    current.sep = Some(if chars.peek().map(|(_, c)| *c) == Some('&') {
+                        chars.next();
+                        SepKind::Sequence
+                    } else {
+                        SepKind::Background
+                    });
+                    current.pending_local = false;
                 }
             }
             '<' => {
@@ -1417,6 +1579,29 @@ fn span_segments(command: &str) -> Vec<SpanSegment> {
                 if matches!(chars.peek().map(|(_, c)| *c), Some('!') | Some('|')) {
                     chars.next();
                 }
+                // #876: descriptor duplication — `2>&1`, `>&2`, `2>&-`. The `&` here belongs to
+                // the redirect, so the segment must NOT end on it; the target (`1`, `2`) is a file
+                // descriptor and not a word either. Without this, `grep x f 2>&1 | tail` split at
+                // the `&` into a BACKGROUND segment and the judge refused the line for a
+                // background the shell never had.
+                if chars.peek().map(|(_, c)| *c) == Some('&') {
+                    chars.next();
+                    while chars
+                        .peek()
+                        .is_some_and(|(_, c)| c.is_ascii_alphanumeric() || *c == '-')
+                    {
+                        chars.next();
+                    }
+                    // #623/#876: zsh spells the clobber form of this operator `&>!` (and `>&!`), so
+                    // the suffix belongs to the operator and the target that follows is still a
+                    // LOCAL file. Left standing, the `!` became a word of its own and the target was
+                    // judged remote.
+                    if matches!(chars.peek().map(|(_, c)| *c), Some('!') | Some('|')) {
+                        chars.next();
+                    }
+                    current.pending_local = true;
+                    continue;
+                }
                 current.pending_local = true;
             }
             _ => {
@@ -1436,7 +1621,13 @@ fn span_segments(command: &str) -> Vec<SpanSegment> {
     if !current.words.is_empty() {
         segments.push(current);
     }
-    segments
+    // An unterminated quote means the split is untrustworthy, so the caller that needs the words as
+    // OPERANDS is told; the caller that only needs the remote RANGES still takes what was split. The
+    // second value carries that fact rather than the whole `Option`: a truncated line (a census row
+    // ending `…`) used to lose `span_segments` entirely, and with it EVERY remote range, so the whole
+    // remote payload was judged as local paths — the #876 regression.
+    let complete = quote.is_none();
+    (segments, complete)
 }
 
 fn flush_span(
@@ -2061,6 +2252,73 @@ mod tests {
         assert_allowed("cat <<'EOF' > /tmp/x\nbody\nEOF\nssh build.example");
         assert_allowed("cat <<'EOF' > /tmp/x\nbody\nEOF\nls -l /tmp");
         assert_allowed("cat <<'EOF' > /tmp/x\nbody\nEOF\necho done");
+    }
+
+    /// **#876 point 1: an `&` belonging to a REDIRECT is not a separator.**
+    ///
+    /// `2>&1`, `>&2`, `2>&-` and `&>f` each carry an `&` the shell does not split on. Read as a
+    /// lone `&` it becomes a BACKGROUND, which cuts the command in the middle and then refuses the
+    /// right side for a background the line never had — the brief's own example is
+    /// `grep x f 2>&1 | tail`. Rows pin the SEGMENT COUNT and the separator, so a regression shows
+    /// up as a wrong split rather than as a missing word somewhere.
+    #[test]
+    fn a_redirect_ampersand_is_not_a_separator() {
+        // The row the brief names. Two segments, and the second is a PIPE, not a background.
+        let segments = judge_segments("grep x f 2>&1 | tail").unwrap();
+        assert_eq!(segments.len(), 2, "`2>&1` must not split the command");
+        assert_eq!(
+            segments[1].sep,
+            Some(SepKind::Pipeline),
+            "the `|` after `2>&1` is the only separator"
+        );
+
+        // Both `stderr` spellings, including the close-fd one.
+        for command in ["grep x f >&2", "grep x f 2>&-"] {
+            let segments = judge_segments(command).unwrap();
+            assert_eq!(segments.len(), 1, "{command:?} must stay ONE segment");
+        }
+
+        // `&>f` / `&>>f` send BOTH streams to a local file: the target is a redirect, never a
+        // command word, and the command carries on after it.
+        for command in ["build &>out.txt", "build &>>out.txt"] {
+            let segments = judge_segments(command).unwrap();
+            assert_eq!(segments.len(), 1, "{command:?} must stay ONE segment");
+            let target = segments[0].words.last().unwrap();
+            assert_eq!(target.text, "out.txt");
+            assert!(target.redirect, "the `&>` target must be a redirect target");
+        }
+
+        // …while a REAL background is still a background, so the rule did not swallow it.
+        let segments = judge_segments("sleep 5 & echo done").unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1].sep, Some(SepKind::Background));
+    }
+
+    /// **#876 point 2: a heredoc line is not judged, and its delimiter is never an operand.**
+    ///
+    /// `<<EOF` is consumed with the body, so no surviving word IS the delimiter — marking the last
+    /// one was wrong, and in `cat <<EOF | tee out.txt` the last word is `out.txt`, a real operand.
+    /// A heredoc line answers `None` instead, which also keeps body lines from being read as
+    /// commands and keeps the reported offsets on the raw line the caller tokenises.
+    #[test]
+    fn a_heredoc_line_is_not_judged_and_keeps_no_delimiter_word() {
+        for command in [
+            "cat <<EOF | tee out.txt\nbody\nEOF",
+            "cat <<'EOF' | tee out.txt\nbody\nEOF",
+            "cat <<-\"EOF\" | tee out.txt\n\tbody\n\tEOF",
+            // A heredoc with no pipe after it, where `out.txt` is only the redirect target.
+            "cat <<EOF > out.txt\nbody\nEOF",
+        ] {
+            assert!(
+                judge_segments(command).is_none(),
+                "{command:?} carries a heredoc, so the judge must stand down"
+            );
+        }
+        // An UNTERMINATED heredoc is the same answer: `$((1<<3))` reads `3))` as a delimiter, so
+        // its body has no knowable end and the line falls back rather than eating what follows.
+        assert!(judge_segments("echo $((1<<3))").is_none());
+        // The control: the same command WITHOUT a heredoc is judged.
+        assert!(judge_segments("cat > out.txt").is_some());
     }
 
     /// Data-vs-command is about POSITION: every execution position must keep being judged.
