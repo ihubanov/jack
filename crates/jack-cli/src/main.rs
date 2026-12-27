@@ -2048,6 +2048,7 @@ async fn run(mut cli: Cli) -> ExitCode {
                 parent_start.as_deref(),
                 unit.as_deref(),
                 *node_pid,
+                sage_node::WATCH_ORPHAN_GRACE,
             ),
             SageCommand::Join { name } => match sage::SageSurface::join(name.as_deref()) {
                 Ok(lines) => {

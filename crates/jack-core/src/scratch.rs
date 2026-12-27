@@ -94,6 +94,15 @@ const UNKNOWN_UID: &str = "unknown";
 /// this file (and falls back to the leaf name for trees written before #777).
 pub const OWNER_FILE: &str = "owner";
 
+/// The file, beside a managed node's record, naming the process that watches it (#923).
+///
+/// A managed node outlives the Jack that started it, and the only thing that ends it when nobody
+/// comes back is a watcher. A watcher is spawned by a START, so a node whose watcher died had none
+/// at all until the next start — a session that merely ATTACHED never replaced it. This record is
+/// what lets such an attach see the gap: same fields, same read-back and the same identity rule as
+/// [`OWNER_FILE`], beside the node record rather than in a session leaf.
+pub const WATCHER_FILE: &str = "watcher";
+
 /// The `s` segment the shortened layout hangs every session leaf under.
 const SESSIONS_SEGMENT: &str = "s";
 
@@ -379,6 +388,16 @@ impl Owner {
         current_namespace().is_some_and(|ours| ours == written)
     }
 
+    /// The probing form of [`Self::process_is_the_owner`]: that same process, **read from here**.
+    ///
+    /// #923: identity and namespace are two halves of one question, and a caller that asks only the
+    /// first half can be answered by a stranger in another namespace. Use this where the record is
+    /// read by a process that did not write it.
+    #[must_use]
+    pub fn process_is_that_process(&self) -> bool {
+        self.process_is_the_owner() && self.namespace_agrees()
+    }
+
     /// Whether the process this record names is still that same process.
     ///
     /// A pid alone is not enough: pids are reused, and the record outlives a reboot. Both halves
@@ -443,6 +462,108 @@ pub fn write_owner(dir: &Path, session: &str) {
         body.push_str(&format!("ns={ns}\n"));
     }
     let _ = std::fs::write(dir.join(OWNER_FILE), body);
+}
+
+/// Write the [`WATCHER_FILE`] record naming `pid` as the watcher of `dir`'s node (#923).
+///
+/// The same fields, the same best-effort rule and the same reasoning as [`write_owner`]: a record
+/// that cannot be written costs the next attacher only the evidence that a watcher lives, and it
+/// then starts one, which is the safe direction. `pid` is passed rather than taken from
+/// [`process_identity`] because the spawner writes this the moment the watcher is forked — from
+/// there the watcher's own pid is the child handle's, and its start time is read the same way.
+/// The session field carries a marker rather than a session id: a watcher belongs to no session,
+/// and `gc` must not read it as one.
+pub fn write_watcher(dir: &Path, pid: u32) {
+    let mut body = String::from("sage-watch\n");
+    body.push_str(&format!("pid={pid}\n"));
+    if let Some(started) = process_start_time(pid) {
+        body.push_str(&format!("start={started}\n"));
+    }
+    if let Some(ns) = current_namespace() {
+        body.push_str(&format!("ns={ns}\n"));
+    }
+    // #959 review: written to a temporary and renamed, because an attach may read this the moment
+    // it appears — a half-written record would read as a watcher with no pid, so a second one
+    // would be started. The rename is the atomicity; the temporary is this process's own name so
+    // two writers never share it.
+    let temporary = dir.join(format!("{WATCHER_FILE}.{pid}.tmp"));
+    if std::fs::write(&temporary, body).is_ok() {
+        let _ = std::fs::rename(&temporary, dir.join(WATCHER_FILE));
+    }
+}
+
+/// Clear the [`WATCHER_FILE`] record, but only while it still names `pid` (#959 review).
+///
+/// Removing whatever record is there loses a NEWER watcher's: after a node restart the new watcher
+/// has written its record, and the old one leaving then deletes it, so the next attach finds none
+/// and starts a second. Only the writer clears its own.
+pub fn clear_watcher(dir: &Path, pid: u32) {
+    let names_this_process = read_watcher(dir).is_some_and(|record| record.pid == Some(pid));
+    if names_this_process {
+        let _ = std::fs::remove_file(dir.join(WATCHER_FILE));
+    }
+}
+
+/// Does the watcher this record names still live, **as itself, here** (#923)?
+///
+/// Three questions, and all three are needed:
+///
+/// * the pid exists with the recorded start time ([`Owner::process_is_owner`]'s rule);
+/// * it was written in this pid namespace, so the number names that process *from here*;
+/// * its command line really is `sage watch` for `home` — otherwise a pid that was reused by a
+///   matching-starttime stranger would read as a watcher forever.
+///
+/// Anything unreadable is `false`, i.e. "no watcher" — the answer that costs one extra watcher
+/// rather than leaving a node unguarded.
+#[must_use]
+pub fn watcher_is_live(dir: &Path, home: &Path) -> bool {
+    let Some(owner) = read_watcher(dir) else {
+        return false;
+    };
+    let Some(pid) = owner.pid else { return false };
+    if !owner.process_is_that_process() {
+        return false;
+    }
+    command_line_matches(pid, home)
+}
+
+/// The watcher record, if there is one.
+#[must_use]
+pub fn read_watcher(dir: &Path) -> Option<Owner> {
+    std::fs::read_to_string(dir.join(WATCHER_FILE))
+        .ok()
+        .map(|raw| Owner::parse(&raw))
+}
+
+/// Is `pid`'s command line `sage watch` **for `home`**?
+///
+/// Both halves matter: `watch` alone would accept a watcher of another node in another home, and
+/// the home alone would accept any process merely mentioning the path. The two verbs must be
+/// ADJACENT, which a real spawn always satisfies (`<jack> sage watch --home <home>`) and so does a
+/// stand-in script (`/bin/sh <script> sage watch …`, where the interpreter shifts them one slot).
+/// The binary is not matched by name: under test it is the test binary, and in a build it is
+/// whatever path the install chose.
+#[must_use]
+fn command_line_matches(pid: u32, home: &Path) -> bool {
+    let argv = read_argv(pid);
+    let home = home.to_string_lossy();
+    let verbs = argv
+        .windows(2)
+        .any(|pair| pair[0] == "sage" && pair[1] == "watch");
+    verbs && argv.iter().any(|a| *a == *home)
+}
+
+/// A process's argv, or an empty vector when `/proc` will not answer.
+#[must_use]
+fn read_argv(pid: u32) -> Vec<String> {
+    let raw = match std::fs::read(format!("/proc/{pid}/cmdline")) {
+        Ok(raw) => raw,
+        Err(_) => return Vec::new(),
+    };
+    raw.split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect()
 }
 
 /// Make this session's own scratch directory again when it is gone, and rewrite its record.
@@ -1449,6 +1570,195 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("the test's temp root");
         root
+    }
+
+    // ---- #923: is the watcher a record names actually a watcher, here? ----
+
+    /// Spawn a stand-in with a chosen argv tail, so a row can control what `/proc/<pid>/cmdline`
+    /// says. `sh -c 'sleep 30' sage watch --home <home>` is the shape `spawn_watchdog` produces,
+    /// with the interpreter in slot 0 exactly as a script-run watcher has it.
+    ///
+    /// The body is `sleep 30 && true` rather than a bare `sleep 30` because the shell execs a
+    /// lone command in place of itself, which replaces the very argv this row is about.
+    fn stand_in(args: &[&str]) -> std::process::Child {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg("sleep 30 && true");
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn().expect("spawn the stand-in")
+    }
+
+    /// The whole rule, and every arm of it: a record is believed only when the process still is
+    /// that process, in this namespace, AND its command line really is `sage watch` for OUR home.
+    ///
+    /// Each refusal is what makes the answer useful: without the command-line half a reused pid
+    /// reads as a watcher forever and nothing is ever repaired; without the home half a watcher of
+    /// another node stops the repair; without the start time a recycled pid counts as alive.
+    #[cfg(unix)]
+    #[test]
+    fn a_watcher_is_live_only_when_it_is_one_for_this_home() {
+        let root = scratch_root("923-live");
+        let home = root.join("mine");
+        let other = root.join("elsewhere");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&other).expect("other home");
+
+        // No record at all: no watcher.
+        assert!(
+            !watcher_is_live(&home, &home),
+            "a missing record must read as no watcher"
+        );
+
+        // The positive arm: a live stand-in whose argv IS `sage watch --home <home>`.
+        let home_s = home.to_string_lossy().into_owned();
+        let mut mine = stand_in(&["sage", "watch", "--home", &home_s]);
+        let mine_pid = mine.id();
+        write_watcher(&home, mine_pid);
+        assert!(
+            watcher_is_live(&home, &home),
+            "a live `sage watch` for this home is the watcher of it"
+        );
+
+        // ... but not for a DIFFERENT home, even though the pid is alive and the record agrees.
+        assert!(
+            !watcher_is_live(&home, &other),
+            "a watcher of another home does not guard this one"
+        );
+
+        // A record whose process is gone is no watcher.
+        let mut dead = stand_in(&["sage", "watch", "--home", &home_s]);
+        let dead_pid = dead.id();
+        write_watcher(&home, dead_pid);
+        let _ = dead.kill();
+        let _ = dead.wait();
+        assert!(
+            !watcher_is_live(&home, &home),
+            "the recorded process is gone, so nothing guards the node"
+        );
+
+        // A record naming a LIVE process that is not a watcher at all: the pid was reused.
+        let mut stranger = stand_in(&["something", "else"]);
+        write_watcher(&home, stranger.id());
+        assert!(
+            !watcher_is_live(&home, &home),
+            "a live pid whose argv is not `sage watch` for this home is a recycled pid (#923: \
+             otherwise a stranger reads as a watcher forever and the gap is never repaired)"
+        );
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+
+        // The record's own pid wins over the caller's: a stale pid in the record is asked about,
+        // not the pid of whoever happens to be asking.
+        write_watcher(&home, 999_999_999);
+        assert!(
+            !watcher_is_live(&home, &home),
+            "an impossible pid in the record reads as no watcher"
+        );
+
+        let _ = mine.kill();
+        let _ = mine.wait();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The record carries the WATCHER's pid, its start time and this namespace — that is what makes
+    /// it checkable, and it is written even when nothing else about the node is known.
+    #[cfg(unix)]
+    #[test]
+    fn the_watcher_record_names_that_pid_with_its_identity() {
+        let root = scratch_root("923-record");
+        let mut stand = stand_in(&["sage", "watch"]);
+        write_watcher(&root, stand.id());
+
+        let record = read_watcher(&root).expect("the record is readable");
+        assert_eq!(record.pid, Some(stand.id()), "the pid is the one named");
+        assert!(
+            record.started.is_some(),
+            "a start time must be recorded, or a recycled pid reads as alive"
+        );
+        assert_eq!(
+            record.ns,
+            current_namespace(),
+            "the namespace is this one, so the number means something here"
+        );
+        assert_ne!(record.session, SESSION, "a watcher is no session");
+
+        // Clearing it is what says no watcher lives any more.
+        clear_watcher(&root, stand.id());
+        assert!(read_watcher(&root).is_none(), "cleared means gone");
+        assert!(!watcher_is_live(&root, &root));
+
+        let _ = stand.kill();
+        let _ = stand.wait();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #959 review (2): clearing a record touches it only when it names THIS process.
+    ///
+    /// `clear_watcher` used to remove whatever record was there. After a node restart the NEW
+    /// watcher has already written its record, then the OLD one sees `own_node_gone` and deletes
+    /// it: the next attach finds none and starts a second watcher. Only the writer may clear.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_naming_another_process_is_not_cleared_by_this_one() {
+        let root = scratch_root("959-clear");
+        let mut stranger = stand_in(&["sage", "watch"]);
+        let mine = std::process::id();
+        write_watcher(&root, stranger.id());
+
+        // The stranger's record is there; this process clears what it thinks is its own.
+        clear_watcher(&root, mine);
+        let record = read_watcher(&root).expect("another process's record must survive");
+        assert_eq!(
+            record.pid,
+            Some(stranger.id()),
+            "the record still names the watcher that wrote it, so the next attach is not told \
+             none lives (#959)"
+        );
+
+        // Clearing as the process it names does remove it.
+        clear_watcher(&root, stranger.id());
+        assert!(read_watcher(&root).is_none(), "its own writer clears it");
+
+        let _ = stranger.kill();
+        let _ = stranger.wait();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #959 review: the record is written atomically, so an attach never reads it half written.
+    ///
+    /// A rename is the atomicity: the reader sees the old record or the whole new one, never a
+    /// truncated file. What is observable here is that the record is complete on arrival and that
+    /// no temporary file is left behind for the next reader to trip over.
+    #[cfg(unix)]
+    #[test]
+    fn the_watcher_record_arrives_whole_and_leaves_no_temporary() {
+        let root = scratch_root("959-atomic");
+        let mut stand = stand_in(&["sage", "watch"]);
+        write_watcher(&root, stand.id());
+
+        let raw = std::fs::read_to_string(root.join(WATCHER_FILE)).expect("the record is readable");
+        let record = Owner::parse(&raw);
+        assert_eq!(
+            record.pid,
+            Some(stand.id()),
+            "the whole record is there, not a prefix"
+        );
+        assert!(
+            record.started.is_some() && record.ns.is_some(),
+            "every field the identity rule needs arrived with it, in one write"
+        );
+        assert!(
+            !root
+                .join(format!("{WATCHER_FILE}.{}.tmp", std::process::id()))
+                .exists(),
+            "the temporary file is renamed away, leaving nothing for a reader to see"
+        );
+
+        let _ = stand.kill();
+        let _ = stand.wait();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     // ---- the flag's truthiness rule (pure; no process env is touched) ----

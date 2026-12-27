@@ -46,7 +46,7 @@ fn prefix_bytes(text: &str, max: usize) -> &str {
 }
 
 /// A filesystem-safe file stem — a `call_id` is a model-supplied id, not a path.
-pub(crate) fn safe_stem(stem: &str) -> String {
+fn safe_stem(stem: &str) -> String {
     let cleaned: String = stem
         .chars()
         .map(|c| {
