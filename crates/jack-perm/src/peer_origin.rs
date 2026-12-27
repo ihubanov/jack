@@ -4784,6 +4784,8 @@ fn judge_line_dirs(raw: &str, workspace: &Path) -> Option<Vec<SegmentDirs>> {
             _ => continue,
         };
         let mut command: Option<String> = None;
+        // #984 review M2: set when `exec` stood in front of the command word (see the `cd` arm).
+        let mut exec_before_cd = false;
         let mut across: Vec<String> = Vec::new();
         // An expansion the LOCAL shell performs makes the word's value unknowable here. Asked of
         // every word, redirect targets included, and outside single quotes so a literal `$` in
@@ -4828,11 +4830,28 @@ fn judge_line_dirs(raw: &str, workspace: &Path) -> Option<Vec<SegmentDirs>> {
                 // `elif`, `do`, `while` and `until` all move the shell IN PROCESS, while the
                 // wrappers `nice` and `timeout 5` run the `cd` in a subshell and leave the shell
                 // where it was, so those correctly stay put and are NOT stepped over.
-                if command.is_none()
-                    && !bare.contains('=')
-                    && !SHELL_KEYWORDS.contains(&bare.as_str())
-                {
-                    command = Some(bare);
+                if command.is_none() {
+                    // #984 review M1: a keyword's OWN options sit between it and the command
+                    // (`time -p cd …`), and an option can never BE the command, so one must not
+                    // take the slot either — otherwise `-p` is read as the command, the `cd` arm
+                    // below is never reached, and the base is left stale exactly as the fix set
+                    // out to prevent.
+                    if bare.starts_with('-') {
+                        // an option of the keyword before it: stepped over, not the command.
+                    } else if bare.contains('=') {
+                        // an assignment: stepped over, not the command.
+                    } else if SHELL_KEYWORDS.contains(&bare.as_str()) {
+                        // #984 review M2: `exec` is a keyword in front of a PROGRAM but not in
+                        // front of a BUILTIN — `exec cd /x` fails with "exec: cd: not found", so
+                        // the `&&` short-circuits and the reader never runs. Following the `cd`
+                        // would vouch for a file the line never opens, so remember it here and let
+                        // the `cd` arm stand the judge down.
+                        if bare == "exec" {
+                            exec_before_cd = true;
+                        }
+                    } else {
+                        command = Some(bare.clone());
+                    }
                 }
             }
             for _ in 0..closes {
@@ -4867,6 +4886,14 @@ fn judge_line_dirs(raw: &str, workspace: &Path) -> Option<Vec<SegmentDirs>> {
         });
         previous_bare_words = bare_words;
         let Some(word) = command else { continue };
+        // #984 review M2: `exec cd /x` does not move the shell at all — `exec` takes a PROGRAM, not
+        // a builtin, so bash answers "exec: cd: not found", the `&&` short-circuits and nothing
+        // runs. Following the `cd` here would vouch for a file the line never opens, so it takes
+        // the denied-word treatment below: the segment is not a read and the base is not followed.
+        if exec_before_cd && matches!(word.as_str(), "cd" | "pushd") {
+            out.last_mut().expect("pushed above").read_only = false;
+            return None;
+        }
         // Any word that can move the shell from behind an indirection, or a moving option, is not
         // worth guessing at — main's answer is kept rather than a base the shell may not visit.
         // `pushd` is a `cd` that also leaves a stack (row 19): its top is the target either way, so
@@ -6246,6 +6273,16 @@ mod tests {
             // workspace and vouching for the workspace twin is still wrong.
             (format!("! cd {o} && cat sub/canary.txt"), true),
             (format!("time cd {o} && grep x sub/canary.txt"), true),
+            // The keyword's OWN option lands in the command slot, so the step-over alone stops at
+            // `-p` and the `cd` arm below never runs. Settled by probe:
+            // `bash -c 'cd /; time -p cd /etc; pwd'` prints `/etc`, so `time -p cd` moves the shell
+            // in process exactly as `time cd` does and must be followed, not treated as a wrapper.
+            (format!("time -p cd {o} && cat sub/canary.txt"), true),
+            // `exec` is stepped over as a keyword, but it does not take a BUILTIN: settled by
+            // probe, `bash -c 'cd /; exec cd /etc && pwd'` answers "exec: cd: not found", so the
+            // `&&` short-circuits and `cat` never runs at all. Following the `cd` would vouch for a
+            // file the line never opens, so this must be refused too — on the reader's own segment.
+            (format!("exec cd {o} && cat sub/canary.txt"), true),
             // Controls that already pass: `cd` with nothing in front still withdraws.
             (format!("cd {o} && cat sub/canary.txt"), true),
             // Controls that must stay ALLOWED: an external wrapper runs `cd` in a subshell, so the
