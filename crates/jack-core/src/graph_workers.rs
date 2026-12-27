@@ -32,7 +32,7 @@
 //!
 //! The model judges the decomposition; code counts the round. A subtask declares the files it writes
 //! in its `write_set` node field, and that declaration classifies it. A subtask that declares an
-//! **empty** set is a reader — it has promised to write nothing — so any number of readers may run
+//! **empty** set is a reader — it plans no file change — so any number of readers may run
 //! together. A subtask that declares a **non-empty** set is a writer, and a declared set is *not*
 //! enough to make two writers safe in one checkout: `Bash` writes anywhere (redirects, `sed -i`,
 //! `git checkout`, formatters, build outputs) and no code can know those paths. So at most **one**
@@ -296,8 +296,10 @@ pub fn max_width() -> usize {
 ///
 /// A subtask's declared write set classifies it, and the class decides whether it may overlap a peer:
 ///
-/// * **declares an empty set** — a *reader*. It writes nothing, so it is independent of everything and
-///   any number of readers may run together.
+/// * **declares an empty set** — a *reader*. It plans no file change, so it is independent of
+///   everything and any number of readers may run together. "Plans no file change" is narrower than
+///   "writes nothing": the row keeps its shell, and a `python3 -c` there does write (#960). The
+///   write set CHECK is what names such a write, not this rule.
 /// * **declares a non-empty set** — a *writer*. A declared set is **not** enough to make two writers
 ///   safe in a shared checkout. `WRITE_TOOL_NAMES` covers `Write` / `Edit` / `MultiEdit` /
 ///   `NotebookEdit`, but `Bash` is a complete write path (redirects, `sed -i`, `git checkout`,

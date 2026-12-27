@@ -58,7 +58,7 @@ const NO_SESSION_EVIDENCE: &str = "this shell lacks the session's embedder confi
 
 /// The check ids, in the registry order `run_all()` returns them
 /// (`Expectation::id()` in vitals.rs, called in that order by `run_all`).
-const CHECK_IDS: [&str; 33] = [
+const CHECK_IDS: [&str; 30] = [
     "node-reachable",
     "embedder-dim",
     "recall-path",
@@ -83,12 +83,6 @@ const CHECK_IDS: [&str; 33] = [
     // rather than about a live session.
     "libgomp-present",
     "lesson-store-loads",
-    // #957: the three rows on the file being the STORE, beside the load row they qualify — a
-    // failed file write, a copy owed to the node for too long, and a live set buried under newer
-    // candidates. Each list's its row ONCE: a row named twice is printed and counted twice.
-    "lesson-file-writes",
-    "lesson-copy-pending",
-    "lesson-candidate-flood",
     // #825: the ceilings row, beside the lesson store it is armed with — both are reasoning-agent
     // rows and an inert arm is exactly what the pair is there to name.
     "ceilings-clear-route",
@@ -801,22 +795,6 @@ fn a_healthy_stub_stack_passes_every_check_and_exits_zero() {
         .collect();
     assert_eq!(ids, CHECK_IDS, "the registry order or contents changed");
 
-    // #964: one row per check NAME. `run_all` is the whole registry, so a name listed twice is
-    // printed, counted and failed twice: `check_count` overstates the run, and a single broken
-    // check reads as two failures. The three #957 rows were registered in two comment blocks and
-    // the registry grew by SIX — the size assertion above alone cannot see that, because it only
-    // compares against a list that was also grown by six.
-    let mut names: Vec<&str> = ids.clone();
-    names.sort_unstable();
-    let before = names.len();
-    names.dedup();
-    assert_eq!(
-        names.len(),
-        before,
-        "a check name occurs twice in the full registry: {:?}",
-        ids
-    );
-
     assert_eq!(level(&report, "node-reachable"), "PASS");
     assert!(
         evidence(&report, "node-reachable").contains("recall_mode=semantic_only"),
@@ -999,11 +977,7 @@ fn an_unconfigured_install_reports_skip_not_pass() {
     // lesson, so there are no live counters to read.
     // `recall-not-refused` (#764) is the 23rd skip: a fresh home has no real-recall ring yet, so
     // there is no history to judge and a PASS would claim recalls were seen that never happened.
-    // `lesson-candidate-flood` (#957) is the 24th: a fresh home holds no scope, so no live set can
-    // be buried and a PASS would claim a ranking that was never exercised. Its two siblings PASS
-    // here rather than skip — an empty fault list and an empty owed list are real, checkable
-    // answers ("nothing is broken yet"), which is why only this one moves the count.
-    assert_eq!(report["skipped"], json!(24));
+    assert_eq!(report["skipped"], json!(23));
     assert_eq!(report["failed"], json!(0));
 
     // …and the text rendering makes the skip legible as a skip, with its reason.

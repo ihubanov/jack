@@ -292,7 +292,7 @@ pub(crate) fn is_write_call(name: &str) -> bool {
 
 /// Whether `name` is a shell tool. Its command is judged, but nothing guarantees the judgement
 /// succeeds — which is the whole subject of [`shell_write_paths`].
-pub(crate) fn is_shell_tool(name: &str) -> bool {
+pub fn is_shell_tool(name: &str) -> bool {
     SHELL_TOOLS.contains(&name)
 }
 

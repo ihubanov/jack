@@ -6525,118 +6525,57 @@ impl HttpSageTransport {
     ///
     /// As [`Self::list_domain_memories`].
     fn list_domain_memories_full(&self, domain: &str) -> Result<Vec<LessonListRow>, SageError> {
-        // #957 P3: the route IS paginated. The observed capture names `offset` in the request and
-        // `has_more` in the response (`conformance/fixtures/jack/sage-recall-wire.json`), so a
-        // domain is read to its end by walking `offset` until the node says there is no more — one
-        // full page proves nothing on its own, it is a domain that happens to be short or not.
-        // `LESSON_LIST_PAGES` is the fixed bound, so a node that always answers `has_more: true`
-        // still terminates the start of a session.
-        let domain = url_encode(&lesson_wire_domain(domain));
-        let mut out: Vec<LessonListRow> = Vec::new();
-        // #957 P1: the offset advances by the rows RECEIVED, not by the limit asked for. The node
-        // may cap a page below `LESSON_LIST_LIMIT` (200 is the observed cap), and a nominal offset
-        // would then step over the rows between the cap and the limit: 450 rows capped at 200 gave
-        // 200 with a nominal walk and 450 with this one.
-        let mut offset = 0usize;
-        // #964: ONE PAGE is bounded by the request timeout (60 s), but the PAGE COUNT alone does not
-        // bound the walk: 50 pages at a 60 s deadline is 50 min, and this runs at session start. So
-        // the pull gets its own budget. A page is only asked for while budget remains, and a pull
-        // that runs out is NAMED rather than passed off as a complete set.
-        let started = std::time::Instant::now();
-        for page in 0..LESSON_LIST_PAGES {
-            if started.elapsed() >= LESSON_PULL_BUDGET {
-                jack_provider::debug::log(&format!(
-                    "#964: the `/v1/memory/list` walk for `{domain}` spent its {} s budget after \
-                     {page} pages ({} rows); the rest of the domain is not read this start",
-                    LESSON_PULL_BUDGET.as_secs(),
-                    out.len()
-                ));
-                break;
-            }
-            let url = format!(
-                "{}{MEMORY_PATH}/list?domain={domain}&limit={LESSON_LIST_LIMIT}&offset={offset}\
-                 &sort=newest",
-                self.config.endpoint,
-            );
-            let headers = self.auth_headers("GET", signed_path(&url), &[])?;
-            self.ensure_egress(&url)?;
-            let response = crate::http::request(&url, "GET", &headers, &[])
-                .map_err(|e| transport_error(&self.config.endpoint, &e))?;
-            if response.status != 200 {
-                return Err(SageError::Rejected {
-                    tool: "sage_lessons".into(),
-                    detail: format!("HTTP {}: {}", response.status, response.body_text()),
+        let url = format!(
+            "{}{MEMORY_PATH}/list?domain={}&limit={LESSON_LIST_LIMIT}&sort=newest",
+            self.config.endpoint,
+            // #397: read the same re-homed domain the write used, or a stored lesson is never
+            // read back.
+            url_encode(&lesson_wire_domain(domain)),
+        );
+        let headers = self.auth_headers("GET", signed_path(&url), &[])?;
+        self.ensure_egress(&url)?;
+        let response = crate::http::request(&url, "GET", &headers, &[])
+            .map_err(|e| transport_error(&self.config.endpoint, &e))?;
+        if response.status != 200 {
+            return Err(SageError::Rejected {
+                tool: "sage_lessons".into(),
+                detail: format!("HTTP {}: {}", response.status, response.body_text()),
+            });
+        }
+        let parsed: Value =
+            serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
+                tool: "sage_lessons".into(),
+                detail: format!("parse /v1/memory/list response: {e}"),
+            })?;
+        let rows = parsed
+            .get("memories")
+            .and_then(Value::as_array)
+            .ok_or_else(|| SageError::Malformed {
+                tool: "sage_lessons".into(),
+                detail: "response carried no `memories` array".into(),
+            })?;
+        let mut out: Vec<LessonListRow> = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let (Some(id), Some(content)) = (
+                row.get("memory_id").and_then(Value::as_str),
+                row.get("content").and_then(Value::as_str),
+            ) {
+                out.push(LessonListRow {
+                    memory_id: id.to_string(),
+                    content: content.to_string(),
+                    created_at: row
+                        .get("created_at")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    submitting_agent: row
+                        .get("submitting_agent")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
                 });
             }
-            let parsed: Value =
-                serde_json::from_slice(&response.body).map_err(|e| SageError::Malformed {
-                    tool: "sage_lessons".into(),
-                    detail: format!("parse /v1/memory/list response: {e}"),
-                })?;
-            let rows = parsed
-                .get("memories")
-                .and_then(Value::as_array)
-                .ok_or_else(|| SageError::Malformed {
-                    tool: "sage_lessons".into(),
-                    detail: "response carried no `memories` array".into(),
-                })?;
-            let fetched = rows.len();
-            for row in rows {
-                if let (Some(id), Some(content)) = (
-                    row.get("memory_id").and_then(Value::as_str),
-                    row.get("content").and_then(Value::as_str),
-                ) {
-                    out.push(LessonListRow {
-                        memory_id: id.to_string(),
-                        content: content.to_string(),
-                        created_at: row
-                            .get("created_at")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                        submitting_agent: row
-                            .get("submitting_agent")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string(),
-                    });
-                }
-            }
-            // The walk ends on an EMPTY page, which is handled above. #957 P1: a short page is the
-            // node's CAP, not the end of the domain, so a node that never says `has_more` must not
-            // be read as saying "stop" at its first capped page — that is the truncation P1 is
-            // about. #964 L8: this used to stop as soon as the page was under the limit asked for,
-            // which is the same mistake for a node whose cap IS the limit.
-            // #964 L8: an EMPTY page ends the walk, always — that is what the comment above says and
-            // what a node with no `has_more` field needs. A short page is the node's CAP, not the end
-            // of the domain (#957 P1), so only an empty one is the end; and a node that answers
-            // `has_more: true` on an empty page would otherwise spin, because the offset (advanced by
-            // the rows RECEIVED) can no longer move.
-            if fetched == 0 {
-                break;
-            }
-            // The rows received, not the limit asked for: a capped page must not step over the rows
-            // between the cap and the limit.
-            offset += fetched;
-            // Where the node DOES say, its answer has the last word over "the page was full".
-            let more = parsed
-                .get("has_more")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
-            if !more {
-                break;
-            }
-            // The bound has the last word, and says so: a domain that outgrows it is NAMED rather
-            // than passed off as complete.
-            if page + 1 == LESSON_LIST_PAGES {
-                jack_provider::debug::log(&format!(
-                    "#957: /v1/memory/list still had `has_more` after {LESSON_LIST_PAGES} pages \
-                     ({} rows) for `{domain}` — the domain is longer than the walk",
-                    out.len()
-                ));
-            }
         }
-        // Newest-first pages, oldest-first for the caller (as before).
         out.reverse();
         Ok(out)
     }
@@ -6717,37 +6656,9 @@ fn lesson_row_is_this_write(
     agent.is_empty() || agent == own_agent.trim()
 }
 
-/// #397: how many lesson-domain rows one read asks the node for.
-///
-/// #957: the limit found here was `200`, which a domain reaches after ~40 generations on a
-/// long-lived project — and the pull must find the LIVE set, so a short page was the whole defect.
-/// Raised to `1000`.
-///
-/// The real cap the node applies to this value is **not settled from the pinned source**: only the
-/// observed capture (`conformance/fixtures/jack/sage-recall-wire.json`) is at hand, and it names
-/// `offset` and `has_more` rather than a maximum. So the read does not rely on the limit being
-/// honoured: it WALKS the domain by `offset` until `has_more` is false, bounded by
-/// [`LESSON_LIST_PAGES`], and names a domain that outlasts the walk instead of passing it off as
-/// complete.
-pub const LESSON_LIST_LIMIT: u32 = 1000;
-
-/// #957: the fixed upper bound on the `offset` walk — 50 000 rows, far past any lesson domain.
-///
-/// Fixed and not "until the node stops answering", so a node that always says `has_more: true`
-/// cannot hold the start of a session open for ever.
-pub const LESSON_LIST_PAGES: u32 = 50;
-
-/// #964: the wall-clock budget for the WHOLE walk of one domain, across pages.
-///
-/// [`LESSON_LIST_PAGES`] bounds the page count, and one page is already bounded by the request
-/// timeout — but their product is 50 min, spent at session start. This bounds the pull itself, so a
-/// node that answers each page just under the timeout (or always says `has_more: true`) cannot hold
-/// the start open however many pages the count would still allow. A pull that spends it is NAMED in
-/// the log, so a short read is not passed off as a whole domain.
-///
-/// It is generous against a healthy node: the observed walk is 1-3 pages of a fast local route. The
-/// pull runs in the background off the turn, so this is a bound on the copy, never on the session.
-pub const LESSON_PULL_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+/// #397: how many lesson-domain rows one read asks the node for. A scope's lesson domain holds a
+/// handful of generations plus a few records each, so this is well above any real scope.
+const LESSON_LIST_LIMIT: u32 = 200;
 
 /// #397: how long a lesson write that the node accepted without returning a `memory_id` (HTTP
 /// 202 / `status:"indeterminate"` — the signer fence is still holding the tx) waits between
@@ -7225,239 +7136,6 @@ mod egress_tests {
         );
         drop(seen);
         let _ = server.join();
-    }
-
-    /// #957 P3 RED: a domain longer than one page must be read to its END. The route IS paginated
-    /// — `offset` goes out and `has_more` comes back, which is what the observed capture shows
-    /// (`conformance/fixtures/jack/sage-recall-wire.json`) — so a read that stops at the first page
-    /// silently loses every OLDER row of a long domain, and the lesson store then believes a set it
-    /// cannot see does not exist.
-    ///
-    /// The stub answers three pages and says `has_more` twice. The assertion is the WALK: the
-    /// offsets advance by the rows RECEIVED (2, then 2 more), and every page's rows came back,
-    /// oldest first. A read that took only the first page returns three rows fewer, and a read that
-    /// stepped by the limit asked for skips the rows between the cap and the limit.
-    #[test]
-    fn a_domain_longer_than_one_page_is_read_to_its_end() {
-        use std::io::Write;
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
-        let addr = listener.local_addr().expect("stub node addr");
-        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        // Newest-first pages, as the route answers them: page 0 holds the newest row.
-        let pages = vec![
-            r#"{"memories":[{"memory_id":"m-a","content":"a"},{"memory_id":"m-b","content":"b"}],"has_more":true}"#,
-            r#"{"memories":[{"memory_id":"m-c","content":"c"},{"memory_id":"m-d","content":"d"}],"has_more":true}"#,
-            r#"{"memories":[{"memory_id":"m-e","content":"e"}],"has_more":false}"#,
-        ];
-        let server = std::thread::spawn(move || {
-            for body in pages {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                let request = read_full_request(&mut sock);
-                sink.lock().unwrap().push(request.clone());
-                let _ = sock.write_all(http_response("200 OK", body).as_bytes());
-                let _ = sock.flush();
-            }
-        });
-
-        let transport = transport(&format!("http://127.0.0.1:{}", addr.port()));
-        let rows = transport
-            .list_domain_memories("jack-lessons/jack/dev/recovery")
-            .expect("the whole domain is readable");
-        let _ = server.join();
-
-        let asked = seen.lock().unwrap();
-        let offsets: Vec<String> = asked
-            .iter()
-            .map(|request| {
-                request_path(request)
-                    .split("offset=")
-                    .nth(1)
-                    .and_then(|rest| rest.split('&').next())
-                    .unwrap_or_default()
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(
-            offsets,
-            vec!["0".to_string(), "2".to_string(), "4".to_string()],
-            "the read must walk the domain by the rows it RECEIVED until the node says there is no \
-             more; it asked {offsets:?}"
-        );
-        let contents: Vec<String> = rows.into_iter().map(|(_, content)| content).collect();
-        assert_eq!(
-            contents,
-            vec!["e", "d", "c", "b", "a"],
-            "every page's rows must come back, oldest first: a first-page-only read loses the \
-             older half of the domain"
-        );
-    }
-
-    /// #957 P1 RED: a node that CAPS a page below the limit asked for must not cost the walk the
-    /// rows between its cap and the limit.
-    ///
-    /// The cap of 200 is the value that could not be settled from the capture, so the walk may not
-    /// assume the limit is honoured: stepping by the limit ASKED FOR skips offsets 200..999 on the
-    /// first step. The stub holds 450 rows and serves 200 at a time; the row at place 430 is the
-    /// live set, and a nominal walk returns 200 rows without it.
-    #[test]
-    fn a_capped_page_is_walked_by_the_rows_received_not_the_limit_asked() {
-        use std::io::Write;
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-
-        /// The node's cap, far below `LESSON_LIST_LIMIT` on purpose.
-        const CAP: usize = 200;
-        /// Where the live set sits: past two capped pages and the nominal first step.
-        const LIVE_AT: usize = 430;
-        const TOTAL: usize = 450;
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
-        let addr = listener.local_addr().expect("stub node addr");
-        let seen: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let server = std::thread::spawn(move || {
-            // #964 L8: the walk now stops when a page comes back empty or `has_more:false`, so the
-            // request count is not the loop bound — the LAST page is. A fixed accept count here hung
-            // CI for 60 min: the stub waited for a fourth request the walk no longer made. The
-            // listener goes nonblocking with an idle break, so a stub can never wait unbounded.
-            listener
-                .set_nonblocking(true)
-                .expect("stub node accepts without blocking");
-            let idle_after = std::time::Duration::from_millis(800);
-            let mut idle_since = std::time::Instant::now();
-            loop {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    if idle_since.elapsed() >= idle_after {
-                        return;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    continue;
-                };
-                idle_since = std::time::Instant::now();
-                // The listener is nonblocking; the accepted socket must block or the request read
-                // returns before the head is in.
-                sock.set_nonblocking(false).ok();
-                let request = read_full_request(&mut sock);
-                let offset: usize = request_path(&request)
-                    .split("offset=")
-                    .nth(1)
-                    .and_then(|rest| rest.split('&').next())
-                    .and_then(|n| n.parse().ok())
-                    .unwrap_or_default();
-                sink.lock().unwrap().push(offset);
-                let end = (offset + CAP).min(TOTAL);
-                let rows: Vec<String> = (offset..end)
-                    .map(|n| {
-                        let content = if n == LIVE_AT {
-                            "the live set".to_string()
-                        } else {
-                            format!("filler {n}")
-                        };
-                        format!(r#"{{"memory_id":"m-{n}","content":"{content}"}}"#)
-                    })
-                    .collect();
-                let body = format!(
-                    r#"{{"memories":[{}],"has_more":{}}}"#,
-                    rows.join(","),
-                    end < TOTAL
-                );
-                let _ = sock.write_all(http_response("200 OK", &body).as_bytes());
-                let _ = sock.flush();
-                // The last page was served, so the walk is over. #964 L8 turns the old
-                // `offset >= TOTAL` test (unreachable: the last offset is TOTAL - CAP) into this.
-                if end >= TOTAL {
-                    return;
-                }
-            }
-        });
-
-        let transport = transport(&format!("http://127.0.0.1:{}", addr.port()));
-        let rows = transport
-            .list_domain_memories("jack-lessons/jack/dev/recovery")
-            .expect("the whole domain is readable");
-        let offsets = seen.lock().unwrap().clone();
-        let _ = server.join();
-
-        assert_eq!(
-            offsets,
-            vec![0, CAP, 2 * CAP],
-            "each step must advance by the rows RECEIVED; a nominal step asks {} and skips \
-             200..{}",
-            LESSON_LIST_LIMIT,
-            LESSON_LIST_LIMIT
-        );
-        let contents: Vec<String> = rows.into_iter().map(|(_, content)| content).collect();
-        assert_eq!(
-            contents.len(),
-            TOTAL,
-            "all {TOTAL} rows must come back, got {}",
-            contents.len()
-        );
-        assert!(
-            contents.iter().any(|c| c == "the live set"),
-            "the live set at place {LIVE_AT} must be walked to, not stepped over"
-        );
-    }
-
-    /// #964 L8 RED: a node that answers `has_more: true` on an EMPTY page must still end the walk.
-    ///
-    /// The offset advances by the rows RECEIVED, so an empty page moves it nowhere: a walk that
-    /// trusts `has_more` alone asks the same offset again, page after page, until the fixed page
-    /// bound runs out — a whole session start spent on one request repeated. This stub says `true`
-    /// on the empty page; before the fix the walk asked `LESSON_LIST_PAGES` times, now it stops at
-    /// the second.
-    #[test]
-    fn an_empty_page_ends_the_walk_however_has_more_is_answered() {
-        use std::io::Write;
-        use std::net::TcpListener;
-        use std::sync::{Arc, Mutex};
-
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
-        let addr = listener.local_addr().expect("stub node addr");
-        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&seen);
-        let server = std::thread::spawn(move || {
-            // Fresh idle timeout per page, so the client's stop surfaces as a clean accept end.
-            listener.set_nonblocking(false).expect("blocking listener");
-            for body in [
-                r#"{"memories":[{"memory_id":"m-a","content":"a"}],"has_more":true}"#,
-                // The empty page, and `has_more` still `true`.
-                r#"{"memories":[],"has_more":true}"#,
-            ] {
-                let Ok((mut sock, _)) = listener.accept() else {
-                    return;
-                };
-                let request = read_full_request(&mut sock);
-                sink.lock().unwrap().push(request.clone());
-                let _ = sock.write_all(http_response("200 OK", body).as_bytes());
-                let _ = sock.flush();
-            }
-        });
-
-        let transport = transport(&format!("http://127.0.0.1:{}", addr.port()));
-        let rows = transport
-            .list_domain_memories("jack-lessons/jack/dev/recovery")
-            .expect("the domain is readable");
-        let _ = server.join();
-
-        let asked = seen.lock().unwrap();
-        assert_eq!(
-            asked.len(),
-            2,
-            "the empty page must end the walk, not spin it to the page bound; asks were {}",
-            asked.len()
-        );
-        assert_eq!(
-            rows.len(),
-            1,
-            "the row from the one real page must still come back"
-        );
     }
 
     /// #397 security MEDIUM: a lesson submit the node accepts without an id (202

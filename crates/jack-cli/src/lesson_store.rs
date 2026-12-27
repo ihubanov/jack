@@ -23,19 +23,9 @@
 //! * last-write-wins **trial** and **status** memories, folded in storage order on read-back,
 //!   exactly as the file store folds its own last-line-wins records.
 //!
-//! ## The file is the store, the node is the copy
+//! ## Offline fallback
 //!
-//! #957 inverted the old arrangement. The node used to be authoritative and the file the mirror, so
-//! every read and every write crossed the network — a slow or down node stalled the turn. Now a
-//! session reads and writes the [`LessonFileStore`] alone, with no node read on any store path, and
-//! the node is brought level in the BACKGROUND: at session start (pull the complete sets the file
-//! lacks, then push what the node lacks) and after a write. Neither is joined from the turn.
-//!
-//! What that costs is the copy being behind: a write is in the file the moment it lands and on the
-//! node a moment later, so a peer lane can read a set a beat after this one committed it. That is
-//! the trade the issue takes, and the owed-copy markers under `lessons/health` are what make a copy
-//! still owed visible to `jack vitals` instead of silent.
-//!
+//! The node is authoritative; a [`LessonFileStore`] beside it is the offline fallback and mirror.
 //! [`open_lesson_store`] returns the file store alone when there is no live node (including the
 //! memory-off switch), so the no-node path is byte-identical to before. The reasoning gate is
 //! passed in as `gate_on`: when it is false the node store is NOT built and the one-time migration
@@ -58,8 +48,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jack_core::reasoning::{
-    FailureRecord, Generation, GenerationStatus, Lesson, LessonFileStore, LessonPointer,
-    LessonScope, LessonStorage, PairedOutcome, StoreError, Trial, JACK_LESSONS_PER_SET,
+    Generation, GenerationStatus, Lesson, LessonFileStore, LessonPointer, LessonScope,
+    LessonStorage, PairedOutcome, StoreError, Trial,
 };
 use serde_json::{json, Value};
 
@@ -105,600 +95,24 @@ fn lesson_to_value(lesson: &Lesson, gen: u64, position: usize) -> Value {
     })
 }
 
-/// The node-backed store: the FILE is the store, the NODE is a copy.
-///
-/// #957: a running session reads and writes the file store only — no node read sits on the path of
-/// `generations`, `pointer`, `trial_of`, `status_of`, `paired_of`, `put_*`, `bump_trial`,
-/// `commit_pointer` or `append_generation`. The node is touched at two moments: at session start,
-/// in the background (pull the complete sets the file lacks, then push what the node lacks), and
-/// after a write, in the background. Neither is joined from the turn.
+/// The node-backed store: node first, [`LessonFileStore`] as the offline fallback and mirror.
 pub struct NodeLessonStore {
     node: Arc<dyn LessonNode>,
     fallback: Arc<LessonFileStore>,
-    /// Serialises `append_generation` within this process: the number is chosen by the file store
-    /// under its own lock, and this keeps two appends in one process from interleaving the read of
-    /// the chosen number with the record write.
+    /// Serialises `append_generation` within this process: the node has no compare-and-set append,
+    /// so the `max + 1` read and the write are kept under one lock here.
     write_lock: Mutex<()>,
-    /// #957: the background copy queue — one worker, never joined from the turn.
-    push: Arc<Push>,
-}
-
-/// The push queue. `pending` holds at most one entry per scope, so a burst of writes to one scope
-/// collapses into a single copy.
-struct Push {
-    inner: Mutex<PushState>,
-    cv: std::sync::Condvar,
-}
-
-#[derive(Default)]
-struct PushState {
-    pending: Vec<LessonScope>,
-    /// Scopes the pull half has already run for in this process; the push half runs for all.
-    pulled: Vec<LessonScope>,
-    running: bool,
-    stopped: bool,
-    started: bool,
-}
-
-/// The directory the owed-copy and file-fault markers live in, under the lessons root.
-///
-/// A subdirectory of its own, not siblings inside the root: `LessonFileStore::scopes` walks the root
-/// for `.lessons.jsonl` names, and a directory keeps the markers out of that walk entirely.
-pub const HEALTH_DIR: &str = "health";
-
-fn health_dir(root: &std::path::Path) -> std::path::PathBuf {
-    root.join(HEALTH_DIR)
-}
-
-/// The scope file's own name, so a marker names exactly the scope whose copy it is about.
-fn marker_name(scope: &LessonScope) -> String {
-    let empty = LessonFileStore::open(std::path::PathBuf::new());
-    empty
-        .path_for(scope)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| scope.lesson_domain())
-}
-
-/// #957: record that `scope` has a copy owed to the node, stamped with when it was queued.
-///
-/// A file rather than queue state because the queue dies with the process: a copy still owed after a
-/// kill must be visible to `jack vitals` on the next start. Best-effort — a marker that will not write
-/// must never fail a write the file already holds.
-pub fn pending_marker(root: &std::path::Path, scope: &LessonScope) {
-    let dir = health_dir(root);
-    // #964 M5: the health tree is owner only like the scope files it reports on — `0700` folders,
-    // `0600` markers, through the same choke point.
-    let _ = jack_config::create_private_dir_all(&dir);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // #964 L1: through a temp file and a rename, not `fs::write` in place. The write is outside the
-    // scope's lock, so an in-place one is readable EMPTY or half-written for an instant — and `parse`
-    // then drops the scope from the stale list for that instant, exactly the report this file feeds.
-    write_atomically(
-        &dir.join(format!("{}.owed", marker_name(scope))),
-        stamp.to_string().as_bytes(),
-    );
-}
-
-/// #964 L1: write `body` to `path` by way of a temp file in the same directory and a rename, so a
-/// concurrent reader sees the old content or the new and never a partial file.
-///
-/// Same directory, because a rename is only atomic within one filesystem. Best-effort like every
-/// other marker write: the caller is a health report and must never fail a turn.
-fn write_atomically(path: &std::path::Path, body: &[u8]) {
-    use std::io::Write as _;
-    let Some(name) = path.file_name() else {
-        return;
-    };
-    let temp = path.with_file_name(format!(".{}.tmp", name.to_string_lossy()));
-    // #964 fc33 p3: the TEMP file is owner only too, not just the marker it becomes — it holds the
-    // same content and lives in the same folder, so a `0644` temp would be the leak the folder and
-    // the rename are there to close. `open_private_truncate` narrows an existing one on its handle.
-    let Ok(mut file) = jack_config::open_private_truncate(&temp) else {
-        return;
-    };
-    if file.write_all(body).is_ok() {
-        let _ = std::fs::rename(&temp, path);
-    }
-}
-
-/// #957: the copy owed for `scope` landed, so its marker goes.
-pub fn clear_pending_marker(root: &std::path::Path, scope: &LessonScope) {
-    let _ = std::fs::remove_file(health_dir(root).join(format!("{}.owed", marker_name(scope))));
-}
-
-/// #957: copies owed for longer than `max_age`, oldest first, as `(scope name, age in seconds)`.
-///
-/// A copy owed for less than the window is the ordinary state of a background queue, so only a
-/// longer one is reported: it means the node has not taken this file's sets for that long.
-pub fn stale_pending_copies(
-    root: &std::path::Path,
-    max_age: std::time::Duration,
-) -> Vec<(String, u64)> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let Ok(entries) = std::fs::read_dir(health_dir(root)) else {
-        return Vec::new();
-    };
-    let mut stale = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".owed")) else {
-            continue;
-        };
-        let Ok(body) = std::fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(since) = body.trim().parse::<u64>() else {
-            continue;
-        };
-        let age = now.saturating_sub(since);
-        if age > max_age.as_secs() {
-            stale.push((name.to_string(), age));
-        }
-    }
-    stale.sort_by_key(|a| std::cmp::Reverse(a.1));
-    stale
-}
-
-/// #957: record that a set could NOT be written to the file — the vitals FAIL.
-///
-/// The file is the store, so a failed write is the one fault that loses something outright. It is kept
-/// as a durable marker rather than a log line precisely because a later `jack vitals` must see it
-/// without the session's log; a successful append clears it.
-pub fn file_fault_marker(root: &std::path::Path, scope: &LessonScope, reason: &str) {
-    let dir = health_dir(root);
-    let _ = jack_config::create_private_dir_all(&dir);
-    // The fault can carry a store error's text, which quotes a path — same owner-only class.
-    let body = format!("{reason}\n");
-    let _ = jack_config::write_private(
-        &dir.join(format!("{}.fault", marker_name(scope))),
-        body.as_bytes(),
-    );
-}
-
-/// #957: the file-write faults still standing, as `(scope name, reason)`.
-pub fn file_faults(root: &std::path::Path) -> Vec<(String, String)> {
-    let Ok(entries) = std::fs::read_dir(health_dir(root)) else {
-        return Vec::new();
-    };
-    let mut faults = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str().and_then(|name| name.strip_suffix(".fault")) else {
-            continue;
-        };
-        // #964 L3: a regular file only. `scopes()`'s own walk takes any name, but here a directory
-        // called `x.fault` would be read (and fail) as a file, and an empty one rendered as
-        // `x: ` with no reason at all.
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            continue;
-        }
-        let reason = std::fs::read_to_string(entry.path()).unwrap_or_default();
-        let reason = reason.trim();
-        let reason = if reason.is_empty() {
-            "write failed (no reason recorded)"
-        } else {
-            reason
-        };
-        faults.push((name.to_string(), reason.to_string()));
-    }
-    faults.sort();
-    faults
 }
 
 impl NodeLessonStore {
-    /// Wrap a node and the file store that is the session's only store.
+    /// Wrap a node and the file store that mirrors it.
     #[must_use]
     pub fn new(node: Arc<dyn LessonNode>, fallback: Arc<LessonFileStore>) -> Self {
         Self {
             node,
             fallback,
             write_lock: Mutex::new(()),
-            push: Arc::new(Push {
-                inner: Mutex::new(PushState::default()),
-                cv: std::sync::Condvar::new(),
-            }),
         }
-    }
-
-    fn push_state(&self) -> std::sync::MutexGuard<'_, PushState> {
-        self.push
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// #957: queue a background copy of `scope`, starting the worker on first use.
-    ///
-    /// One entry per scope, so a second write while a copy runs is folded into the next pass
-    /// instead of waiting for it. The turn never joins this.
-    fn enqueue_push(&self, scope: &LessonScope) {
-        // The pending marker is a FILE, because the queue itself dies with the process: a copy still
-        // owed after a kill must be visible to `jack vitals` on the next start (#957).
-        pending_marker(self.fallback.root(), scope);
-        let start = {
-            let mut state = self.push_state();
-            if !state.pending.contains(scope) {
-                state.pending.push(scope.clone());
-            }
-            let start = !state.started;
-            state.started = true;
-            start
-        };
-        self.push.cv.notify_all();
-        if start {
-            self.start_worker();
-        }
-    }
-
-    /// Start the one push worker. It ends when the store is dropped and the queue drains empty.
-    fn start_worker(&self) {
-        let queue = Arc::clone(&self.push);
-        let node = Arc::clone(&self.node);
-        let fallback = Arc::clone(&self.fallback);
-        std::thread::spawn(move || loop {
-            let (scope, pull) = {
-                let mut state = queue
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while state.pending.is_empty() && !state.stopped {
-                    state = queue
-                        .cv
-                        .wait(state)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
-                let Some(scope) = state.pending.pop() else {
-                    return;
-                };
-                state.running = true;
-                // The pull is the session-start job and runs once per scope, however many pushes
-                // follow. The queue owns the mark because the worker builds a fresh store per pass.
-                let pull = !state.pulled.contains(&scope);
-                if pull {
-                    state.pulled.push(scope.clone());
-                }
-                (scope, pull)
-            };
-            let copy = NodeLessonStore::new(Arc::clone(&node), Arc::clone(&fallback));
-            match copy.sync_scope(&scope, pull) {
-                // The node holds the file's sets, so the owed marker goes (#957 vitals).
-                Ok(()) => clear_pending_marker(fallback.root(), &scope),
-                Err(err) => {
-                    jack_provider::debug::log(&format!(
-                        "#957: the background SAGE copy of `{}` failed ({err}); the file store holds \
-                         it and the next start retries",
-                        scope.lesson_domain()
-                    ));
-                }
-            }
-            let mut state = queue
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.running = false;
-            queue.cv.notify_all();
-        });
-    }
-
-    /// Wait for the outstanding background copies. Tests use this to keep assertions about the node
-    /// deterministic; a turn does not.
-    ///
-    /// Test-gated for that reason: every caller is in `mod tests`, and CI also clippy-checks this
-    /// crate WITHOUT `--all-targets` (`-p jack-cli --features tui`), where a test-only seam with no
-    /// `#[cfg(test)]` reads as dead code.
-    #[cfg(test)]
-    pub fn flush_node_copy(&self) {
-        let mut state = self.push_state();
-        while !state.pending.is_empty() || state.running {
-            state = self
-                .push
-                .cv
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-}
-
-impl Drop for NodeLessonStore {
-    /// #957: stop the worker WITHOUT joining it — a copy that takes 40 s must not hold the end of
-    /// the session. Every write is already in the file, so the copy resumes on the next start.
-    fn drop(&mut self) {
-        self.push_state().stopped = true;
-        self.push.cv.notify_all();
-    }
-}
-
-impl NodeLessonStore {
-    /// #957: PUSH one scope — everything the node lacks, from the file.
-    ///
-    /// **Identity is the CONTENT, not the number** (fc24 point 1). Comparing by number grew the node
-    /// on every start: the same set held under two numbers was re-uploaded under a third, so six
-    /// starts made six sets and a number gap on one side made the whole tail again. A set the node
-    /// holds under ANY number is a set it has, and `same_set` is what decides that.
-    ///
-    /// What this pass has already written counts as present too, or the second copy of a set in the
-    /// file would re-upload the first copy's bytes.
-    ///
-    /// Numbers are then only an addressing matter: under a number the node has free — or not at all,
-    /// when the set is already there — the local set keeps its own number. Under a number that holds
-    /// a DIFFERENT set it is renumbered to the next free one and a log line names both. The map from
-    /// local number to node number is what the pointer needs (P2): the pointer must name the set's
-    /// number THERE.
-    ///
-    /// The id write-back is why a copy cannot be fire-and-forget on the ids alone: the file minted
-    /// its own `l<n>` ids when it appended the set, the real ones are the node's `memory_id`s, and
-    /// only the node can hand them out. Amending the file's line with the node's ids keeps the one
-    /// store that is read naming the ids the node holds.
-    fn push_scope(&self, scope: &LessonScope) -> Result<(), StoreError> {
-        // #964 L6: ONE listing for the whole pass, parsed twice off the same rows. Both halves below
-        // need the domain's records, and asking `node_generations` here and `node_pointer` at the end
-        // was two full listings per push — on the route with the row limit that matters.
-        let node_id_rows = self.rows_with_ids(scope)?;
-        let node_rows: Vec<Value> = node_id_rows
-            .iter()
-            .map(|(_memory_id, value)| value.clone())
-            .collect();
-        let on_node = Self::generations_in(&node_rows)?;
-        let mut written: Vec<Generation> = Vec::new();
-        // Every number the node has taken, including the ones this pass has taken, so a renumber
-        // never lands on a number a later generation of the same pass still needs.
-        let mut taken: Vec<u64> = on_node
-            .iter()
-            .map(|stored| stored.gen)
-            .chain(written.iter().map(|stored| stored.gen))
-            .collect();
-        let mut next_free = taken.iter().copied().max().unwrap_or(0) + 1;
-        // Local number -> the number the set has on the node, for the pointer below.
-        let mut there: Vec<(u64, u64)> = Vec::new();
-        for generation in self.fallback.generations(scope)? {
-            if let Some(hit) = on_node
-                .iter()
-                .chain(written.iter())
-                .find(|stored| Self::same_set(stored, &generation))
-            {
-                there.push((generation.gen, hit.gen));
-                // The set is present; the file's line is still corrected to the node's ids so the
-                // store that is read names them. The FILE keeps its own number: appending the node's
-                // number would leave the file holding the set twice.
-                //
-                // #964 H1: the amend carries the FILE's lessons with only the node's ids grafted on,
-                // never the node's whole lesson list. The file is the store, so its text and its verb
-                // fields win; taking the node's copy wholesale reverted a local `prefer`/`avoid`
-                // flip in the store that is read, on every push.
-                let node_set = on_node
-                    .iter()
-                    .chain(written.iter())
-                    .find(|stored| Self::same_set(stored, &generation));
-                if let Some(node_set) = node_set {
-                    let lessons = generation
-                        .lessons
-                        .iter()
-                        .enumerate()
-                        .map(|(at, lesson)| Lesson {
-                            // By position: `same_set` has just proved the two lists are equal in
-                            // length and in what each lesson says and does, so position is exact.
-                            id: node_set
-                                .lessons
-                                .get(at)
-                                .map_or_else(|| lesson.id.clone(), |theirs| theirs.id.clone()),
-                            ..lesson.clone()
-                        })
-                        .collect();
-                    let _ = self.fallback.amend_generation(
-                        scope,
-                        &Generation {
-                            gen: generation.gen,
-                            lessons,
-                            from_failure: generation.from_failure.clone(),
-                            trial: generation.trial,
-                        },
-                    );
-                }
-                continue;
-            }
-            let number = if taken.contains(&generation.gen) {
-                let bumped = next_free;
-                next_free += 1;
-                jack_provider::debug::log(&format!(
-                    "#957: generation {} local to `{}` collided with a different set the node \
-                     holds under the same number; written as {}",
-                    generation.gen,
-                    scope.lesson_domain(),
-                    bumped
-                ));
-                bumped
-            } else {
-                generation.gen
-            };
-            taken.push(number);
-            let pushed = Generation {
-                gen: number,
-                lessons: generation.lessons.clone(),
-                from_failure: generation.from_failure.clone(),
-                trial: generation.trial,
-            };
-            let stored = self.write_generation_with(scope, &pushed, &node_id_rows)?;
-            // #964 H1/L4: the amend names the FILE's number, not the node's. Under a collision the
-            // two differ, and the file never allocated the number the node chose — amending with it
-            // was refused as an absent generation. Only the node's ids are grafted on; the file's
-            // text and verbs stay.
-            let lessons = generation
-                .lessons
-                .iter()
-                .enumerate()
-                .map(|(at, lesson)| Lesson {
-                    id: stored
-                        .lessons
-                        .get(at)
-                        .map_or_else(|| lesson.id.clone(), |theirs| theirs.id.clone()),
-                    ..lesson.clone()
-                })
-                .collect();
-            self.fallback.amend_generation(
-                scope,
-                &Generation {
-                    gen: generation.gen,
-                    lessons,
-                    from_failure: generation.from_failure.clone(),
-                    trial: generation.trial,
-                },
-            )?;
-            there.push((generation.gen, stored.gen));
-            written.push(stored);
-        }
-        // P2: the pointer only when it DIFFERS from the one the node holds, and naming the number
-        // the set has there. Writing it on every push was one more row per start, towards the very
-        // list limit P3 is about.
-        if let Some(pointer) = self.fallback.pointer(scope)? {
-            let named = there
-                .iter()
-                .find(|(local, _node)| *local == pointer.live)
-                .map(|(_local, node)| *node)
-                .unwrap_or(pointer.live);
-            let mut wanted = pointer.clone();
-            wanted.live = named;
-            if wanted.best == pointer.live {
-                wanted.best = named;
-            }
-            // #964 L6: off the rows this pass already parsed, not a second listing.
-            if Self::pointer_in(&node_rows)?.as_ref() != Some(&wanted) {
-                self.write_record(scope, &wanted.to_value())?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether two generations of one number are the same set: same lessons in the same order, same
-    /// cue, same instruction, **same verb fields**, and the same failure text.
-    ///
-    /// #964 H1: `prefer` and `avoid` are part of what a lesson DOES, and leaving them out made a
-    /// set whose directive was flipped locally look identical to the node's older copy — the hit
-    /// path then amended the file's line with the node's lessons and reverted the flip in the store
-    /// that is actually read. `id` is deliberately NOT compared: ids are minted per store (`l<n>`
-    /// in the file, `mem-…` on the node) and differ for the same set by construction, so they are
-    /// transferred by the amend below rather than being identity.
-    fn same_set(left: &Generation, right: &Generation) -> bool {
-        // Both sides are compared as the store would KEEP them (#964 draw). A node set longer than
-        // the domain allows is cut on the way in, so comparing it uncut made it differ from the copy
-        // that cut had just produced: every start pulled it again and the file grew a set per start.
-        let left = Self::as_we_store(left);
-        let right = Self::as_we_store(right);
-        left.lessons.len() == right.lessons.len()
-            && left
-                .lessons
-                .iter()
-                .zip(&right.lessons)
-                .all(|(mine, theirs)| {
-                    mine.cue == theirs.cue
-                        && mine.instruction == theirs.instruction
-                        && mine.prefer == theirs.prefer
-                        && mine.avoid == theirs.avoid
-                })
-            && left.from_failure == right.from_failure
-    }
-
-    /// `generation` as the store would hold it: lessons cut to the domain's cap.
-    ///
-    /// #964 draw: identity has to be decided on what would be STORED, not on what the other side
-    /// happens to say. The text bound is already symmetric — [`lesson_from_value`] cuts `cue` and
-    /// `instruction` for a file line and a node row alike — but the lesson CAP was applied only
-    /// where a set is written, so a node set over the cap never matched its own copy and each start
-    /// re-pulled it. The leading lessons are kept: `stored_rank` is rank order, so the tail is what
-    /// a rewrite would have dropped.
-    fn as_we_store(generation: &Generation) -> Generation {
-        let mut stored = generation.clone();
-        stored.lessons.truncate(JACK_LESSONS_PER_SET);
-        stored
-    }
-
-    /// #957: PULL one scope — a complete set on the node that the file lacks is written INTO the
-    /// file, with its pointer, trial and status. Only the start of a session does this.
-    ///
-    /// **Identity is the CONTENT, not the number** (fc24 point 1), and it is checked against what
-    /// this pass has already appended too: a node set behind a different number is the same set and
-    /// must not be written a second time. Only a set neither the file nor this pass holds is pulled.
-    ///
-    /// "Complete" is what makes it safe: the node writes a lesson row per lesson before the
-    /// generation row, so a set whose generation row is present is whole. The file's own append
-    /// keeps the file's numbering honest and mints the file's ids; the node's number is only adopted
-    /// when it is free here.
-    fn pull_scope(&self, scope: &LessonScope) -> Result<usize, StoreError> {
-        let rows = self.rows(scope)?;
-        let mut local = self.fallback.generations(scope)?;
-        let mut pulled = 0usize;
-        for theirs in Self::generations_in(&rows)? {
-            if local.iter().any(|mine| Self::same_set(mine, &theirs)) {
-                continue;
-            }
-            // #964 M2: a set longer than the domain allows is cut to the domain's limit, with a log
-            // line — the file's append REFUSES an over-long set, and a refusal here would take the
-            // whole pull (and every later one) down on a single foreign row. The leading lessons are
-            // kept: `stored_rank` is rank order, so the tail is what a rewrite would have dropped.
-            let mut lessons = theirs.lessons.clone();
-            if lessons.len() > JACK_LESSONS_PER_SET {
-                jack_provider::debug::log(&format!(
-                    "#957: node set {} for `{}` holds {} lessons; {JACK_LESSONS_PER_SET} kept, {} skipped",
-                    theirs.gen,
-                    scope.lesson_domain(),
-                    lessons.len(),
-                    lessons.len() - JACK_LESSONS_PER_SET
-                ));
-                lessons.truncate(JACK_LESSONS_PER_SET);
-            }
-            // The file's own append keeps the file's numbering honest and mints its ids. The cap is
-            // the real per-set cap: `0` would refuse every non-empty set, since `Generation::new`
-            // compares the set against it.
-            let mine = self.fallback.append_generation(
-                scope,
-                lessons,
-                theirs.from_failure.clone(),
-                JACK_LESSONS_PER_SET,
-            )?;
-            let trial = Self::trial_in(&rows, theirs.gen);
-            if trial != Trial::default() {
-                self.fallback.put_trial(scope, mine.gen, trial)?;
-            }
-            let (status, paired) = Self::status_in(&rows, theirs.gen)?;
-            if status != GenerationStatus::Candidate || paired.is_some() {
-                self.fallback.put_status(scope, mine.gen, status, paired)?;
-            }
-            pulled += 1;
-            jack_provider::debug::log(&format!(
-                "#957: pulled generation {} from the node for `{}` as {}",
-                theirs.gen,
-                scope.lesson_domain(),
-                mine.gen
-            ));
-            local.push(mine);
-        }
-        // The pointer follows the sets: a node pointer the file does not name is adopted, so the
-        // pulled set becomes live here too. The file's own pointer wins when it already has one.
-        if self.fallback.pointer(scope)?.is_none() {
-            if let Some(mut pointer) = Self::pointer_in(&rows)? {
-                let stored = self.fallback.generations(scope)?;
-                let have = |gen: u64| stored.iter().any(|stored| stored.gen == gen);
-                // #964 M1: `best` is validated like `live`, not just carried along. The file
-                // store's `put_pointer` checks BOTH and answers `MissingGeneration`, and `sync_scope`
-                // only logs a pull error — so a node pointer naming a `best` no set backs (another
-                // agent's, or one that never migrated) made every start's pull fail at this last
-                // step, forever. `best` is recorded, never followed, so clamping it to `live` loses
-                // nothing and keeps the pointer adoptable for the `live` it does back.
-                if have(pointer.live) {
-                    if !have(pointer.best) {
-                        pointer.best = pointer.live;
-                    }
-                    self.fallback.put_pointer(&pointer)?;
-                }
-            }
-        }
-        Ok(pulled)
     }
 
     /// Every row in `scope`'s node domain, parsed, paired with the node's `memory_id`.
@@ -706,17 +120,10 @@ impl NodeLessonStore {
         let rows = self.node.list_memories(&scope.lesson_domain())?;
         let mut values = Vec::with_capacity(rows.len());
         for (memory_id, content) in rows {
-            // #964 M2: a row that is not JSON skips THAT ROW, with a log line — not the whole scope.
-            // The domain is shared, so one foreign or half-written row used to fail the pull (and
-            // with it the push) for the entire scope, on every start. The `memory_id` is logged so
-            // the row can be found.
-            match serde_json::from_str(&content) {
-                Ok(value) => values.push((memory_id, value)),
-                Err(err) => jack_provider::debug::log(&format!(
-                    "#957: the node row {memory_id} in `{}` is not JSON ({err}); row skipped",
-                    scope.lesson_domain()
-                )),
-            }
+            let value: Value = serde_json::from_str(&content).map_err(|err| {
+                StoreError::Malformed(format!("a lesson memory is not JSON: {err}"))
+            })?;
+            values.push((memory_id, value));
         }
         Ok(values)
     }
@@ -754,10 +161,6 @@ impl NodeLessonStore {
     }
 
     /// The generations stored on the node, in number order.
-    ///
-    /// #964 L6: `push_scope` now parses its one listing in place, so this is the other callers' and
-    /// the rows' helper rather than the push's own listing.
-    #[cfg_attr(not(test), allow(dead_code))]
     fn node_generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
         Self::generations_in(&self.rows(scope)?)
     }
@@ -782,17 +185,6 @@ impl NodeLessonStore {
             && value.get("position").and_then(Value::as_u64) == u64::try_from(position).ok()
             && value.get("when").and_then(Value::as_str) == Some(lesson.cue.as_str())
             && value.get("lesson").and_then(Value::as_str) == Some(lesson.instruction.as_str())
-    }
-
-    /// A node record with `fields` spread onto it — FLAT, which is what [`Self::trial_in`] and
-    /// [`Self::status_in`] fold. The file store nests a trial under `"trial"` and reads it back
-    /// that way, so its own append cannot be reused for a node row.
-    fn flat_row(record: &str, gen: u64, fields: &Value) -> Value {
-        let mut row = json!({ "record": record, "gen": gen });
-        if let (Some(object), Some(fields)) = (row.as_object_mut(), fields.as_object()) {
-            object.extend(fields.clone());
-        }
-        row
     }
 
     /// Fold the last-wins `trial` records for `generation` out of `rows`, or an all-zero trial.
@@ -833,6 +225,20 @@ impl NodeLessonStore {
         Ok((status, paired))
     }
 
+    /// The folded trial for `generation` (last write wins), or an all-zero trial.
+    fn node_trial(&self, scope: &LessonScope, generation: u64) -> Result<Trial, StoreError> {
+        Ok(Self::trial_in(&self.rows(scope)?, generation))
+    }
+
+    /// The folded status and paired outcome for `generation` (last write wins).
+    fn node_status(
+        &self,
+        scope: &LessonScope,
+        generation: u64,
+    ) -> Result<(GenerationStatus, Option<PairedOutcome>), StoreError> {
+        Self::status_in(&self.rows(scope)?, generation)
+    }
+
     /// Write each lesson as its own node memory, take the node's real `memory_id` as the lesson's
     /// id, then write the whole generation record carrying those ids. Returns the stored
     /// generation so the caller and the file mirror both see the id-bearing record.
@@ -842,82 +248,23 @@ impl NodeLessonStore {
     /// record, so a failure between the lesson rows and the record leaves the rows behind, and
     /// re-uploading them would accumulate a second copy of every lesson in the domain (and count
     /// against the node's non-paginated `GET /v1/memory/list` cap).
-    /// The store-error KIND as one word, so a log line names it without the payload (#957).
-    fn kind_of(err: &StoreError) -> &'static str {
-        match err {
-            StoreError::Io(_) => "io",
-            StoreError::NumberTaken { .. } => "number-taken",
-            StoreError::Malformed(_) => "malformed",
-            StoreError::Stale { .. } => "stale",
-            StoreError::MissingGeneration { .. } => "missing-generation",
-            StoreError::TooManyLessons { .. } => "too-many-lessons",
-            StoreError::SeedWithoutPointer { .. } => "seed-without-pointer",
-        }
-    }
-
-    /// #957: log a failed node step with its KIND, the STEP it failed at and the MILLISECONDS it
-    /// took, then hand the error back. Without the kind a `NumberTaken` and a timeout read alike;
-    /// without the step the line says a write failed but not which of list, lesson n of m, record or
-    /// pointer; without the time the second cause of #957 (a node that confirms later than the wait)
-    /// is invisible again.
-    fn step_failed<T>(
-        step: &str,
-        domain: &str,
-        started: std::time::Instant,
-        err: StoreError,
-    ) -> Result<T, StoreError> {
-        jack_provider::debug::log(&format!(
-            "#957: node step `{step}` for `{domain}` failed after {} ms: kind={} ({err})",
-            started.elapsed().as_millis(),
-            Self::kind_of(&err)
-        ));
-        Err(err)
-    }
-
     fn write_generation_to_node(
         &self,
         scope: &LessonScope,
         generation: &Generation,
     ) -> Result<Generation, StoreError> {
-        let started = std::time::Instant::now();
-        let existing = match self.rows_with_ids(scope) {
-            Ok(rows) => rows,
-            Err(err) => {
-                return Self::step_failed("list", &scope.lesson_domain(), started, err);
-            }
-        };
-        self.write_generation_with(scope, generation, &existing)
-    }
-
-    /// The same write off rows the caller has ALREADY read (#964 L6: one listing per pass).
-    ///
-    /// `existing` is used only to recognise lesson rows an earlier, failed attempt of this same set
-    /// already wrote (#428), so it may be the listing taken before this pass copied anything.
-    fn write_generation_with(
-        &self,
-        scope: &LessonScope,
-        generation: &Generation,
-        existing: &[(String, Value)],
-    ) -> Result<Generation, StoreError> {
         let domain = scope.lesson_domain();
-        let started = std::time::Instant::now();
+        let existing = self.rows_with_ids(scope)?;
         let mut lessons = Vec::with_capacity(generation.lessons.len());
-        let total = generation.lessons.len();
         for (position, lesson) in generation.lessons.iter().enumerate() {
             let memory_id = match existing.iter().find(|(_id, value)| {
                 Self::is_own_lesson_row(value, generation.gen, position, lesson)
             }) {
                 Some((id, _value)) => id.clone(),
-                None => {
-                    let step = format!("lesson {} of {}", position + 1, total);
-                    match self.node.write_memory(
-                        &domain,
-                        &lesson_to_value(lesson, generation.gen, position).to_string(),
-                    ) {
-                        Ok(id) => id,
-                        Err(err) => return Self::step_failed(&step, &domain, started, err),
-                    }
-                }
+                None => self.node.write_memory(
+                    &domain,
+                    &lesson_to_value(lesson, generation.gen, position).to_string(),
+                )?,
             };
             let mut stored = lesson.clone();
             stored.id = memory_id;
@@ -929,13 +276,9 @@ impl NodeLessonStore {
             from_failure: generation.from_failure.clone(),
             trial: generation.trial,
         };
-        match self
-            .node
-            .write_memory(&domain, &stored.to_value().to_string())
-        {
-            Ok(_) => Ok(stored),
-            Err(err) => Self::step_failed("record", &domain, started, err),
-        }
+        self.node
+            .write_memory(&domain, &stored.to_value().to_string())?;
+        Ok(stored)
     }
 
     /// Carry `generation`'s trial and status from the file store to the node, when the node does
@@ -960,12 +303,7 @@ impl NodeLessonStore {
         if trial != Trial::default()
             && Self::trial_in(node_rows, generation.gen) == Trial::default()
         {
-            // Straight to the NODE: the file already holds this trial, it is the node that is being
-            // brought up to the file, and `put_trial` would write the file back to itself (#957).
-            self.write_record(
-                scope,
-                &Self::flat_row("trial", generation.gen, &trial.to_value()),
-            )?;
+            self.put_trial(scope, generation.gen, trial)?;
             wrote = true;
         }
         let status = self.fallback.status_of(scope, generation.gen)?;
@@ -974,11 +312,7 @@ impl NodeLessonStore {
         let has_carry = status != GenerationStatus::Candidate || paired.is_some();
         let node_is_empty = node_status == GenerationStatus::Candidate && node_paired.is_none();
         if has_carry && node_is_empty {
-            let mut fields = json!({ "status": status.as_str() });
-            if let (Some(object), Some(paired)) = (fields.as_object_mut(), paired) {
-                object.insert("paired".to_string(), paired.to_value());
-            }
-            self.write_record(scope, &Self::flat_row("status", generation.gen, &fields))?;
+            self.put_status(scope, generation.gen, status, paired)?;
             wrote = true;
         }
         Ok(wrote)
@@ -1056,10 +390,7 @@ impl NodeLessonStore {
         if failed.is_none() {
             for generation in pending {
                 let carried = (|| -> Result<(), StoreError> {
-                    let stored = self.write_generation_to_node(scope, generation)?;
-                    // The node minted the ids: amend them into the file's line, which minted `l<n>`
-                    // ones, so the store that is read names the ids the node holds (#957).
-                    self.fallback.amend_generation(scope, &stored)?;
+                    self.write_generation_to_node(scope, generation)?;
                     // Trials and statuses are carried too, so a migrated generation keeps its
                     // score.
                     let rows = self.rows(scope)?;
@@ -1103,37 +434,23 @@ impl NodeLessonStore {
         self.put_pointer(&pointer)?;
         Ok(migrated)
     }
-
-    /// #957: PULL, then PUSH, one scope — the whole node side of the store.
-    ///
-    /// The pull runs once per scope per process (`pulled`), because it is the session-start job: a
-    /// complete set another machine left on the node is brought into the file. Every later call is
-    /// the push half alone. A pull failure is logged and the push still runs — a node that cannot be
-    /// read must not stop a write being copied.
-    fn sync_scope(&self, scope: &LessonScope, pull: bool) -> Result<(), StoreError> {
-        if pull {
-            // A failed pull is logged and the push still runs: a node that cannot be read now must
-            // not stop a write being copied, and the next start pulls again.
-            if let Err(err) = self.pull_scope(scope) {
-                jack_provider::debug::log(&format!(
-                    "#957: the pull of `{}` failed ({err}); the session runs on the file alone",
-                    scope.lesson_domain()
-                ));
-            }
-        }
-        self.push_scope(scope)
-    }
 }
 
 impl LessonStorage for NodeLessonStore {
-    /// #957: the FILE, and only the file — one read, no network, whatever the node is doing. The
-    /// node is a copy kept current by the background pass, so it is never consulted here.
     fn generations(&self, scope: &LessonScope) -> Result<Vec<Generation>, StoreError> {
-        self.fallback.generations(scope)
+        match self.node_generations(scope) {
+            Ok(generations) => Ok(generations),
+            Err(StoreError::Io(_)) => self.fallback.generations(scope),
+            Err(err) => Err(err),
+        }
     }
 
     fn pointer(&self, scope: &LessonScope) -> Result<Option<LessonPointer>, StoreError> {
-        self.fallback.pointer(scope)
+        match self.node_pointer(scope) {
+            Ok(pointer) => Ok(pointer),
+            Err(StoreError::Io(_)) => self.fallback.pointer(scope),
+            Err(err) => Err(err),
+        }
     }
 
     /// #880 H1: without this the cold-start borrow never fired in a live session.
@@ -1162,17 +479,29 @@ impl LessonStorage for NodeLessonStore {
         scope: &LessonScope,
         generation: &Generation,
     ) -> Result<(), StoreError> {
-        // #957: the file holds the set and decides the numbers; the background push copies it. The
-        // duplicate check is the file's own (`NumberTaken`), so it is exact for the store that is
-        // read, and a node that is unreachable cannot turn a write into a failure.
-        self.fallback.put_generation(scope, generation)?;
-        self.enqueue_push(scope);
+        let existing = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => return self.fallback.put_generation(scope, generation),
+            other => other?,
+        };
+        if existing.iter().any(|stored| stored.gen == generation.gen) {
+            return Err(StoreError::NumberTaken {
+                scope: scope.lesson_domain(),
+                gen: generation.gen,
+            });
+        }
+        let stored = self.write_generation_to_node(scope, generation)?;
+        // Best effort: the node is authoritative and the mirror only serves offline reads — and a
+        // migrated generation already exists in the file it came from.
+        let _ = self.fallback.put_generation(scope, &stored);
         Ok(())
     }
 
     fn put_pointer(&self, pointer: &LessonPointer) -> Result<(), StoreError> {
         let scope = &pointer.scope;
-        let generations = self.generations(scope)?;
+        let generations = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => return self.fallback.put_pointer(pointer),
+            other => other?,
+        };
         if !generations.iter().any(|stored| stored.gen == pointer.live) {
             return Err(StoreError::MissingGeneration {
                 scope: scope.lesson_domain(),
@@ -1185,9 +514,9 @@ impl LessonStorage for NodeLessonStore {
                 gen: pointer.best,
             });
         }
-        // #957: the pointer goes to the file, beside the set it names, in one place. The background
-        // push publishes the pair on the node; nothing in the turn waits for that.
-        self.fallback.put_pointer(pointer)
+        self.write_record(scope, &pointer.to_value())?;
+        let _ = self.fallback.put_pointer(pointer);
+        Ok(())
     }
 
     fn commit_pointer(
@@ -1196,8 +525,12 @@ impl LessonStorage for NodeLessonStore {
         expected_live: Option<u64>,
     ) -> Result<(), StoreError> {
         let scope = &pointer.scope;
-        // #957: the file is the only store read, so the compare-and-set compares against it.
-        let current = self.fallback.pointer(scope)?;
+        let current = match self.node_pointer(scope) {
+            Err(StoreError::Io(_)) => {
+                return self.fallback.commit_pointer(pointer, expected_live);
+            }
+            other => other?,
+        };
         let found = current.as_ref().map(|pointer| pointer.live);
         if found != expected_live {
             return Err(StoreError::Stale {
@@ -1209,18 +542,6 @@ impl LessonStorage for NodeLessonStore {
         self.put_pointer(pointer)
     }
 
-    /// #957: append, file first.
-    ///
-    /// The node is a whole network round trip and, since #957, can confirm later than any wait worth
-    /// putting at the end of a session. So the set is written to the file store FIRST — no network,
-    /// milliseconds, complete — and that counts as stored. The node copy is the tail of the write and
-    /// runs in the background; an interrupted copy is pending and the next start's migration repeats
-    /// it, so nothing is lost and nothing is sent twice.
-    ///
-    /// Every kind of node error falls back, not only [`StoreError::Io`]: `NumberTaken`, `Malformed`,
-    /// `Stale` and `MissingGeneration` used to escape a store that had a healthy file beside it, and
-    /// a half-written generation (a lesson row without its record) made `NumberTaken` recur for
-    /// ever. With the file owning the write, the node can fail in any way at all.
     fn append_generation(
         &self,
         scope: &LessonScope,
@@ -1232,56 +553,49 @@ impl LessonStorage for NodeLessonStore {
             .write_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The file store is the writer now; the number it picks is the generation number.
-        let started = std::time::Instant::now();
-        let stored = match self
-            .fallback
-            .append_generation(scope, lessons, from_failure, cap)
-        {
-            Ok(stored) => {
-                // The file is the store, so a landed write is the fault gone (#957 vitals).
-                let _ = std::fs::remove_file(
-                    health_dir(self.fallback.root()).join(format!("{}.fault", marker_name(scope))),
-                );
-                stored
+        let existing = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => {
+                return self
+                    .fallback
+                    .append_generation(scope, lessons, from_failure, cap);
             }
-            Err(err) => {
-                // A failed write to the FILE is the one fault that loses something outright, and it
-                // is the store a session reads — so it is recorded durably, not only logged (#957).
-                file_fault_marker(self.fallback.root(), scope, &err.to_string());
-                jack_provider::debug::log(&format!(
-                    "#957: the file write for `{}` FAILED ({err}); the set is not stored",
-                    scope.lesson_domain()
-                ));
-                return Err(err);
-            }
+            other => other?,
         };
-        jack_provider::debug::log(&format!(
-            "#957: generation {} for `{}` is stored in the file ({} ms, {} lessons); the SAGE copy \
-             follows in the background",
-            stored.gen,
-            scope.lesson_domain(),
-            started.elapsed().as_millis(),
-            stored.lessons.len()
-        ));
-        self.enqueue_push(scope);
+        let next = existing.iter().map(|stored| stored.gen).max().unwrap_or(0) + 1;
+        let generation = Generation::new(next, lessons, from_failure, cap)?;
+        let stored = self.write_generation_to_node(scope, &generation)?;
+        let _ = self.fallback.put_generation(scope, &stored);
         Ok(stored)
     }
 
     fn trial_of(&self, scope: &LessonScope, gen: u64) -> Result<Trial, StoreError> {
-        self.fallback.trial_of(scope, gen)
+        match self.node_trial(scope, gen) {
+            Ok(trial) => Ok(trial),
+            Err(StoreError::Io(_)) => self.fallback.trial_of(scope, gen),
+            Err(err) => Err(err),
+        }
     }
 
     fn put_trial(&self, scope: &LessonScope, gen: u64, trial: Trial) -> Result<(), StoreError> {
-        let existing = self.generations(scope)?;
+        let existing = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => return self.fallback.put_trial(scope, gen, trial),
+            other => other?,
+        };
         if !existing.iter().any(|stored| stored.gen == gen) {
             return Err(StoreError::MissingGeneration {
                 scope: scope.lesson_domain(),
                 gen,
             });
         }
-        self.fallback.put_trial(scope, gen, trial)?;
-        self.enqueue_push(scope);
+        let record = json!({
+            "record": "trial",
+            "gen": gen,
+            "successes": trial.successes,
+            "tasks": trial.tasks,
+            "matched_tasks": trial.matched_tasks,
+        });
+        self.write_record(scope, &record)?;
+        let _ = self.fallback.put_trial(scope, gen, trial);
         Ok(())
     }
 
@@ -1293,25 +607,46 @@ impl LessonStorage for NodeLessonStore {
         tasks: u64,
         matched_tasks: u64,
     ) -> Result<Trial, StoreError> {
-        let existing = self.generations(scope)?;
+        let existing = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => {
+                return self
+                    .fallback
+                    .bump_trial(scope, gen, successes, tasks, matched_tasks);
+            }
+            other => other?,
+        };
         if !existing.iter().any(|stored| stored.gen == gen) {
             return Err(StoreError::MissingGeneration {
                 scope: scope.lesson_domain(),
                 gen,
             });
         }
-        let current = self.trial_of(scope, gen)?;
+        let current = self.node_trial(scope, gen)?;
         let next = Trial {
             successes: current.successes.saturating_add(successes),
             tasks: current.tasks.saturating_add(tasks),
             matched_tasks: current.matched_tasks.saturating_add(matched_tasks),
         };
-        self.fallback.put_trial(scope, gen, next)?;
-        self.enqueue_push(scope);
+        self.write_record(
+            scope,
+            &json!({
+                "record": "trial",
+                "gen": gen,
+                "successes": next.successes,
+                "tasks": next.tasks,
+                "matched_tasks": next.matched_tasks,
+            }),
+        )?;
+        let _ = self.fallback.put_trial(scope, gen, next);
         Ok(next)
     }
+
     fn status_of(&self, scope: &LessonScope, gen: u64) -> Result<GenerationStatus, StoreError> {
-        self.fallback.status_of(scope, gen)
+        match self.node_status(scope, gen) {
+            Ok((status, _)) => Ok(status),
+            Err(StoreError::Io(_)) => self.fallback.status_of(scope, gen),
+            Err(err) => Err(err),
+        }
     }
 
     fn paired_of(
@@ -1319,7 +654,11 @@ impl LessonStorage for NodeLessonStore {
         scope: &LessonScope,
         gen: u64,
     ) -> Result<Option<PairedOutcome>, StoreError> {
-        self.fallback.paired_of(scope, gen)
+        match self.node_status(scope, gen) {
+            Ok((_, paired)) => Ok(paired),
+            Err(StoreError::Io(_)) => self.fallback.paired_of(scope, gen),
+            Err(err) => Err(err),
+        }
     }
 
     fn put_status(
@@ -1329,36 +668,27 @@ impl LessonStorage for NodeLessonStore {
         status: GenerationStatus,
         paired: Option<PairedOutcome>,
     ) -> Result<(), StoreError> {
-        let existing = self.generations(scope)?;
+        let existing = match self.node_generations(scope) {
+            Err(StoreError::Io(_)) => {
+                return self.fallback.put_status(scope, gen, status, paired);
+            }
+            other => other?,
+        };
         if !existing.iter().any(|stored| stored.gen == gen) {
             return Err(StoreError::MissingGeneration {
                 scope: scope.lesson_domain(),
                 gen,
             });
         }
-        self.fallback.put_status(scope, gen, status, paired)?;
-        self.enqueue_push(scope);
+        let record = json!({
+            "record": "status",
+            "gen": gen,
+            "status": status.as_str(),
+            "paired": paired.map(PairedOutcome::to_value),
+        });
+        self.write_record(scope, &record)?;
+        let _ = self.fallback.put_status(scope, gen, status, paired);
         Ok(())
-    }
-
-    /// #957 point 4(a): append one failure record for a failed turn.
-    ///
-    /// A failure record names no generation, so — unlike `put_status` — there is nothing to check
-    /// against the stored sets and nothing here can make a turn's own failure write fail.
-    ///
-    /// #964 M6: no push is enqueued, because the push does not carry this log — `push_scope` writes
-    /// lessons, the generation, trial and status only. The record stays in the file, which is the
-    /// store; a peer lane reads its own file. The doc here used to promise a copy that never came.
-    fn record_failure(
-        &self,
-        scope: &LessonScope,
-        record: &FailureRecord,
-    ) -> Result<(), StoreError> {
-        self.fallback.record_failure(scope, record)
-    }
-
-    fn failures(&self, scope: &LessonScope) -> Result<Vec<FailureRecord>, StoreError> {
-        self.fallback.failures(scope)
     }
 }
 
@@ -1549,23 +879,13 @@ impl LessonNode for MemoryLessonNode {
     }
 
     fn list_memories(&self, _domain: &str) -> Result<Vec<(String, String)>, StoreError> {
-        // #957: the real route answers `sort=newest` under a LIMIT, so the OLDEST rows are what fall
-        // past the cut — a stand-in that returned every row would hide exactly the defect the
-        // 250-row row exists for. The response is then reversed back to oldest-first, as `wire.rs`
-        // does, so insertion order stays the caller's reading order.
-        let rows = self.rows();
-        let cut = rows
-            .len()
-            .saturating_sub(jack_sage::LESSON_LIST_LIMIT as usize);
-        Ok(rows.into_iter().skip(cut).collect())
+        Ok(self.rows())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The log bound is asserted directly, and it has no non-test reader here.
-    use jack_core::reasoning::FAILURE_KEEP;
 
     fn scope() -> LessonScope {
         LessonScope {
@@ -1615,72 +935,8 @@ mod tests {
         NodeLessonStore::new(node, Arc::new(LessonFileStore::open(dir.to_path_buf())))
     }
 
-    /// The same, over the node trait rather than one double, so a row can hand in whichever double
-    /// it needs (the L6 row counts requests on `RecordingNode`).
-    fn store_dyn(node: Arc<dyn LessonNode>, dir: &std::path::Path) -> NodeLessonStore {
-        NodeLessonStore::new(node, Arc::new(LessonFileStore::open(dir.to_path_buf())))
-    }
-
     fn store_flaky(node: Arc<FlakyNode>, dir: &std::path::Path) -> NodeLessonStore {
         NodeLessonStore::new(node, Arc::new(LessonFileStore::open(dir.to_path_buf())))
-    }
-
-    /// #957 RED: the live set must be FOUND in a domain of 250 rows.
-    ///
-    /// `GET /v1/memory/list` answers `sort=newest` under one LIMIT and has no continuation cursor, so
-    /// the OLDEST rows are what fall past the cut: at the old limit of 200, a generation sitting at the
-    /// head of a 250-row domain was never fetched and the pull silently lost it. The set here is put at
-    /// the head and buried under filler rows, which is that domain exactly.
-    #[test]
-    fn the_pull_finds_a_live_set_in_a_domain_of_250_rows() {
-        let node = Arc::new(MemoryLessonNode::new());
-        let source = tempdir::TempDir::new("lessons-250-source").unwrap();
-        let scope = scope();
-
-        // The set is the OLDEST thing in the domain: written first, then pushed.
-        let writer = store(Arc::clone(&node), source.path());
-        writer
-            .append_generation(&scope, vec![lesson()], None, 8)
-            .unwrap();
-        // The pointer is what the pull adopts; without it the node holds a set nothing names.
-        writer
-            .put_pointer(&LessonPointer {
-                scope: scope.clone(),
-                live: 1,
-                best: 1,
-            })
-            .unwrap();
-        writer.flush_node_copy();
-        // Buried far past the old 200-row cut, so only a limit that reaches 250 can see it.
-        for n in 0..248 {
-            node.write_memory(
-                &scope.lesson_domain(),
-                &format!("{{\"record\":\"filler\",\"n\":{n}}}"),
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            node.rows().len(),
-            251,
-            "one lesson, one generation, one pointer, 248 filler"
-        );
-
-        // A FRESH file pulls from a node that already holds the set, which is a second machine.
-        let target = tempdir::TempDir::new("lessons-250-target").unwrap();
-        let puller = store(Arc::clone(&node), target.path());
-        puller.pull_scope(&scope).unwrap();
-
-        let pulled = puller.generations(&scope).unwrap();
-        assert_eq!(
-            pulled.len(),
-            1,
-            "the set at the head of a 250-row domain must be pulled, got {pulled:?}"
-        );
-        assert_eq!(pulled[0].lessons.len(), 1);
-        assert!(
-            puller.pointer(&scope).unwrap().is_some(),
-            "the pointer follows the set, so the pulled one becomes live here too"
-        );
     }
 
     #[test]
@@ -1690,33 +946,23 @@ mod tests {
         let store = store(Arc::clone(&node), dir.path());
         let scope = scope();
 
-        // #957: what the append returns is the FILE's record, written with no network, so its ids are
-        // the file's own. The node's ids arrive with the copy and are amended into the file.
         let stored = store
             .append_generation(&scope, vec![lesson()], None, 8)
             .unwrap();
         assert_eq!(stored.gen, 1);
         assert_eq!(stored.lessons.len(), 1);
-        store.flush_node_copy();
+        assert!(
+            stored.lessons[0].id.starts_with("mem-"),
+            "the lesson id must be the node memory id, got {}",
+            stored.lessons[0].id
+        );
 
         let read = store.generations(&scope).unwrap();
-        assert_eq!(read.len(), 1);
-        assert_eq!(read[0].gen, stored.gen);
+        assert_eq!(read, vec![stored.clone()]);
+        assert_eq!(read[0].lessons[0].id, stored.lessons[0].id);
         assert!(
-            read[0].lessons[0].id.starts_with("mem-"),
-            "the lesson id must be the node memory id, got {}",
-            read[0].lessons[0].id
-        );
-        // The file converged on the node's id: a file-ahead read must not hand out the file's `l0`.
-        assert_eq!(
-            store.fallback.generations(&scope).unwrap()[0].lessons[0].id,
-            read[0].lessons[0].id,
-            "the node's ids must be written back into the file"
-        );
-        let id = read[0].lessons[0].id.clone();
-        assert!(
-            node.rows().iter().any(|(row_id, content)| {
-                row_id == &id && content.contains("\"record\":\"lesson\"")
+            node.rows().iter().any(|(id, content)| {
+                id == &stored.lessons[0].id && content.contains("\"record\":\"lesson\"")
             }),
             "the lesson must be a real memory row in the lesson domain"
         );
@@ -1975,16 +1221,7 @@ mod tests {
         let stored = store
             .append_generation(&scope, vec![lesson()], None, 8)
             .unwrap();
-        // #957: the append returns the FILE's record and writes no network, so the node id arrives
-        // with the copy. An outcome report names a node id, so it can only be sent once the copy has
-        // run — that is the id the file is amended to as well.
-        store.flush_node_copy();
-        let id = store.generations(&scope).unwrap()[0].lessons[0].id.clone();
-        assert!(
-            id.starts_with("mem-"),
-            "the id an outcome report names must be the node's, got {id} (file record {})",
-            stored.lessons[0].id
-        );
+        let id = stored.lessons[0].id.clone();
 
         assert!(
             node.report_outcome(&id, "helped"),
@@ -1994,783 +1231,6 @@ mod tests {
             node.outcomes(),
             vec![(id.clone(), "helped".to_string())],
             "the accepted report must land as a memory_outcomes row"
-        );
-    }
-
-    /// A node whose WRITE blocks until the gate is opened, and which counts its list calls.
-    ///
-    /// It is the slow node the brief's timings are about: a copy that takes 40 s, or one that never
-    /// finishes, must not be waited for by the turn.
-    struct GatedNode {
-        inner: MemoryLessonNode,
-        open: Mutex<bool>,
-        cv: std::sync::Condvar,
-        lists: AtomicU64,
-    }
-
-    impl GatedNode {
-        /// A node that never confirms: the gate starts shut and stays shut.
-        fn never_confirms() -> Self {
-            Self {
-                inner: MemoryLessonNode::new(),
-                open: Mutex::new(false),
-                cv: std::sync::Condvar::new(),
-                lists: AtomicU64::new(0),
-            }
-        }
-
-        fn open_gate(&self) {
-            *self
-                .open
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-            self.cv.notify_all();
-        }
-
-        fn lists(&self) -> u64 {
-            self.lists.load(Ordering::SeqCst)
-        }
-    }
-
-    impl LessonNode for GatedNode {
-        fn write_memory(&self, domain: &str, content: &str) -> Result<String, StoreError> {
-            let mut open = self
-                .open
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while !*open {
-                open = self
-                    .cv
-                    .wait(open)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            drop(open);
-            self.inner.write_memory(domain, content)
-        }
-
-        fn list_memories(&self, domain: &str) -> Result<Vec<(String, String)>, StoreError> {
-            self.lists.fetch_add(1, Ordering::SeqCst);
-            self.inner.list_memories(domain)
-        }
-    }
-
-    fn store_gated(node: Arc<GatedNode>, dir: &std::path::Path) -> NodeLessonStore {
-        NodeLessonStore::new(node, Arc::new(LessonFileStore::open(dir.to_path_buf())))
-    }
-
-    fn store_recording(node: Arc<RecordingNode>, dir: &std::path::Path) -> NodeLessonStore {
-        NodeLessonStore::new(node, Arc::new(LessonFileStore::open(dir.to_path_buf())))
-    }
-
-    /// #957 RED, the brief's case (a): the NODE is ahead — another machine wrote there, or the file
-    /// was restored from an older copy. The file's numbers alone give this append 4; the node already
-    /// holds a DIFFERENT set under 4, so the copy found a 4, called it done and the new set was lost
-    /// without a line in the log.
-    #[test]
-    fn a_set_appended_under_a_number_the_node_uses_for_another_set_is_kept() {
-        let dir = tempdir::TempDir::new("lessons-node-ahead").unwrap();
-        let scope = scope();
-        let node = Arc::new(MemoryLessonNode::new());
-        let store = store(Arc::clone(&node), dir.path());
-        // The node is ahead: numbers 1..8, and its 4 is a different set from anything local.
-        for gen in 1..=8u64 {
-            let set = if gen == 4 { second_lesson() } else { lesson() };
-            let generation = Generation::new(gen, vec![set], None, 8).unwrap();
-            store.write_generation_to_node(&scope, &generation).unwrap();
-        }
-        // The file is behind: three generations of its own, so its next number is 4.
-        for _ in 0..3 {
-            store
-                .fallback
-                .append_generation(&scope, vec![lesson()], None, 8)
-                .unwrap();
-        }
-        let stored = store
-            .append_generation(&scope, vec![lesson()], Some("the fifth".into()), 8)
-            .unwrap();
-        assert_eq!(stored.gen, 4, "the file numbers from the file alone");
-        // Counted BEFORE the copy: the worker's first pass also pulls, which legitimately adds the
-        // node's own sets to the file.
-        assert_eq!(
-            LessonFileStore::open(dir.path().to_path_buf())
-                .generations(&scope)
-                .unwrap()
-                .len(),
-            4,
-            "nothing local is dropped either"
-        );
-
-        store.flush_node_copy();
-        // After the copy the file legitimately also holds the node's own sets: the worker's first
-        // pass pulls them. What must hold is that none of the four local ones was dropped.
-        let local: Vec<u64> = LessonFileStore::open(dir.path().to_path_buf())
-            .generations(&scope)
-            .unwrap()
-            .iter()
-            .map(|generation| generation.gen)
-            .collect();
-        for gen in 1..=4u64 {
-            assert!(
-                local.contains(&gen),
-                "local generation {gen} was dropped: {local:?}"
-            );
-        }
-        // The pull runs at the start of a session; drive it directly so a failure names itself.
-        store.pull_scope(&scope).unwrap();
-        let on_node = NodeLessonStore::generations_in(&node_records(&node.rows())).unwrap();
-        let kept = on_node
-            .iter()
-            .find(|generation| generation.from_failure.as_deref() == Some("the fifth"))
-            .expect("the appended set must reach the node instead of being lost");
-        assert_ne!(
-            kept.gen, 4,
-            "it must be written under a free number, never over the node's own 4"
-        );
-        let own = on_node
-            .iter()
-            .find(|generation| generation.gen == 4)
-            .expect("the node's own 4 is still there");
-        assert_eq!(
-            own.lessons[0].cue,
-            second_lesson().cue,
-            "the node's set keeps its number and its content"
-        );
-    }
-
-    /// #957 P1 RED: a start must not GROW the node. Numbers are not identity — the same set under
-    /// another number is the same set, and a repeat start that compared by number re-uploaded it
-    /// (six starts made six sets on the node from three local ones).
-    ///
-    /// The numbers replay the operator's own node: hers have gaps, so a file at 1,2 against a node
-    /// at 1,2,8 was the tail again under 4,5,6,7,8.
-    #[test]
-    fn a_repeat_start_does_not_grow_the_node_with_copies_of_sets_it_has() {
-        /// Six starts of one project, then the set count on the node.
-        fn sets_after_six_starts(local_gens: &[u64], node_gens: &[u64]) -> (usize, usize) {
-            let dir = tempdir::TempDir::new("lessons-sync-by-content").unwrap();
-            let scope = scope();
-            let node = Arc::new(MemoryLessonNode::new());
-            let store = store(Arc::clone(&node), dir.path());
-            // The node holds its sets; every one is `lesson()`, so the file's copies are the SAME
-            // sets under other numbers — exactly what a replay produces.
-            for gen in node_gens {
-                let generation = Generation::new(*gen, vec![lesson()], None, 8).unwrap();
-                store.write_generation_to_node(&scope, &generation).unwrap();
-            }
-            for gen in local_gens {
-                store
-                    .fallback
-                    .put_generation(
-                        &scope,
-                        &Generation::new(*gen, vec![lesson()], None, 8).unwrap(),
-                    )
-                    .unwrap();
-            }
-            for _ in 0..6 {
-                store.push_scope(&scope).unwrap();
-            }
-            let on_node_len = NodeLessonStore::generations_in(&node_records(&node.rows()))
-                .unwrap()
-                .len();
-            let on_file_len = store.fallback.generations(&scope).unwrap().len();
-            (on_node_len, on_file_len)
-        }
-
-        // Case 1: same number, other content could not be told apart, so 3..8 were written again.
-        let (on_node, on_file) = sets_after_six_starts(&[1, 2, 3], &[1, 2, 3]);
-        assert_eq!(
-            (on_node, on_file),
-            (3, 3),
-            "six starts over three already-present sets must leave three, got node {on_node} file \
-             {on_file}"
-        );
-
-        // Case 2: a number gap on the node. The file's 1..5 are all the same set the node ALREADY
-        // holds under 1,2 — a gap is an addressing fact, not a reason to write the tail again. The
-        // push does not pull, so the node's own 8 stays off the file and the FILE count does not move.
-        let (on_node, on_file) = sets_after_six_starts(&[1, 2, 3, 4, 5], &[1, 2, 8]);
-        assert_eq!(
-            (on_node, on_file),
-            (3, 5),
-            "a gap on the node must not re-upload the tail the node already has, got node {on_node} \
-             file {on_file}"
-        );
-    }
-
-    /// #957 P2 RED: the pointer is ONE fact, so a push may not add a row for it when the node
-    /// already says the same thing — every push wrote it, one more row each start, towards the very
-    /// list limit P3 is about.
-    ///
-    /// It must still be written when it DIFFERS, and it must name the number the set has on the
-    /// node, which is not always the file's own number.
-    #[test]
-    fn a_push_writes_the_pointer_only_when_it_differs() {
-        let dir = tempdir::TempDir::new("lessons-pointer-once").unwrap();
-        let scope = scope();
-        let node = Arc::new(MemoryLessonNode::new());
-        let store = store(Arc::clone(&node), dir.path());
-        store
-            .fallback
-            .append_generation(&scope, vec![lesson()], None, 8)
-            .unwrap();
-        store
-            .fallback
-            .put_pointer(&LessonPointer {
-                scope: scope.clone(),
-                live: 1,
-                best: 1,
-            })
-            .unwrap();
-
-        let pointer_rows = |node: &MemoryLessonNode| {
-            node_records(&node.rows())
-                .iter()
-                .filter(|value| record_of(value) == Some("pointer"))
-                .count()
-        };
-        store.push_scope(&scope).unwrap();
-        assert_eq!(pointer_rows(&node), 1, "the first push writes the pointer");
-        for _ in 0..5 {
-            store.push_scope(&scope).unwrap();
-        }
-        assert_eq!(
-            pointer_rows(&node),
-            1,
-            "five more pushes over the same pointer must not add a row each"
-        );
-
-        // A pointer that DIFFERS is written, and on this node the set is 1, so it says 1.
-        store
-            .fallback
-            .append_generation(&scope, vec![second_lesson()], None, 8)
-            .unwrap();
-        store
-            .fallback
-            .put_pointer(&LessonPointer {
-                scope: scope.clone(),
-                live: 2,
-                best: 2,
-            })
-            .unwrap();
-        store.push_scope(&scope).unwrap();
-        assert_eq!(pointer_rows(&node), 2, "a moved pointer is one new row");
-        let last = node_records(&node.rows())
-            .into_iter()
-            .rfind(|value| record_of(value) == Some("pointer"))
-            .expect("the moved pointer is on the node");
-        assert_eq!(
-            last.get("live").and_then(Value::as_u64),
-            Some(2),
-            "the pointer must name the number the set has THERE, got {last}"
-        );
-    }
-
-    /// #964 H1 RED: a set whose `avoid` was flipped locally is NOT the node's older copy, and the push
-    /// must leave the flip in the file while writing the flipped set to the node.
-    ///
-    /// The bug: `same_set` compared cue and instruction only, so a flipped set read as "already on the
-    /// node" — the hit path amended the file's line from the NODE's lessons and reverted the flip in
-    /// the one store that is read, and the node never saw the flip at all. This is the case that
-    /// matters for PR 2, where a `prefer` becomes an `avoid`.
-    #[test]
-    fn a_locally_flipped_avoid_pushes_as_a_new_set_and_stays_in_the_file() {
-        let dir = tempdir::TempDir::new("lessons-h1-flip").unwrap();
-        let scope = scope();
-        let node = Arc::new(MemoryLessonNode::new());
-        let store = store(Arc::clone(&node), dir.path());
-
-        store
-            .fallback
-            .append_generation(&scope, vec![lesson()], None, 8)
-            .unwrap();
-        store.push_scope(&scope).unwrap();
-        let after_first = node
-            .rows()
-            .iter()
-            .filter(|(_id, content)| content.contains("\"record\":\"generation\""))
-            .count();
-        assert_eq!(after_first, 1, "the first push copies the set");
-
-        // Flip the verb locally: the same cue and instruction, a different thing to do.
-        let mut flipped = store.fallback.generations(&scope).unwrap().remove(0);
-        flipped.lessons[0].avoid = Some("narrow".into());
-        flipped.lessons[0].prefer = None;
-        store.fallback.amend_generation(&scope, &flipped).unwrap();
-
-        store.push_scope(&scope).unwrap();
-
-        let read = store.generations(&scope).unwrap();
-        assert_eq!(
-            read[0].lessons[0].avoid.as_deref(),
-            Some("narrow"),
-            "the file is the store: the flip must survive the push, got {:?}",
-            read[0].lessons[0]
-        );
-        assert_eq!(
-            read[0].lessons[0].prefer, None,
-            "and the flipped-away prefer must not come back"
-        );
-        let node_sets: Vec<Value> = node_records(&node.rows())
-            .into_iter()
-            .filter(|value| record_of(value) == Some("generation"))
-            .collect();
-        assert!(
-            node_sets.len() >= 2,
-            "the flipped set is a NEW set on the node, not a hit on the unflipped one: {node_sets:?}"
-        );
-        assert!(
-            node_sets
-                .last()
-                .is_some_and(|set| set.to_string().contains("\"avoid\":\"narrow\"")),
-            "and a copy carrying the flip is on the node, got {node_sets:?}"
-        );
-    }
-
-    /// #964 M1 RED: a node pointer whose `best` names no stored set must not make the pull fail.
-    ///
-    /// The file store's `put_pointer` checks BOTH fields, and `sync_scope` only LOGS a pull error — so
-    /// one such pointer (another agent's `best`, or one that never migrated) cost the whole pull on
-    /// every start, forever. `best` is recorded, never followed, so it is clamped to `live`.
-    #[test]
-    fn a_node_pointer_whose_best_names_nothing_still_gets_adopted() {
-        let source = tempdir::TempDir::new("lessons-m1-source").unwrap();
-        let scope = scope();
-        let node = Arc::new(MemoryLessonNode::new());
-        let writer = store(Arc::clone(&node), source.path());
-        writer
-            .append_generation(&scope, vec![lesson()], None, 8)
-            .unwrap();
-        writer.push_scope(&scope).unwrap();
-        // Through the RAW node double, so the file store's own check cannot clamp it on the way out.
-        node.write_memory(
-            &scope.lesson_domain(),
-            &json!({
-                "record": "pointer",
-                "scope": scope.to_value(),
-                "live": 1,
-                "best": 9,
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let target = tempdir::TempDir::new("lessons-m1-target").unwrap();
-        let puller = store(Arc::clone(&node), target.path());
-        puller
-            .pull_scope(&scope)
-            .expect("a pointer with an unbacked best must not fail the pull");
-        let adopted = puller
-            .pointer(&scope)
-            .unwrap()
-            .expect("the pointer is adopted for the live it does back");
-        assert_eq!(adopted.live, 1);
-        assert_eq!(adopted.best, 1, "best is clamped to live, got {adopted:?}");
-    }
-
-    /// #964 M2 RED: what comes FROM the node is bounded. A 300 KB instruction is cut at the mark, and
-    /// one row that is not JSON skips THAT ROW rather than the scope.
-    #[test]
-    fn an_enormous_node_instruction_is_bounded_and_a_bad_row_only_skips_itself() {
-        let source = tempdir::TempDir::new("lessons-m2-source").unwrap();
-        let scope = scope();
-        let node = Arc::new(MemoryLessonNode::new());
-        let writer = store(Arc::clone(&node), source.path());
-        let mut huge = lesson();
-        huge.instruction = "x".repeat(300 * 1024);
-        writer
-            .append_generation(&scope, vec![huge], None, 8)
-            .unwrap();
-        writer
-            .put_pointer(&LessonPointer {
-                scope: scope.clone(),
-                live: 1,
-                best: 1,
-            })
-            .unwrap();
-        writer.push_scope(&scope).unwrap();
-        // A row that is not JSON at all, in the same domain.
-        node.write_memory(&scope.lesson_domain(), "not json at all")
-            .unwrap();
-
-        let target = tempdir::TempDir::new("lessons-m2-target").unwrap();
-        let puller = store(Arc::clone(&node), target.path());
-        puller
-            .pull_scope(&scope)
-            .expect("a non-JSON row skips its row, not the scope");
-        let read = puller.generations(&scope).unwrap();
-        assert_eq!(read.len(), 1, "the good set still arrived, got {read:?}");
-        let instruction = &read[0].lessons[0].instruction;
-        let chars = instruction.chars().count();
-        assert!(
-            chars
-                <= jack_core::reasoning::LESSON_TEXT_CHARS
-                    + jack_core::reasoning::LESSON_TEXT_CUT.len()
-                    + 1,
-            "300 KB must be cut, got {chars} chars"
-        );
-        assert!(
-            instruction.ends_with(jack_core::reasoning::LESSON_TEXT_CUT),
-            "the cut must be visible, got {:?}",
-            &instruction[instruction.len().saturating_sub(10)..]
-        );
-    }
-
-    /// #964 draw: a set is compared as the store would KEEP it, so a node set that has to be cut
-    /// on the way in still equals its own copy.
-    ///
-    /// `pull_scope` compared the node's set UNCUT and then stored it cut, so a node set longer than
-    /// the domain allows (or carrying a 300 KB instruction) never equalled the copy it had just
-    /// produced: every start pulled it again and the FILE grew by one set per start, off a node that
-    /// was not growing at all. The text bound is symmetric already (`lesson_from_value` cuts for
-    /// file and node alike); the lesson CAP was applied on the store side only.
-    #[test]
-    fn an_over_long_node_set_does_not_grow_the_file_on_every_start() {
-        /// Six starts of one project over `node_sets`, then the set count on both sides.
-        fn counts_after_six_starts(over_long: bool, huge_text: bool) -> (usize, usize) {
-            let source = tempdir::TempDir::new("lessons-draw-node").unwrap();
-            let scope = scope();
-            let node = Arc::new(MemoryLessonNode::new());
-            let writer = store(Arc::clone(&node), source.path());
-            // The node holds a set it can still be read back from: `cap + 1` lessons, and/or an
-            // instruction far past the text bound.
-            let mut lessons: Vec<Lesson> = (0..JACK_LESSONS_PER_SET + usize::from(over_long))
-                .map(|at| Lesson {
-                    stored_rank: at as u32,
-                    ..lesson()
-                })
-                .collect();
-            if huge_text {
-                lessons[0].instruction = "x".repeat(300 * 1024);
-            }
-            writer
-                .write_generation_to_node(
-                    &scope,
-                    &Generation::new(1, lessons, None, usize::MAX).unwrap(),
-                )
-                .unwrap();
-
-            let target = tempdir::TempDir::new("lessons-draw-file").unwrap();
-            let puller = store(Arc::clone(&node), target.path());
-            // A start is the pull, then the push.
-            for _ in 0..6 {
-                puller.sync_scope(&scope, true).unwrap();
-            }
-            let on_node = NodeLessonStore::generations_in(&node_records(&node.rows()))
-                .unwrap()
-                .len();
-            let on_file = puller.fallback.generations(&scope).unwrap().len();
-            (on_node, on_file)
-        }
-
-        for over_long in [true, false] {
-            for huge_text in [true, false] {
-                let (on_node, on_file) = counts_after_six_starts(over_long, huge_text);
-                assert_eq!(
-                    (on_node, on_file),
-                    (1, 1),
-                    "over_long={over_long} huge_text={huge_text}: six starts over one set must \
-                     leave one on each side, got node {on_node} file {on_file}"
-                );
-            }
-        }
-    }
-
-    /// #964 L6 RED: ONE listing per push.
-    #[test]
-    fn a_push_lists_the_domain_once() {
-        let dir = tempdir::TempDir::new("lessons-l6-one-list").unwrap();
-        let scope = scope();
-        let node = Arc::new(RecordingNode::default());
-        let store = store_dyn(Arc::clone(&node) as Arc<dyn LessonNode>, dir.path());
-        store
-            .fallback
-            .append_generation(&scope, vec![lesson()], None, 8)
-            .unwrap();
-        store
-            .fallback
-            .put_pointer(&LessonPointer {
-                scope: scope.clone(),
-                live: 1,
-                best: 1,
-            })
-            .unwrap();
-        store.push_scope(&scope).unwrap();
-        let lists = node
-            .requests()
-            .iter()
-            .filter(|(kind, _)| *kind == "list")
-            .count();
-        assert_eq!(lists, 1, "the pass must read the domain once, got {lists}");
-    }
-
-    /// #964 L1 RED: the `.owed` stamp is written through a temp file and a rename, so a concurrent
-    /// reader never sees an empty or half-written stamp. And the marker is REPLACED whole, not grown.
-    #[test]
-    fn the_owed_stamp_is_replaced_whole_and_leaves_no_temp_behind() {
-        let dir = tempdir::TempDir::new("lessons-l1-atomic").unwrap();
-        let scope = scope();
-        pending_marker(dir.path(), &scope);
-        // An old, LONGER stamp: should be replaced whole, not partly overwritten.
-        let path = health_dir(dir.path()).join(format!("{}.owed", marker_name(&scope)));
-        std::fs::write(&path, "1234567890123456789").unwrap();
-        pending_marker(dir.path(), &scope);
-
-        let body = std::fs::read_to_string(&path).unwrap();
-        assert!(
-            body.parse::<u64>().is_ok(),
-            "the stamp must read back whole, got {body:?}"
-        );
-        assert!(
-            body.len() < 19,
-            "the longer old stamp must not survive around the new one, got {body:?}"
-        );
-        let temps: Vec<String> = std::fs::read_dir(health_dir(dir.path()))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.ends_with(".tmp"))
-            .collect();
-        assert!(temps.is_empty(), "no temp file may be left, got {temps:?}");
-    }
-
-    /// #964 L3 RED: `file_faults` reads regular files only, and an empty one renders a reason.
-    #[test]
-    fn a_fault_directory_is_skipped_and_an_empty_fault_renders_a_reason() {
-        let dir = tempdir::TempDir::new("lessons-l3-faults").unwrap();
-        let health = health_dir(dir.path());
-        std::fs::create_dir_all(health.join("a-dir.fault")).unwrap();
-        std::fs::write(health.join("b-empty.fault"), "").unwrap();
-        std::fs::write(health.join("c-real.fault"), "disk full\n").unwrap();
-
-        let faults = file_faults(dir.path());
-        assert_eq!(
-            faults.len(),
-            2,
-            "the directory must be skipped and both files kept, got {faults:?}"
-        );
-        assert_eq!(faults[0].1, "write failed (no reason recorded)");
-        assert_eq!(faults[1].1, "disk full");
-    }
-
-    /// #964 fc33 p3 RED: the health tree is owner only — `0700` folders, `0600` markers.
-    ///
-    /// These markers sat in a `0755` folder as `0644` files while the scope files they report on
-    /// were already private, so a `.fault` quoting a path and an `.owed` naming a scope were
-    /// world-readable. Both the marker and its temp sibling are checked, because the temp is what a
-    /// concurrent reader can see before the rename.
-    #[cfg(unix)]
-    #[test]
-    fn the_health_tree_and_its_markers_are_owner_only() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempdir::TempDir::new("lessons-marker-modes").unwrap();
-        let scope = scope();
-        pending_marker(dir.path(), &scope);
-        file_fault_marker(dir.path(), &scope, "disk full");
-
-        let mode =
-            |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode(&health_dir(dir.path())),
-            0o700,
-            "the health folder must be owner only"
-        );
-        let owed = health_dir(dir.path()).join(format!("{}.owed", marker_name(&scope)));
-        let fault = health_dir(dir.path()).join(format!("{}.fault", marker_name(&scope)));
-        assert_eq!(mode(&owed), 0o600, "the owed marker must be owner only");
-        assert_eq!(mode(&fault), 0o600, "the fault marker must be owner only");
-    }
-
-    /// #964 fc33 p5 RED: the failure log is decoded only where it is ASKED for.
-    ///
-    /// It used to be collected by every `read_scope`, so each `generations`, `pointer` and `put_*`
-    /// cloned every log line and re-drained the tail for a log almost none of them wanted. The
-    /// `StoredScope` no longer carries the lines at all; this row pins that a scope holding a full
-    /// log still answers a generation read with the log left alone, and that `failures` is the one
-    /// door to it, bounded at the NEWEST [`FAILURE_KEEP`].
-    #[test]
-    fn the_failure_log_is_read_only_where_it_is_asked_for() {
-        let dir = tempdir::TempDir::new("lessons-log-lazy").unwrap();
-        let scope = scope();
-        let store = LessonFileStore::open(dir.path().to_path_buf());
-        store
-            .append_generation(&scope, vec![lesson()], None, 8)
-            .unwrap();
-        for at in 0..(FAILURE_KEEP + 5) {
-            store
-                .record_failure(
-                    &scope,
-                    &FailureRecord {
-                        kind: "permission".into(),
-                        situation: "blocked".into(),
-                        outcome: "stuck".into(),
-                        result: format!("step {at}"),
-                        at: at as u64,
-                    },
-                )
-                .unwrap();
-        }
-
-        // The generation read is unaffected by a log five deep past the bound.
-        assert_eq!(store.generations(&scope).unwrap().len(), 1);
-
-        let failures = store.failures(&scope).unwrap();
-        assert_eq!(
-            failures.len(),
-            FAILURE_KEEP,
-            "the log must be bounded at the newest {FAILURE_KEEP}"
-        );
-        assert_eq!(
-            failures.last().unwrap().result,
-            format!("step {}", FAILURE_KEEP + 4),
-            "the NEWEST record is the one kept at the tail"
-        );
-    }
-
-    /// #957 RED: a node that confirms only after 40 s must not hold the turn. The append is the file
-    /// write — milliseconds — and a SECOND append while the first copy is still out must not wait
-    /// for it either.
-    #[test]
-    fn an_append_returns_at_once_while_the_node_copy_is_still_out() {
-        let dir = tempdir::TempDir::new("lessons-slow-node").unwrap();
-        let scope = scope();
-        let node = Arc::new(GatedNode::never_confirms());
-        let store = store_gated(Arc::clone(&node), dir.path());
-
-        let first = std::time::Instant::now();
-        store
-            .append_generation(&scope, vec![lesson()], None, 8)
-            .unwrap();
-        let first_took = first.elapsed();
-        assert!(
-            first_took < std::time::Duration::from_millis(100),
-            "the first append waited {first_took:?} on a node that is still confirming"
-        );
-
-        let second = std::time::Instant::now();
-        store
-            .append_generation(&scope, vec![second_lesson()], None, 8)
-            .unwrap();
-        let second_took = second.elapsed();
-        assert!(
-            second_took < std::time::Duration::from_millis(100),
-            "the second append waited {second_took:?} on the first copy"
-        );
-        // The node never answered and both sets are safe in the file — that is the whole point.
-        assert_eq!(
-            LessonFileStore::open(dir.path().to_path_buf())
-                .generations(&scope)
-                .unwrap()
-                .len(),
-            2
-        );
-        node.open_gate();
-    }
-
-    /// #957 RED, the brief's "killed after the file and before the node": the session dies with the
-    /// copy still owed. The next start must push what the file holds, and push it ONCE.
-    #[test]
-    fn a_session_killed_before_the_copy_leaves_it_for_the_next_start() {
-        let dir = tempdir::TempDir::new("lessons-killed-before-copy").unwrap();
-        let scope = scope();
-        // The first session's node refuses every write, so nothing of it lands (the kill).
-        let dead = Arc::new(FlakyNode::new(1));
-        {
-            let first = store_flaky(Arc::clone(&dead), dir.path());
-            first
-                .append_generation(&scope, vec![lesson()], Some("before the kill".into()), 8)
-                .unwrap();
-            first.flush_node_copy();
-        }
-        assert!(
-            dead.inner.rows().is_empty(),
-            "an interrupted copy lands nothing"
-        );
-
-        // The next start: a healthy node, and the copy the file still owes.
-        let node = Arc::new(MemoryLessonNode::new());
-        let second = store(Arc::clone(&node), dir.path());
-        second.enqueue_push(&scope);
-        second.flush_node_copy();
-
-        let rows = node.rows();
-        let sets = node_records(&rows)
-            .iter()
-            .filter(|value| record_of(value) == Some("generation"))
-            .count();
-        assert_eq!(sets, 1, "the owed copy runs exactly once; rows: {rows:?}");
-        assert_eq!(
-            node_records(&rows)
-                .iter()
-                .filter(|value| record_of(value) == Some("lesson"))
-                .count(),
-            1,
-            "the lesson is not sent twice either"
-        );
-        // And the failure the set carries survives the trip.
-        let on_node = NodeLessonStore::generations_in(&node_records(&rows)).unwrap();
-        assert_eq!(on_node[0].from_failure.as_deref(), Some("before the kill"));
-    }
-
-    /// #957 RED, the brief's "two sessions of one project append at once": both writes must land,
-    /// under two DIFFERENT numbers.
-    #[test]
-    fn two_sessions_appending_at_once_take_two_numbers() {
-        let dir = tempdir::TempDir::new("lessons-two-sessions").unwrap();
-        let scope = scope();
-        let left = Arc::new(store(Arc::new(MemoryLessonNode::new()), dir.path()));
-        let right = Arc::new(store(Arc::new(MemoryLessonNode::new()), dir.path()));
-
-        let (a, b) = (Arc::clone(&left), Arc::clone(&right));
-        let (sc, sl) = (scope.clone(), lesson());
-        let first =
-            std::thread::spawn(move || a.append_generation(&sc, vec![sl], None, 8).unwrap().gen);
-        let (sc2, sl2) = (scope.clone(), second_lesson());
-        let second =
-            std::thread::spawn(move || b.append_generation(&sc2, vec![sl2], None, 8).unwrap().gen);
-        let (one, two) = (first.join().unwrap(), second.join().unwrap());
-
-        assert_ne!(one, two, "two sessions must not take the same number");
-        let kept = LessonFileStore::open(dir.path().to_path_buf())
-            .generations(&scope)
-            .unwrap();
-        assert_eq!(kept.len(), 2, "both sets are complete in the file");
-        assert!(kept.iter().all(|generation| generation.lessons.len() == 1));
-    }
-
-    /// #957 RED, the brief's "no node call during 100 consults": reading is the FILE only. The node
-    /// is a copy, so a consult must make no request at all — the count is measured, not assumed.
-    #[test]
-    fn a_hundred_consults_make_no_node_request() {
-        let dir = tempdir::TempDir::new("lessons-no-consult-read").unwrap();
-        let scope = scope();
-        let node = Arc::new(RecordingNode::default());
-        let store = store_recording(Arc::clone(&node), dir.path());
-        store
-            .append_generation(&scope, vec![lesson()], None, 8)
-            .unwrap();
-        store.flush_node_copy();
-
-        for _ in 0..100 {
-            let _ = store.generations(&scope).unwrap();
-            let _ = store.pointer(&scope).unwrap();
-        }
-        let lists = node
-            .requests()
-            .iter()
-            .filter(|(kind, _)| *kind == "list")
-            .count();
-        let after_writes = lists;
-        for _ in 0..100 {
-            let _ = store.generations(&scope).unwrap();
-        }
-        assert_eq!(
-            node.requests()
-                .iter()
-                .filter(|(kind, _)| *kind == "list")
-                .count(),
-            after_writes,
-            "a consult reads the file; only the copy may talk to the node"
         );
     }
 
@@ -2810,40 +1270,6 @@ mod tests {
         }
     }
 
-    /// #957 RED: the field defect. A node that REFUSES the write (`domain_claim_restricted`, a
-    /// permanent 403) lost the lesson outright: `append_generation` fell back on the *read* only,
-    /// the write error escaped, and the generation reached neither store (`write=store-failed`).
-    /// The fallback is already there for reads, so the write must use it too.
-    #[test]
-    fn a_refused_node_write_keeps_the_lesson_in_the_file_store() {
-        let dir = tempdir::TempDir::new("lessons-node-refused-write").unwrap();
-        let scope = scope();
-        let node = Arc::new(FlakyNode::new(1));
-        let store = store_flaky(Arc::clone(&node), dir.path());
-        let generation = store
-            .append_generation(&scope, vec![lesson()], Some("a 403".into()), 8)
-            .expect("a refused write must not lose the lesson while a file store is open");
-        assert_eq!(generation.gen, 1);
-        assert!(
-            node.inner.rows().is_empty(),
-            "the node refused, so it may hold nothing: {:?}",
-            node.inner.rows()
-        );
-        let file_side = LessonFileStore::open(dir.path().to_path_buf());
-        let kept = file_side.generations(&scope).unwrap();
-        assert_eq!(
-            kept.len(),
-            1,
-            "the generation must survive in the file store"
-        );
-        assert_eq!(kept[0].lessons[0].id, "l0");
-        assert_eq!(
-            kept[0].from_failure.as_deref(),
-            Some("a 403"),
-            "the failure the memory recorded must survive the fallback too"
-        );
-    }
-
     /// #397 RED: a 503 on the second generation used to return `Err` before the pointer was
     /// written, leaving every lane on `no-live-lessons`. A partial failure must still publish a
     /// pointer naming what committed, and the next run must resume and complete the migration.
@@ -2877,24 +1303,11 @@ mod tests {
             .pointer(&scope)
             .unwrap()
             .expect("a partial migration must still publish a pointer for what committed");
-        // #957: two pointers, two owners. The FILE pointer is the resume target and still names
-        // generation 2 — the file holds both sets, so walking it back to 1 would make the resumed run
-        // re-migrate 2. The NODE pointer may only name what the node actually holds, so it names 1;
-        // that is the #397 guarantee, kept.
         assert_eq!(
-            pointer.live, 2,
-            "the file pointer is the resume target and still names the generation the file holds"
+            pointer.live, 1,
+            "the published pointer may only name the generation the node holds"
         );
-        let on_node = store
-            .node_pointer(&scope)
-            .unwrap()
-            .expect("a partial migration must still publish a node pointer for what committed");
-        assert_eq!(
-            on_node.live, 1,
-            "the node pointer may only name the generation the node holds"
-        );
-        assert_eq!(store.node_generations(&scope).unwrap().len(), 1);
-        assert_eq!(store.generations(&scope).unwrap().len(), 2);
+        assert_eq!(store.generations(&scope).unwrap().len(), 1);
 
         // The next run resumes the missing generation and finishes the migration.
         node.allow_all();
