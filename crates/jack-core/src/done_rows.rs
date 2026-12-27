@@ -181,16 +181,48 @@ fn state_word(graph: &Graph, row: &str, state: Option<NodeState>) -> &'static st
 /// tally cannot count another task's leftovers as "still open" and keep the answer line out for
 /// ever. `done` is exempt: those rows are the subject of this message and are counted as what they
 /// are even if a brief arrived while they ran.
+///
+/// Walked in PLAN order ([`crate::graph_workers::ordered_subtasks`]), not in `graph.nodes()` order:
+/// the fold hands back a `HashMap`, so map order is a different sequence in every process and the
+/// lead's list came out shuffled (#977).
 fn current_rows(graph: &Graph, done: &[String]) -> Vec<jack_graph::Node> {
     let stale: BTreeSet<String> = crate::graph_workers::stale_subtasks(graph, graph.brief_ms())
         .into_iter()
         .collect();
-    graph
-        .nodes()
-        .filter(|node| node.kind == NodeKind::Subtask)
+    crate::graph_workers::ordered_subtasks(graph)
+        .into_iter()
         .filter(|node| !stale.contains(&node.id) || done.contains(&node.id))
         .cloned()
         .collect()
+}
+
+/// The class a row is listed in: the rows still in play first, the history after.
+///
+/// The list is cut at [`MAX_LISTED`], so this rank decides what the lead is SHOWN at all. A row of
+/// this round is the message's subject; a running, failed or open one is what the lead acts on next.
+/// A finished row from an earlier round is history and is the class that gets cut — counted in the
+/// line after, never dropped in silence. `waiting` (a `Blocked` row, or one the operator parked by
+/// hand) is a decision owed, so it outranks history too, and `dropped` is the one state the operator
+/// has already decided, so it sorts last. Within a class the plan's order stands.
+fn in_play_rank(graph: &Graph, id: &str, done: &[String]) -> u8 {
+    if done.iter().any(|reported| reported == id) {
+        return 0;
+    }
+    let state = graph.state(id);
+    if state == Some(NodeState::Paused) && parked(graph, id) {
+        return 1;
+    }
+    if awaiting_a_decision(graph, id, state) {
+        return 4;
+    }
+    match state {
+        Some(NodeState::Running) => 1,
+        Some(NodeState::Exhausted) => 2,
+        Some(NodeState::Open) | None => 3,
+        Some(NodeState::Paused | NodeState::Blocked) => 4,
+        Some(NodeState::Done) => 5,
+        Some(NodeState::Dropped) => 6,
+    }
 }
 
 /// The whole list's state now, as
@@ -230,11 +262,22 @@ fn tally(graph: &Graph, done: &[String]) -> (usize, usize, usize, usize, usize, 
 }
 
 /// The title of a row, cut at [`ROW_TITLE_CHARS`].
+///
+/// `content` is where a REAL row keeps its words: `TodoWrite` writes `content` when it creates the
+/// node (`jack_tools::todo`, the item's own text). Only a planner row carries `summary`. Reading
+/// `summary` alone left every real row with an id for a title — the block said
+/// `todo-b55f…-0 — todo-b55f…-0` and the lead could not tell what had finished (#977). The
+/// fixtures all wrote `summary`, so no row saw it; the row below writes through the tool itself.
 fn title(graph: &Graph, id: &str) -> String {
     let summary = graph
         .nodes()
         .find(|node| node.id == id)
-        .and_then(|node| node.fields.get("summary").and_then(|value| value.as_str()))
+        .map(|node| {
+            ["content", "summary"]
+                .into_iter()
+                .find_map(|key| node.fields.get(key).and_then(|value| value.as_str()))
+                .unwrap_or(&node.id)
+        })
         .unwrap_or(id);
     let mut cut: String = summary.chars().take(ROW_TITLE_CHARS).collect();
     if summary.chars().count() > ROW_TITLE_CHARS {
@@ -345,7 +388,10 @@ pub fn render(graph: &Graph, done: &[String], dir: Option<&Path>) -> Option<Stri
     // The list itself, one line per row with its state: the lead's own `TodoWrite` result is stale
     // by now (it still says `[ ]` under a finished row), so the map is corrected here.
     out.push_str("\nThe list now, row by state:\n");
-    let rows = current_rows(graph, done);
+    let mut rows = current_rows(graph, done);
+    // #977: `current_rows` is in plan order, so this stable sort keeps the plan inside each class
+    // and only lifts the rows in play above the history — the cut below lands on history first.
+    rows.sort_by_key(|node| in_play_rank(graph, &node.id, done));
     for node in rows.iter().take(MAX_LISTED) {
         out.push_str(&format!(
             "- [{}] {} — {}\n",
@@ -838,6 +884,144 @@ mod tests {
         );
     }
 
+    /// #977: a REAL row's title is its text, and its text lives in `content`.
+    ///
+    /// Reported from a live run: the block said `done by a helper — todo-18a1…-0` and the list
+    /// printed `todo-b55f…-0 — todo-b55f…-0`, the title falling back to the id. `title()` read
+    /// `summary` only, and `summary` is a PLANNER field — `TodoWrite` writes the item's words to
+    /// `content` when it creates the node. Every existing fixture wrote `summary` by hand, so no row
+    /// ever saw it.
+    ///
+    /// This row therefore writes its node through the TOOL, not with a hand-made event: the item's
+    /// text is the title, and the assertion is on that text being shown and on the id not being.
+    /// The status is `completed`, so the tool itself produces the `Done` state the block reports.
+    #[tokio::test]
+    async fn a_real_todos_title_is_its_text_and_not_its_id() {
+        use jack_tools::Tool as _;
+        let dir = scratch("real-title");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        let ctx = jack_tools::ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "t1".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        let title = "Ship the parser fix";
+        jack_tools::TodoWrite::with_journal(journal.clone())
+            .call(
+                serde_json::json!({ "todos": [
+                    { "content": title, "status": "completed", "activeForm": "shipping" }
+                ]}),
+                &ctx,
+            )
+            .await;
+        let graph = journal.replay().expect("replay");
+        // The row the tool made: found by its state, so the test does not rebuild `todo_id`.
+        let id = graph
+            .nodes()
+            .find(|node| {
+                node.kind == NodeKind::Subtask && graph.state(&node.id) == Some(NodeState::Done)
+            })
+            .map(|node| node.id.clone())
+            .expect("the tool wrote a done row");
+
+        let text = render(&graph, std::slice::from_ref(&id), None).expect("a block");
+        assert!(
+            text.contains(&format!("- [done] {id} — {title}")),
+            "the row is shown by its text, not its id: {text}"
+        );
+        assert!(
+            !text.contains(&format!("{id} — {id}")),
+            "the title did not fall back to the id: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #977: the list follows the PLAN, and the row that just finished cannot fall off the cut.
+    ///
+    /// `nodes()` is a `HashMap`, so before this the order was a different sequence in every process
+    /// and — past twelve rows — which rows survived `MAX_LISTED` was luck. A finished row left out
+    /// is the bad case: the block's whole job is to correct the lead's stale map, and its subject
+    /// was the one row that vanished.
+    ///
+    /// The ids run the OPPOSITE way to the plan (position 0 is `todo-40`), so a sort by id fails
+    /// this. Forty rows, the finished one at position 20, and the whole build is repeated FIFTY
+    /// times: each `replay` builds a fresh map and so draws a fresh seed, which is what makes the
+    /// order vary within one process.
+    #[test]
+    fn the_list_follows_the_plan_and_never_cuts_the_row_that_finished() {
+        for attempt in 0..50 {
+            let dir = scratch(&format!("order-{attempt}"));
+            let journal = Journal::new(dir.join("g.ndjson"));
+            // `todo-40` sorts first by id and is written LAST, so neither id nor insertion order is
+            // the answer; its plan position is the middle.
+            for position in 0..40 {
+                let id = format!("todo-{:02}", 40 - position);
+                journal
+                    .append(&GraphEvent::Node {
+                        id: id.clone(),
+                        kind: NodeKind::Subtask,
+                        ts: 100 + position,
+                        fields: serde_json::json!({ "summary": id, "priority": position }),
+                    })
+                    .expect("row");
+            }
+            // The subject: finished, at position 20 of 40.
+            journal
+                .append(&GraphEvent::State {
+                    id: "todo-20".into(),
+                    state: NodeState::Done,
+                    ts: 200,
+                })
+                .expect("done");
+
+            let graph = journal.replay().expect("replay");
+            let text = render(&graph, &["todo-20".to_string()], None).expect("a block");
+            let listed: Vec<&str> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("- ["))
+                .filter_map(|rest| rest.split_once("] "))
+                .map(|(_, tail)| tail.split(' ').next().unwrap_or(tail))
+                .collect();
+            assert!(
+                listed.contains(&"todo-20"),
+                "attempt {attempt}: the row that finished must be listed: {text}"
+            );
+            // Everything in play comes before history, so the twelve shown are the twelve in play.
+            assert_eq!(
+                listed.len(),
+                MAX_LISTED,
+                "attempt {attempt}: the list is still capped: {text}"
+            );
+            assert!(
+                !text.contains("- [open]")
+                    || listed.iter().filter(|id| **id != "todo-20").count() > 0,
+                "attempt {attempt}: the rest of the plan is not dropped: {text}"
+            );
+            // The exact page: the subject, then the plan from its first position on. Anything
+            // sorted by id or by hash gives a different order.
+            let expected: Vec<String> = std::iter::once("todo-20".to_string())
+                .chain((0..MAX_LISTED - 1).map(|position| format!("todo-{}", 40 - position)))
+                .collect();
+            assert_eq!(
+                listed, expected,
+                "attempt {attempt}: the list is the plan's order, the subject first: {text}"
+            );
+            // And the cut is counted, not silent.
+            assert!(
+                text.contains("more row(s)"),
+                "attempt {attempt}: the rows past the cut are counted: {text}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// Correction 4, the list: every row's state is on its own line, the title cut at 80 characters
     /// and the list at twelve rows — the lead's own `TodoWrite` result still says `[ ]`.
     #[test]
@@ -853,9 +1037,9 @@ mod tests {
             text.contains("- [done] todo-a"),
             "the done row's own line: {text}"
         );
-        // `nodes()` iterates unordered, so which rows fall inside the twelve-row cap varies run to
-        // run: a named id would make this row flaky. Assert on the shape instead.
-        assert!(text.contains("- [open] r"), "an open row's line: {text}");
+        // #977: the order is the plan's now, so the open `r*` rows below are a definite set and not
+        // a lucky draw — `r0` is the first position and is always listed.
+        assert!(text.contains("- [open] r0"), "an open row's line: {text}");
         let listed = text.lines().filter(|line| line.starts_with("- [")).count();
         assert_eq!(listed, MAX_LISTED, "the list is capped at twelve rows");
         assert!(

@@ -14546,9 +14546,10 @@ impl Agent {
     /// pool would hand out: a `Done` row is not ready and an `Exhausted` one never will be again.
     fn graph_frontier_state(&self) -> Option<(usize, Vec<String>)> {
         let graph = self.graph_journal.as_ref()?.replay().ok()?;
-        let exhausted: Vec<String> = graph
-            .nodes()
-            .filter(|node| node.kind == jack_graph::NodeKind::Subtask)
+        // #977: in PLAN order, not `nodes()` order — this list becomes the failed-row report the
+        // operator reads, and a hash map gives a different sequence in every process.
+        let exhausted: Vec<String> = crate::graph_workers::ordered_subtasks(&graph)
+            .into_iter()
             .filter(|node| graph.state(&node.id) == Some(jack_graph::NodeState::Exhausted))
             .map(|node| node.id.clone())
             .collect();
