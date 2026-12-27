@@ -27,7 +27,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jack_provider::{ContentBlock, Message, ProviderError, Role, ToolDefinition, TranscriptEvent};
+use jack_provider::{
+    ContentBlock, Message, Origin, ProviderError, Role, ToolDefinition, TranscriptEvent,
+};
 use serde_json::Value;
 
 use crate::agent::{
@@ -353,6 +355,7 @@ pub fn agent_types_reminder_message() -> Message {
             text: agent_types_reminder_text(),
         }],
         is_meta: true,
+        origin: Origin::Harness,
     }
 }
 
@@ -561,6 +564,7 @@ pub fn ensure_agent_types_reminder_with(history: &mut Vec<Message>, plugin_agent
             text: agent_types_reminder_text_with_plugins(plugin_agents),
         }],
         is_meta: true,
+        origin: Origin::Harness,
     });
 }
 
@@ -678,6 +682,7 @@ pub fn ensure_agent_types_reminder_with_capped(
             text: agent_types_reminder_text_with_plugins_capped(plugin_agents, cap),
         }],
         is_meta: true,
+        origin: Origin::Harness,
     });
 }
 
@@ -3557,6 +3562,7 @@ impl SpawnedAgents {
                 text: text.to_owned(),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         // #797: bound the wait. A continuation is a FOREGROUND `Agent` await like any spawn, and
         // §11.3 already says such an await must not hold the lead's turn indefinitely — the spawn
@@ -4236,6 +4242,9 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 text: spec.prompt.clone(),
             }],
             is_meta: false,
+            // #962 M2: the task a helper was started with is its own ask — `Task`, so a hook
+            // frame in the helper's run cannot take the seat.
+            origin: Origin::Task,
         }];
         // #319: the child's own tool calls are forwarded to the tree, tagged with the spawn id;
         // its text never is — the lead's transcript carries only the folded report.
@@ -5194,6 +5203,9 @@ async fn run_child_for_report(
             text: REPORT_NUDGE.into(),
         }],
         is_meta: false,
+        // #962 M1: the report-back nudge is a harness steer, not an unrecorded row. `Legacy` is
+        // for transcripts written before the field, never for something a writer knows.
+        origin: Origin::Harness,
     });
     match child.run_with(messages, observer).await {
         Ok(second) => {
@@ -6836,6 +6848,7 @@ mod tests {
                     text: "delegate this".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -6890,6 +6903,7 @@ mod tests {
                     text: "delegate this".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -6958,6 +6972,7 @@ mod tests {
                     text: "delegate this".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -7479,6 +7494,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }
     }
 
@@ -8089,6 +8105,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -8280,6 +8297,7 @@ mod tests {
                             text: job.prompt.clone(),
                         }],
                         is_meta: false,
+                        origin: Origin::Operator,
                     }];
                     let run = runtime.block_on(run_child_for_report(
                         &job.child,
@@ -8572,6 +8590,7 @@ mod tests {
                     text: "find the lexer".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }],
         );
 
@@ -12567,6 +12586,7 @@ mod report_313_tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -12575,6 +12595,7 @@ mod report_313_tests {
             role: Role::Assistant,
             content,
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -12743,6 +12764,7 @@ mod report_313_tests {
                     role: Role::User,
                     content: vec![output("t1", false)],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
                 assistant(vec![ran(
                     "t2",
@@ -12753,6 +12775,7 @@ mod report_313_tests {
                     role: Role::User,
                     content: vec![output("t2", true)],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
             ],
             TurnOutcome::Degenerate(crate::degenerate::DegenerateClass::RepetitionLoop),

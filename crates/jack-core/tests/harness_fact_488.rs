@@ -15,7 +15,9 @@ use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{
     Agent, AgentConfig, MemoryCapture, MemoryKind, MemoryRecord, MemorySink, TurnCommit,
 };
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::{json, Value};
 
 const REQUEST: &str = "the release bundle gate rejects our archive every time; work out why";
@@ -25,6 +27,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

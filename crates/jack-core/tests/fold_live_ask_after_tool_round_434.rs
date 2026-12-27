@@ -37,8 +37,8 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::StubToolRunner;
 use jack_core::{Agent, AgentConfig, TurnOutcome};
 use jack_provider::{
-    ContentBlock, Event, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
-    StopReason, ToolDefinition,
+    ContentBlock, Event, EventStream, Message, Origin, Provider, ProviderError, Quirks, Request,
+    Role, StopReason, ToolDefinition,
 };
 use serde_json::Value;
 
@@ -59,6 +59,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -67,6 +68,7 @@ fn assistant(text: &str) -> Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -225,6 +227,7 @@ async fn a_new_brief_is_the_live_instruction_after_the_turn_first_tool_round() {
                 input: serde_json::json!({ "file_path": "src/export_a.rs" }),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         history.push(Message {
             role: Role::User,
@@ -235,6 +238,7 @@ async fn a_new_brief_is_the_live_instruction_after_the_turn_first_tool_round() {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
     }
     history.push(assistant(&format!("{A_ANSWER}: totals verified, pushed")));

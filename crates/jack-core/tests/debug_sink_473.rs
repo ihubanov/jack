@@ -32,7 +32,9 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{Agent, AgentConfig, TurnOutcome};
 use jack_provider::debug::DebugSink;
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 
 /// The context window this fixture pins. The fold limits scale with it: it engages above
 /// `window / 2` and caps the verbatim tail at `window / 4` — so the fold below is owed to THIS
@@ -87,6 +89,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -95,6 +98,7 @@ fn assistant(text: &str) -> Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -173,6 +177,7 @@ fn foldable_history() -> Vec<Message> {
                 input: serde_json::json!({ "file_path": "report.md" }),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         history.push(Message {
             role: Role::User,
@@ -183,6 +188,7 @@ fn foldable_history() -> Vec<Message> {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
     }
     history.push(user("and now a fresh ask"));

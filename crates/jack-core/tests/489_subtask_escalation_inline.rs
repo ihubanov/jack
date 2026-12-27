@@ -22,7 +22,7 @@ use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, TurnOutcome};
 use jack_graph::claims::Failure;
 use jack_graph::{EdgeKind, GraphEvent, Journal, NodeKind, NodeState};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
+use jack_provider::{ContentBlock, Event, Message, Origin, Quirks, Role, StopReason};
 
 const ASK: &str = "plan the lane wiring and audit the accepted-but-unmerged MR set";
 
@@ -38,6 +38,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

@@ -35,7 +35,9 @@ use jack_core::{
     VerificationSettings,
 };
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::{json, Value};
 
 /// What the operator asks for. Deliberately contains none of the words the harness must decide
@@ -52,6 +54,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -62,6 +65,7 @@ fn machine_user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: true,
+        origin: Origin::Legacy,
     }
 }
 

@@ -648,6 +648,7 @@ fn tool_result_text(block: &ContentBlock) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_provider::Origin;
 
     /// A transport rejection in the shape the live transport really produces.
     fn transport(status: u16, body: &str) -> ProviderError {
@@ -891,6 +892,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }];
 
         let (out, shed) = narrow(&messages, Some(1_000), Some(&dir), "test")
@@ -935,6 +937,7 @@ mod tests {
                 text: "a small ask".to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         assert!(
             narrow(&messages, Some(1_000), None, "test").is_none(),
@@ -986,6 +989,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             });
         }
         let keep_from = messages
@@ -1254,6 +1258,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }];
 
         let (out, _) = narrow(&messages, Some(1_000), Some(&dir), "test")

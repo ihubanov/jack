@@ -52,7 +52,7 @@ use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, TurnObserver, TurnOutcome};
 use jack_graph::claims::Failure;
 use jack_graph::{EdgeKind, GraphEvent, Journal, NodeKind, NodeState};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
+use jack_provider::{ContentBlock, Event, Message, Origin, Quirks, Role, StopReason};
 
 /// The operator's ask. Says nothing about planning or failures, so a pass cannot come from the
 /// prompt naming the behaviour under test.
@@ -77,6 +77,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

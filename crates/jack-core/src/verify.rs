@@ -82,7 +82,7 @@ use std::sync::Arc;
 
 use futures_util::Stream;
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
-use jack_provider::{ContentBlock, Message, Provider, Request, Role};
+use jack_provider::{ContentBlock, Message, Origin, Provider, Request, Role};
 use serde_json::{json, Value};
 
 /// A block needs a confident "not met": probability at or below this (spec :297, :269).
@@ -5865,6 +5865,7 @@ impl CriteriaDeriver for ProviderDeriver {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: context }],
                 is_meta: false,
+                origin: Origin::HarnessContinuation,
             }],
             tools: Vec::new(),
             max_tokens: DERIVE_MAX_TOKENS,
@@ -8679,6 +8680,8 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "go".into() }],
                 is_meta: false,
+                // A one-shot side request: Jack asked it, not the operator.
+                origin: Origin::Harness,
             },
             Message {
                 role: Role::Assistant,
@@ -8688,6 +8691,7 @@ mod tests {
                     input: serde_json::json!({}),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -8698,6 +8702,7 @@ mod tests {
                     is_error: error,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ]
     }
@@ -8732,6 +8737,7 @@ mod tests {
                 input: serde_json::json!({}),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         assert_eq!(previous_turn_real_actions(&messages, messages.len()), 0);
         // The same call once it has SUCCEEDED does count.

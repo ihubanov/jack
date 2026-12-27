@@ -340,6 +340,7 @@ fn in_blocks(cp: u32, blocks: &[Block]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_provider::Origin;
 
     fn user(text: &str) -> Message {
         Message {
@@ -348,6 +349,7 @@ mod tests {
                 text: text.to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -454,6 +456,7 @@ mod tests {
                     text: "请修复这个问题。".to_string(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             // A tool result carrying a Chinese file's contents.
             Message {
@@ -465,6 +468,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
             // A recalled-memory attachment: harness text riding a user role (#228).
             Message {
@@ -473,6 +477,7 @@ mod tests {
                     text: "请修复这个问题。".to_string(),
                 }],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
             user("Run the tests."),
         ];

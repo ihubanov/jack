@@ -13,7 +13,9 @@ use jack_core::repeat_nudge::RepeatNudgeSettings;
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{Agent, AgentConfig, ToolOutput, ToolRunner, TurnOutcome};
 use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::json;
 
 const REQUEST: &str = "the release bundle gate rejects our archive every time; work out why";
@@ -33,6 +35,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

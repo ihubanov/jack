@@ -48,7 +48,7 @@
 //! one — so an on-disk legacy transcript stays sound rather than keeping the old whole-message
 //! scan.
 
-use jack_provider::{ContentBlock, Message, Role, TranscriptEvent};
+use jack_provider::{ContentBlock, Message, Origin, Role, TranscriptEvent};
 
 use crate::agent::{report_unit_spans, REPORT_MARKER, SHELL_REPORT_MARKER};
 use crate::read_ledger::truncate_chars;
@@ -74,6 +74,7 @@ pub(crate) fn report_message(messages: &[Message]) -> Option<Message> {
         role: Role::User,
         content: vec![ContentBlock::Text { text }],
         is_meta: true,
+        origin: Origin::Report,
     })
 }
 
@@ -227,6 +228,7 @@ mod tests {
 
     fn text(role: Role, body: &str, is_meta: bool) -> Message {
         Message {
+            origin: Origin::Legacy,
             role,
             content: vec![ContentBlock::Text {
                 text: body.to_string(),
@@ -252,6 +254,7 @@ mod tests {
                 }),
             ],
             is_meta: true,
+            origin: Origin::Legacy,
         }
     }
 
@@ -323,6 +326,7 @@ mod tests {
                 },
             ],
             is_meta: true,
+            origin: Origin::Legacy,
         }];
         assert!(summary(&messages).is_none());
     }
@@ -358,6 +362,7 @@ mod tests {
                 }),
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let record = summary(&messages).expect("the real report has a record");
         assert!(record.contains("PROOFS-A-D-COMPLETE"), "{record}");
@@ -407,6 +412,7 @@ mod tests {
                 }),
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let record = summary(&messages).expect("the real report has a record");
         assert!(
@@ -443,6 +449,7 @@ mod tests {
                 }),
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         assert!(summary(&messages).is_none());
     }
@@ -466,6 +473,7 @@ mod tests {
                 }),
             ],
             is_meta: true,
+            origin: Origin::Legacy,
         }];
         let record = summary(&messages).expect("a legacy report still lifts");
         assert!(record.contains("REAL-WORK-STATE"), "{record}");
@@ -494,6 +502,7 @@ mod tests {
                 },
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let record = summary(&messages).expect("the indexed block is lifted");
         assert!(record.contains("REAL-WORK-STATE"), "{record}");

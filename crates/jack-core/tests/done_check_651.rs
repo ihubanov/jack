@@ -29,7 +29,9 @@ use jack_core::{
     VerificationSettings,
 };
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::Value;
 
 /// A task that states its acceptance in so many words: a page, on a port. The extractor names both
@@ -286,6 +288,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

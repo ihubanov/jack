@@ -37,7 +37,9 @@ use async_trait::async_trait;
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, ToolOutput, ToolRunner, TurnOutcome};
 use jack_perm::{PermissionContext, PermissionRequest, WorkspaceTrust};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::{json, Value};
 
 /// Small window so the fold engages on a fixture small enough to read: the fold triggers above
@@ -56,6 +58,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -68,6 +71,7 @@ fn assistant_tool_use(id: &str) -> Message {
             input: json!({ "file_path": "src/watcher.rs" }),
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -81,6 +85,7 @@ fn tool_result(id: &str, payload: &str) -> Message {
             is_error: false,
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

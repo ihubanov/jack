@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use jack_provider::{ContentBlock, Message, Provider, Request, Role};
+use jack_provider::{ContentBlock, Message, Origin, Provider, Request, Role};
 
 use crate::planner::{store, Decomposition, Frontier, PlannedNode, PlannerSplit};
 
@@ -313,6 +313,7 @@ impl PlannerSplit for ModelPlanner {
                     text: Self::ask(frontier, graph),
                 }],
                 is_meta: false,
+                origin: Origin::Operator,
             }],
             // A planner decides; it does not act. Tools here would make a "plan" turn that
             // executes — the worker's job, charged twice.
@@ -353,6 +354,7 @@ impl PlannerSplit for ModelPlanner {
                     text: Self::ask(frontier, graph),
                 }],
                 is_meta: false,
+                origin: Origin::Operator,
             }],
             tools: Vec::new(),
             max_tokens: PLANNER_MAX_TOKENS,

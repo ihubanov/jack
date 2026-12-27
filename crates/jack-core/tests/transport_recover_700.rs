@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use jack_core::{Agent, AgentConfig, DispatchSettings, TurnOutcome, TurnVerdict};
 use jack_provider::debug::DebugSink;
 use jack_provider::{
-    build_provider, ContentBlock, Message, ProviderError, Role, Transport, WireRequest,
+    build_provider, ContentBlock, Message, Origin, ProviderError, Role, Transport, WireRequest,
     ADAPTER_NAMES,
 };
 
@@ -182,6 +182,7 @@ fn user(text: &str) -> Message {
             text: text.to_string(),
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

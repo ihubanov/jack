@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::StubToolRunner;
 use jack_core::{Agent, AgentConfig, TurnOutcome};
 use jack_provider::{
-    ContentBlock, Event, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
-    StopReason, ToolDefinition,
+    ContentBlock, Event, EventStream, Message, Origin, Provider, ProviderError, Quirks, Request,
+    Role, StopReason, ToolDefinition,
 };
 use serde_json::Value;
 
@@ -40,6 +40,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -48,6 +49,7 @@ fn assistant(text: &str) -> Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -70,6 +72,7 @@ fn report(state: &str) -> Message {
         ],
         // Harness feedback, not the user's words: never a cue and never a pin (#228).
         is_meta: true,
+        origin: Origin::Legacy,
     }
 }
 
@@ -217,6 +220,7 @@ async fn a_fold_keeps_the_work_state_a_subagent_report_carried() {
                 input: serde_json::json!({ "file_path": "src/notes.rs" }),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         history.push(Message {
             role: Role::User,
@@ -227,6 +231,7 @@ async fn a_fold_keeps_the_work_state_a_subagent_report_carried() {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
     }
     history.push(assistant("all twelve reads are done"));

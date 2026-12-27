@@ -39,7 +39,9 @@ use std::sync::{Arc, Mutex};
 use jack_core::testing::{SharedStub, StubProvider, StubToolRunner};
 use jack_core::{Agent, AgentConfig, DispatchMode, DispatchSettings};
 use jack_provider::debug::DebugSink;
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 
 /// Set in a child's environment: the arm to run. `debug` installs a sink, `plain` does not.
 const ENV_ARM: &str = "JACK_TOOLCALL_NEUTRAL_680_ARM";
@@ -92,6 +94,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

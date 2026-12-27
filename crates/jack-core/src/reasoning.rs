@@ -89,7 +89,7 @@ use jack_graph::choice::{
     Relation, Removal, RewriteLayout, Situations, TokenBound, TrackRecordWording, Verdict,
     WhenNoDirective,
 };
-use jack_provider::{CallOptions, ContentBlock, Message, Provider, Request, Role};
+use jack_provider::{CallOptions, ContentBlock, Message, Origin, Provider, Request, Role};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -9873,6 +9873,8 @@ fn one_call(
                 text: user.to_string(),
             }],
             is_meta: false,
+            // A one-shot side request: no operator is in it, Jack asked itself.
+            origin: Origin::Harness,
         }],
         tools: Vec::new(),
         max_tokens,

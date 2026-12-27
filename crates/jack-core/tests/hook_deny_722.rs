@@ -27,7 +27,9 @@ use jack_core::hooks_prompt::NoPromptTransport;
 use jack_core::testing::{StubProvider, StubToolRunner};
 use jack_core::{Agent, AgentConfig};
 use jack_provider::debug::DebugSink;
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 
 /// The guard script's basename. `hook_name` reports the leaf of the script a `command` hook runs,
 /// so this is the exact token the `failure=` field must name.
@@ -84,6 +86,7 @@ fn user_message() -> Vec<Message> {
             text: "Use the Bash tool to run: cargo build".into(),
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }]
 }
 

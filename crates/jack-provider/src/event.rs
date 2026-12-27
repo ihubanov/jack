@@ -17,6 +17,82 @@ pub enum Role {
     Assistant,
 }
 
+/// **Who wrote a user row** (#962) — the provenance the dynmem tier reads instead of guessing from
+/// the text.
+///
+/// A row's origin is a fact about the writer, recorded where the row is written. Before this the
+/// tier had to infer it from the first bytes of the text (`HARNESS_MARKERS`) or from the presence of
+/// tool results, and the inference was incomplete: `<hook_context …>`, a system reminder and a
+/// report all satisfied "non-meta, text-bearing, no tool result", so any of them could become the
+/// live ask and the operator's own brief was pinned out of the request on its behalf.
+///
+/// The variant says which writer produced the row, so a class is added by naming it at the writer
+/// rather than by adding one more string to a list. The list survives only for transcripts written
+/// before the field existed, where the origin genuinely is not recorded.
+///
+/// #962 v4: **deliberately no `Default`.** It had one, and the trap was invisible: `Origin::default()`
+/// read as "the operator" to every caller that did not think about it, so a writer that forgot the
+/// field silently claimed the operator's seat instead of failing to compile. A reader that really
+/// means "not recorded" says [`Origin::legacy`] out loud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// **Not recorded** — the row was written before #962, or by a site that has not been taught
+    /// yet. Never "the operator": the row's meaning has to be recovered from its text (the legacy
+    /// marker fallback), because nobody wrote down who made it.
+    ///
+    /// What an absent `origin` decodes to (see `Message::origin`), so an old transcript reads
+    /// honestly as "unknown" rather than silently claiming the operator wrote every row.
+    Legacy,
+    /// The operator typed it. The **only** origin whose text may be the live ask — everything else
+    /// is machinery talking.
+    Operator,
+    /// The task an agent was **started with**: the prompt of a helper subagent, of a hook's or a
+    /// plugin's own one-shot run. Never the operator's words, but it is that run's ask, so its own
+    /// history selects it exactly as the operator's brief is selected in the lead (#962 M2).
+    Task,
+    /// A hook's stdout (`<hook_context …>`), a system reminder, or any other harness steer.
+    Harness,
+    /// A background report or a monitor digest folded back to the lead.
+    Report,
+    /// A peer or teammate message — another session wrote it.
+    Peer,
+    /// A due schedule that fired its stored prompt.
+    Schedule,
+    /// A task notification (a child ended, a background task finished).
+    TaskNotification,
+    /// A tool round: the row carries the turn's `tool_result`s, and may carry an appended steer
+    /// (the #640 recovery, the #680 stall warning) after them.
+    ToolRound,
+    /// A resume note, a stop-gate text, the recalled-memory attachment, a pin ledger or any other
+    /// Jack-authored continuation of the turn already in flight.
+    HarnessContinuation,
+}
+
+impl Origin {
+    /// [`Origin::Legacy`], spelled out for a reader that really means "not recorded" — the serde
+    /// fallback on [`Message::origin`], and any site whose honest answer is that nobody wrote it.
+    #[must_use]
+    pub fn legacy() -> Self {
+        Self::Legacy
+    }
+
+    /// Did the operator (or the helper that started this task) write this row? The one predicate
+    /// the live-ask selection, the recall cue and the pin all read (#962).
+    #[must_use]
+    pub fn is_operator(self) -> bool {
+        matches!(self, Self::Operator)
+    }
+
+    /// May this row's text be the **live ask** of the history it sits in? The operator's own words,
+    /// or the task an agent run was started with — a helper has no operator, so its only ask is its
+    /// task (#962 M2). Everything else is machinery talking.
+    #[must_use]
+    pub fn is_ask(self) -> bool {
+        matches!(self, Self::Operator | Self::Task)
+    }
+}
+
 /// A single conversation message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
@@ -32,6 +108,13 @@ pub struct Message {
     /// transcripts written before the field existed.
     #[serde(default)]
     pub is_meta: bool,
+    /// **Who wrote this row** (#962). `is_meta` says only *"not the operator"*; this says which
+    /// writer, so the tier never has to read the text to find out. See [`Origin`].
+    ///
+    /// An absent field decodes to [`Origin::Legacy`] — this is the READER, where "not recorded" is
+    /// the honest answer, and the one place the old default's meaning is still right.
+    #[serde(default = "Origin::legacy")]
+    pub origin: Origin,
 }
 
 /// A Jack-generated **resume event**, stored as typed transcript data rather than as marker text
@@ -159,6 +242,7 @@ pub const RESERVED_FRAME_TAGS: &[&str] = &[
     "recent-turns",
     "reports",
     "response-language",
+    "schedule",
     "system-reminder",
     "teammates",
     "tool_output",

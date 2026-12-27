@@ -17,7 +17,9 @@ use jack_core::{
     TurnCommit, TurnObserver, TurnOutcome, VerificationSettings,
 };
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::Value;
 
 const REQUEST: &str = "fix the failing release gate and tell me whether it is done";
@@ -27,6 +29,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

@@ -1425,6 +1425,7 @@ impl LiveResolver {
                 role: jack_provider::Role::User,
                 content: vec![jack_provider::ContentBlock::Text { text: user }],
                 is_meta: false,
+                origin: jack_provider::Origin::Operator,
             }],
             tools: Vec::new(),
             max_tokens: 8000,

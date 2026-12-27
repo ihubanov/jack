@@ -1532,6 +1532,7 @@ mod tests {
     use crate::agent::{Agent, AgentConfig, ToolOutput, ToolRunner};
     use crate::testing::StubProvider;
     use async_trait::async_trait;
+    use jack_provider::Origin;
     use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3000,6 +3001,7 @@ mod tests {
                 text: "Use the Bash tool to run exactly: echo hook6. Then reply done.".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }]
     }
 
