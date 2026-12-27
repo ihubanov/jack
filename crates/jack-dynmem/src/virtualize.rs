@@ -785,15 +785,30 @@ pub trait HistoryItem {
     /// HIGH 2) — how the pin keeps an operator row that no longer fits its bound visible as one
     /// line instead of dropping it.
     ///
+    /// `at` is the row's **history index**, and an adapter that can record it should: it is what
+    /// lets a later seam recognise this copy as that row ([`Self::cut_from`]) instead of comparing
+    /// the cut text.
+    ///
     /// The default keeps the row unchanged and the pin then simply carries it whole, so an adapter
     /// that has not taught this overruns the bound as it did before rather than losing text.
     /// `head`/`tail` are for an adaptive cut; [`PIN_CUT_CHARS`] and `0` are the one-line form.
     #[must_use]
-    fn cut_row(&self, _head: usize, _tail: usize) -> Self
+    fn cut_row(&self, _head: usize, _tail: usize, _at: usize) -> Self
     where
         Self: Sized + Clone,
     {
         self.clone()
+    }
+
+    /// The history index this item is a **cut copy** of, or `None` when it is not one (#962).
+    ///
+    /// A cut row's text can never equal the ask it stands for, so a seam that recognises the ask by
+    /// its text treats the pin's own copy as absent — the pin's presence scan inserts it a second
+    /// time and `reseat_live_ask` restores the whole ask underneath it. The index is the row's
+    /// identity, so the copy is recognised by what it IS; matching the mark's own words would let
+    /// any row that quotes the mark pass for a cut row.
+    fn cut_from(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -1816,7 +1831,7 @@ fn bounded_run<T: HistoryItem + Clone>(
     // Start every row as its cut line, which is where anything not promoted stays.
     let mut out: Vec<T> = indices
         .iter()
-        .map(|&i| history[i].cut_row(PIN_CUT_CHARS, 0))
+        .map(|&i| history[i].cut_row(PIN_CUT_CHARS, 0, i))
         .collect();
     let mut spent: usize = out.iter().map(&estimate).sum();
     // Newest first, so the live instruction is never the row that ends up cut.
@@ -1857,7 +1872,7 @@ fn bounded_run<T: HistoryItem + Clone>(
             let mut row = history[indices[p]].clone();
             while estimate(&row) > target && keep > floor {
                 keep = (keep / 2).max(floor);
-                row = history[indices[p]].cut_row(keep / 2, keep - keep / 2);
+                row = history[indices[p]].cut_row(keep / 2, keep - keep / 2, indices[p]);
             }
             spent = spent
                 .saturating_sub(estimate(&out[p]))
@@ -1898,22 +1913,37 @@ fn pin_live_ask<T: HistoryItem + Clone>(
     // would let an older, non-operator copy of the same text pass as the ask. A results-bearing
     // round carrying that text counts too: its text is in the request, so the ask is.
     //
+    // #962: a row the pin itself CUT is also present, though its text can no longer match — the cut
+    // mark sits inside it. It is recognised by the history index it records, never by the mark's
+    // words, so a stranger quoting the mark cannot stand for the ask. Without this the pin counted
+    // its own cut copy as absent and inserted the row a second time.
+    //
     // It is a MULTISET count, not a "seen this text" flag: a turn may hold the same words twice
     // ("continue", or two pasted blocks under one text), and a flag would let one copy in the tail
     // stand for both and lose the other. Newest first, so of several identical rows the one still
     // in the tail is the one counted present.
+    let mut cut_carried: Vec<usize> = Vec::new();
     let mut carried: Vec<(String, usize)> = Vec::new();
     for row in &tail {
-        if row.is_user_turn() && row.is_operator_origin() {
-            let text = row.user_text().trim().to_string();
-            match carried.iter_mut().find(|(t, _)| *t == text) {
-                Some((_, count)) => *count += 1,
-                None => carried.push((text, 1)),
-            }
+        if !row.is_user_turn() || !row.is_operator_origin() {
+            continue;
+        }
+        if let Some(from) = row.cut_from() {
+            cut_carried.push(from);
+            continue;
+        }
+        let text = row.user_text().trim().to_string();
+        match carried.iter_mut().find(|(t, _)| *t == text) {
+            Some((_, count)) => *count += 1,
+            None => carried.push((text, 1)),
         }
     }
     let mut missing: Vec<usize> = Vec::new();
     for &idx in indices.iter().rev() {
+        if let Some(at) = cut_carried.iter().position(|&from| from == idx) {
+            cut_carried.swap_remove(at);
+            continue;
+        }
         let row_text = history[idx].user_text();
         let text = row_text.trim();
         if let Some((_, count)) = carried.iter_mut().find(|(t, _)| t == text) {
@@ -2230,7 +2260,11 @@ impl HistoryItem for jack_provider::Message {
 
     /// #962 v2 HIGH 2: the row with its text cut and the cut marked. Only the `Text` blocks are
     /// touched, so an image-only row keeps its images beside the shortened label.
-    fn cut_row(&self, head: usize, tail: usize) -> Self {
+    ///
+    /// #962: the copy takes `Origin::OperatorCut(at)` — `at` is the history index it is a copy of —
+    /// so a later seam recognises it as that row instead of comparing the cut text, which can never
+    /// equal the ask and which any stranger quoting the mark could also satisfy.
+    fn cut_row(&self, head: usize, tail: usize, at: usize) -> Self {
         let content = self
             .content
             .iter()
@@ -2243,8 +2277,13 @@ impl HistoryItem for jack_provider::Message {
             .collect();
         Self {
             content,
+            origin: jack_provider::Origin::OperatorCut(at),
             ..self.clone()
         }
+    }
+
+    fn cut_from(&self) -> Option<usize> {
+        self.origin.cut_from()
     }
 
     /// #962: answered from the origin the writer recorded, never from the text.
@@ -2256,7 +2295,10 @@ impl HistoryItem for jack_provider::Message {
         match self.origin {
             // #962 M2: a helper's or a hook's own run has no operator; the task it was started
             // with is its ask, so both classes seat there.
-            jack_provider::Origin::Operator | jack_provider::Origin::Task => true,
+            // #962: a cut copy is still the operator's row — only its text is shortened.
+            jack_provider::Origin::Operator
+            | jack_provider::Origin::OperatorCut(..)
+            | jack_provider::Origin::Task => true,
             jack_provider::Origin::Legacy => {
                 !self.is_meta && !is_legacy_harness_text(&self.user_text())
             }
@@ -2730,18 +2772,24 @@ mod tests {
         /// A row that **contradicts itself**: `is_meta: true` while its origin claims `Operator`.
         /// The two encodings of one fact disagreeing — the ask must refuse it (#962 v4 item 3).
         ContradictoryUserText(&'static str),
+        /// **A cut copy of another row, and that row's index** (#962). Every predicate delegates to
+        /// the inner row, so only the text is shortened — exactly as production's `OperatorCut`
+        /// origin keeps the operator class while replacing the bytes.
+        Cut(Box<TItem>, usize),
     }
 
     impl HistoryItem for TItem {
         fn tool_use_ids(&self) -> Vec<&str> {
             match self {
                 TItem::ToolUse(id) => vec![*id],
+                TItem::Cut(inner, _) => inner.tool_use_ids(),
                 _ => vec![],
             }
         }
         fn tool_result_ids(&self) -> Vec<&str> {
             match self {
                 TItem::ToolResult(id, _) | TItem::RoundWithText(id, _) => vec![*id],
+                TItem::Cut(inner, _) => inner.tool_result_ids(),
                 _ => vec![],
             }
         }
@@ -2755,18 +2803,19 @@ mod tests {
             }
         }
         fn is_user_turn(&self) -> bool {
-            matches!(
-                self,
+            match self {
                 TItem::UserText(_)
-                    | TItem::MetaUserText(_)
-                    | TItem::ToolResult(_, _)
-                    | TItem::Harness(_)
-                    | TItem::Peer(_)
-                    | TItem::Report(_)
-                    | TItem::Schedule(_)
-                    | TItem::RoundWithText(_, _)
-                    | TItem::ContradictoryUserText(_)
-            )
+                | TItem::MetaUserText(_)
+                | TItem::ToolResult(_, _)
+                | TItem::Harness(_)
+                | TItem::Peer(_)
+                | TItem::Report(_)
+                | TItem::Schedule(_)
+                | TItem::RoundWithText(_, _)
+                | TItem::ContradictoryUserText(_) => true,
+                TItem::Cut(inner, _) => inner.is_user_turn(),
+                _ => false,
+            }
         }
         fn user_text(&self) -> Cow<'_, str> {
             match self {
@@ -2778,6 +2827,7 @@ mod tests {
                 | TItem::Schedule(t)
                 | TItem::ContradictoryUserText(t)
                 | TItem::RoundWithText(_, t) => Cow::Borrowed(*t),
+                TItem::Cut(inner, _) => inner.user_text(),
                 _ => Cow::Borrowed(""),
             }
         }
@@ -2793,14 +2843,16 @@ mod tests {
                 | TItem::Schedule(t)
                 | TItem::ContradictoryUserText(t)
                 | TItem::RoundWithText(_, t) => Cow::Borrowed(*t),
+                TItem::Cut(inner, _) => inner.item_text(),
                 _ => Cow::Borrowed(""),
             }
         }
         fn is_meta(&self) -> bool {
-            matches!(
-                self,
-                TItem::MetaUserText(_) | TItem::ContradictoryUserText(_)
-            )
+            match self {
+                TItem::MetaUserText(_) | TItem::ContradictoryUserText(_) => true,
+                TItem::Cut(inner, _) => inner.is_meta(),
+                _ => false,
+            }
         }
 
         /// #962: the whole point — a `hook_context`, a peer message, a report and a schedule are
@@ -2809,19 +2861,25 @@ mod tests {
         /// `ContradictoryUserText` claims the operator HERE while reporting `is_meta: true` in
         /// [`Self::is_meta`] — the disagreement the ask's second term exists to catch.
         fn is_operator_origin(&self) -> bool {
-            matches!(
-                self,
-                TItem::UserText(_) | TItem::RoundWithText(_, _) | TItem::ContradictoryUserText(_)
-            )
+            match self {
+                TItem::UserText(_)
+                | TItem::RoundWithText(_, _)
+                | TItem::ContradictoryUserText(_) => true,
+                TItem::Cut(inner, _) => inner.is_operator_origin(),
+                _ => false,
+            }
         }
 
         /// #962 v2 HIGH 2: the shorthand borrows `&'static str`, so the cut text is leaked. The
         /// test process is short-lived and the cut rows are a few hundred bytes each.
-        fn cut_row(&self, head: usize, tail: usize) -> Self {
+        ///
+        /// #962: `at` is recorded on a `Cut` wrapper below so a later seam can recognise this copy
+        /// as that row — the same identity a cut row carries in production.
+        fn cut_row(&self, head: usize, tail: usize, at: usize) -> Self {
             let cut = |t: &'static str| -> &'static str {
                 Box::leak(cut_text(t, head, tail).into_boxed_str())
             };
-            match self {
+            let row = match self {
                 TItem::UserText(t) => TItem::UserText(cut(t)),
                 TItem::RoundWithText(id, t) => TItem::RoundWithText(id, cut(t)),
                 TItem::MetaUserText(t) => TItem::MetaUserText(cut(t)),
@@ -2830,6 +2888,16 @@ mod tests {
                 TItem::Report(t) => TItem::Report(cut(t)),
                 TItem::Schedule(t) => TItem::Schedule(cut(t)),
                 other => other.clone(),
+            };
+            TItem::Cut(Box::new(row), at)
+        }
+
+        /// Held on the `Cut` wrapper. The inner row keeps its own class, so `is_meta` and
+        /// `is_operator_origin` delegate to it and only the text is shortened.
+        fn cut_from(&self) -> Option<usize> {
+            match self {
+                TItem::Cut(_, at) => Some(*at),
+                _ => None,
             }
         }
     }
@@ -4188,9 +4256,11 @@ mod tests {
             Some(TItem::AssistantText("recall")),
             &mut cache,
         ));
+        // #962: a row the pin cut is a `Cut` wrapper now, so the run's rows are told by that (or by
+        // being a whole `UserText`), never by the variant alone.
         let pinned: Vec<&TItem> = tail
             .iter()
-            .filter(|m| matches!(m, TItem::UserText(_)))
+            .filter(|m| matches!(m, TItem::UserText(_)) || m.cut_from().is_some())
             .collect();
         assert_eq!(pinned.len(), 8, "no row of the run vanishes: {tail:?}");
         // fs38: the bound covers the rows the pin PUTS IN. A row the transcript still carries is
@@ -4251,9 +4321,11 @@ mod tests {
             Some(TItem::AssistantText("recall")),
             &mut cache,
         ));
+        // #962: the released first row comes back as a `Cut` wrapper, the whole newest row does not,
+        // so the run's rows are told by either shape — never by the variant alone.
         let pinned: Vec<&TItem> = tail
             .iter()
-            .filter(|m| matches!(m, TItem::UserText(_)))
+            .filter(|m| matches!(m, TItem::UserText(_)) || m.cut_from().is_some())
             .collect();
         assert_eq!(
             pinned.len(),

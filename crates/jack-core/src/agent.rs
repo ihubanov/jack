@@ -16040,6 +16040,22 @@ impl Agent {
         if ask.is_empty() {
             return;
         }
+        // #962 — is this row the live ask? Two ways, and the second is the one the fix is about:
+        //
+        // * its text IS the ask (the ordinary case, and the only one before this); or
+        // * it is the pin's **cut copy** of this very row, recognised by the history index it
+        //   records. A cut row's text is a head and a tail around a `… (cut, N characters)` mark, so
+        //   it can NEVER compare equal to `ask`. Comparing only the text made every seam below miss
+        //   the pin's own copy: this function fell to its `None` restore arm and pushed the WHOLE
+        //   brief underneath the cut copy, so the request carried the brief twice.
+        //
+        // The index, not the mark's words: a stranger that merely quotes the mark must not stand
+        // for the ask.
+        let is_ask_copy = |m: &Message| {
+            m.is_user_turn()
+                && !m.is_meta()
+                && (m.cut_from() == Some(idx) || m.user_text().trim() == ask)
+        };
         // **#894 cause 1** — has the model ALREADY ANSWERED this ask?
         //
         // Deterministic, from the transcript: an assistant row that carries text exists *after* the
@@ -16122,10 +16138,7 @@ impl Agent {
         // riding a `tool_result` that the fold already left last is still visible in `--debug` as
         // the #417 shape rather than being mistaken for a plain carried ask. The ask is never
         // moved on this arm, which is exactly what #417 requires.
-        if out
-            .last()
-            .is_some_and(|m| m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask)
-        {
+        if out.last().is_some_and(is_ask_copy) {
             jack_provider::debug::log(&format!(
                 "jack-fold: #434 ask-kept sid={sess} reason=carried dropped=false \
                  already_delivered=false results_bearing={} blocks_above={}",
@@ -16172,8 +16185,7 @@ impl Agent {
             let newest_text_at = out
                 .iter()
                 .rposition(|m| m.is_user_turn() && !m.user_text().trim().is_empty());
-            let newest_text_is_the_ask = newest_text_at
-                .is_some_and(|at| !out[at].is_meta() && out[at].user_text().trim() == ask);
+            let newest_text_is_the_ask = newest_text_at.is_some_and(|at| is_ask_copy(&out[at]));
             if newest_text_is_the_ask {
                 jack_provider::debug::log(&format!(
                     "jack-fold: #434 ask-reseat-skipped sid={sess} reason=unfolded-midturn \
@@ -16185,12 +16197,7 @@ impl Agent {
             // words, behind the #470 frame so the re-show does not read as a new delivery.
             let ask_message = out
                 .iter()
-                .rfind(|m| {
-                    m.is_user_turn()
-                        && !m.is_meta()
-                        && m.tool_result_ids().is_empty()
-                        && m.user_text().trim() == ask
-                })
+                .rfind(|m| m.tool_result_ids().is_empty() && is_ask_copy(m))
                 .cloned()
                 .unwrap_or_else(|| newest.clone());
             let merged = reshown_ask_with_frame(ask_message);
@@ -16202,12 +16209,9 @@ impl Agent {
             ));
             return;
         }
-        let found = out.iter().rposition(|m| {
-            m.is_user_turn()
-                && !m.is_meta()
-                && m.tool_result_ids().is_empty()
-                && m.user_text().trim() == ask
-        });
+        let found = out
+            .iter()
+            .rposition(|m| m.tool_result_ids().is_empty() && is_ask_copy(m));
         match found {
             Some(pos) => {
                 let ask_message = out.remove(pos);
@@ -30194,6 +30198,192 @@ mod tests {
 
     fn text_of(message: &Message) -> String {
         message.user_text().trim().to_string()
+    }
+
+    /// #962 leftover — THE CUT-BRIEF DOUBLE COPY (RED row). A brief longer than half the tail cap,
+    /// folded and unfolded, and how many copies of it the request carries.
+    /// `pin_live_ask`'s `bounded_run` cuts an over-long operator row to a head and a tail around the
+    /// `… (cut, keep k of n)` mark, so the tail no longer holds the ask **verbatim** and nothing
+    /// downstream recognises a cut row: `reseat_live_ask` finds its copy with
+    /// `user_text().trim() == ask`, which a cut row never matches. The `None` arm then runs as if
+    /// the fold had evicted the ask, and appends the WHOLE brief a second time below the cut copy
+    /// the pin already inserted.
+    ///
+    /// **The second arm stands twice ON PURPOSE — 2 is the right number there, not a defect.**
+    /// With no fold at all, a synthesized block out-ranks the ask and the request takes the #465
+    /// re-show arm, which APPENDS the ask behind the #470 already-delivered frame instead of moving
+    /// it: the transcript rows must keep their order (#201) and no byte an earlier request of the
+    /// turn already sent may change (#431), so the whole row stays where it is and the re-show adds
+    /// a second one. The re-show exists for a reason — on a long unfolded turn the ask is far above
+    /// the tail, and #458/J3 is exactly a lane answering the previous task because the newest
+    /// user-role text was a harness memo. Here the memo is the newest text, so the re-show fires and
+    /// the request ends on the ask again. Arm B therefore asserts 2 and names #465; only the folded
+    /// arm is about the pin's cut copy.
+    ///
+    /// Sizing: the fixture's window is 16 000, so `for_window` puts the tail cap at a quarter
+    /// (4 000 tokens) and `bounded_run` bounds the pin run at half of that (2 000 tokens, 8 000
+    /// chars at the 4-bytes-per-token default). The brief below is 14 000 chars, past the bound, so
+    /// the pin must cut it. The fold arm clears the 8 000-token budget with 14 large reads; the
+    /// unfolded arm stays far under it.
+    #[test]
+    fn a_brief_longer_than_half_the_tail_cap_is_carried_twice() {
+        // Two ends nothing else in the fixture writes, kept far apart so a head-and-tail cut leaves
+        // both after a HALF cut; the middle is ordinariness that the cut is free to drop.
+        let head = "Session 3 findings only";
+        let tail_mark = "ZEND-OF-THE-BRIEF";
+        let mut brief = String::new();
+        brief.push_str(head);
+        for i in 0..1_390 {
+            brief.push_str(&format!(" BRIEF{i:04}"));
+        }
+        brief.push_str(&format!(" {tail_mark}"));
+        assert!(
+            brief.len() > 8_000,
+            "the fixture is meant to exceed half the tail cap (8 000 chars), got {}",
+            brief.len()
+        );
+
+        // Counted on either end so a cut copy still counts: the question is how many places in the
+        // request carry this brief, not how many carry it whole.
+        let counted = |out: &[Message]| {
+            out.iter()
+                .filter(|m| {
+                    m.is_user_turn() && !m.is_meta() && {
+                        let t = m.user_text();
+                        t.contains(head) || t.contains(tail_mark)
+                    }
+                })
+                .count()
+        };
+
+        let round = |i: usize, read: &str| {
+            let id = format!("read-{i}");
+            vec![
+                Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::ToolUse {
+                        id: id.clone(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": "report.md" }),
+                    }],
+                    is_meta: false,
+                    origin: Origin::Legacy,
+                },
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: Value::String(read.into()),
+                        tool_use_result: None,
+                        is_error: false,
+                    }],
+                    is_meta: false,
+                    origin: Origin::ToolRound,
+                },
+            ]
+        };
+
+        let opening = |agent: Agent, with_recall: bool| {
+            let mut agent = agent;
+            if with_recall {
+                // A fold needs an attachment to put where `older` was (invariant 3), so arm A is
+                // only the fold shape with a recall source wired.
+                agent.recall = Some(Arc::new(OneHitRecall));
+            }
+            let mut history = vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "an earlier ask".into(),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            }];
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: brief.clone(),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            });
+            (agent, history)
+        };
+
+        // ---- Arm A: folded. Large reads so the transcript clears the fold budget. ----
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-962-cut-folded".into()),
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        let (agent, mut history) = opening(agent, true);
+        let big = "\n".repeat(2_500);
+        for i in 0..14 {
+            history.extend(round(i, &big));
+        }
+        let out = agent.request_messages(&history);
+        let recalled_at = out.iter().position(|m| {
+            m.content.iter().any(
+                |b| matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>")),
+            )
+        });
+        assert!(
+            recalled_at.is_some(),
+            "arm A must actually fold (a run without it is not the shape)"
+        );
+        let cut_present = out
+            .iter()
+            .any(|m| m.is_user_turn() && !m.is_meta() && m.user_text().contains("(cut,"));
+        let copies_folded = counted(&out);
+        witness(&format!(
+            "WITNESS #962 cut-brief fold copies={copies_folded} cut_mark_present={cut_present}"
+        ));
+        assert!(
+            cut_present,
+            "premise: the pin must have CUT the brief on this arm, else the row proves nothing"
+        );
+
+        // ---- Arm B: unfolded. Short history, and a synthesized block out-ranks the ask. ----
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-962-cut-unfolded".into()),
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        let (agent, mut history) = opening(agent, false);
+        let small = "\n".repeat(2_500);
+        for i in 0..2 {
+            history.extend(round(i, &small));
+        }
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "<mid-turn-recall>a memo that out-ranks the ask</mid-turn-recall>".into(),
+            }],
+            is_meta: true,
+            origin: Origin::Harness,
+        });
+        let out = agent.request_messages(&history);
+        let copies_unfolded = counted(&out);
+        witness(&format!(
+            "WITNESS #962 cut-brief unfolded copies={copies_unfolded}"
+        ));
+        assert_eq!(
+            copies_folded, 1,
+            "folded: the request carries the brief ONCE — the pin's cut copy is already the ask, \
+             so the reseat must recognise it instead of appending the whole brief under it"
+        );
+        assert_eq!(
+            copies_unfolded, 2,
+            "unfolded: the #465 re-show APPENDS (never moves, #201/#431), so the transcript's own \
+             copy stays and the re-show stands beside it — 2 is the designed number here"
+        );
     }
 
     /// #470 arm 1 — THE LOOP GATE. One instruction carried across a multi-round tool turn: on the
