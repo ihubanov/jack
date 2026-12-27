@@ -297,6 +297,8 @@ pub enum Outcome {
     Retried,
     /// A hard failure: the subtask is `Exhausted` and must not be handed out again.
     Exhausted,
+    /// Still running out of sight (#973): the subtask is `Paused`, not failed and not done.
+    Parked,
     /// The lease was swept mid-execution, so the result was discarded rather than recorded.
     Lost,
 }
@@ -332,6 +334,11 @@ pub struct RunReport {
     pub retried: usize,
     /// Rows moved to `Exhausted` after a hard failure.
     pub exhausted: usize,
+    /// Rows parked in `Paused` because the work is still running out of sight (#973).
+    ///
+    /// Counted apart from `exhausted` on purpose: nothing failed here, so a caller must not read a
+    /// parked row as a give-up — it is the plan's next step, still in flight elsewhere.
+    pub parked: usize,
     /// Attempts refused because someone else held the row.
     pub already_claimed: usize,
     /// Rows whose lease was reclaimed while they were executing.
@@ -1012,6 +1019,24 @@ impl<'a> Pool<'a> {
                                             tally.exhausted += 1;
                                         }
                                     }
+                                    Outcome::Parked => {
+                                        // #973: the row is still running out of sight, so it is
+                                        // parked rather than retired. Held like every other row so
+                                        // this run cannot hand it out again, and counted apart from
+                                        // `exhausted` because nothing failed.
+                                        //
+                                        // #932's stop rule does not apply: a row that moved to the
+                                        // background is not a row a stop interrupted, it is a row a
+                                        // stop left exactly where the sequence wants it.
+                                        record(
+                                            journal,
+                                            writes,
+                                            id,
+                                            retry_state_for(&Failure::Parked),
+                                        )?;
+                                        held.push((id.clone(), lease));
+                                        tally.parked += 1;
+                                    }
                                     Outcome::Lost => {
                                         // The sweep gave the row to someone else. Record nothing —
                                         // the row is no longer ours to describe — and do not
@@ -1048,6 +1073,10 @@ impl<'a> Pool<'a> {
                 total.done += tally.done;
                 total.retried += tally.retried;
                 total.exhausted += tally.exhausted;
+                // #973: parked is its own bucket, not folded into either neighbour — a parked row
+                // neither finished (`done`) nor gave up (`exhausted`), and a caller that reads only
+                // the failure counts would otherwise see a round that ran and report nothing.
+                total.parked += tally.parked;
                 total.already_claimed += tally.already_claimed;
                 total.lost += tally.lost;
                 for task in outcome.tasks {
@@ -1223,6 +1252,9 @@ where
         // that decides which — this function must not re-derive it, or the two would drift.
         Some(Err(Failure::Transient)) => Outcome::Retried,
         Some(Err(Failure::Hard)) => Outcome::Exhausted,
+        // #973: still running out of sight. Not a failure, so not `Exhausted` — the row must stay
+        // the plan's next step rather than being retired.
+        Some(Err(Failure::Parked)) => Outcome::Parked,
         // No result without a panic, and a panic would already have propagated. Treat it as a hard
         // failure rather than as success.
         None => Outcome::Exhausted,

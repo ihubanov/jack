@@ -73,26 +73,32 @@ use jack_graph::{EdgeKind, Graph, GraphEvent, Journal, NodeKind, NodeState};
 /// later replay huge.
 const EVIDENCE_MAX_CHARS: usize = 8_192;
 
-/// The subtask ids a run should offer: every subtask that is neither `done` nor `exhausted`.
+/// The subtask ids a run should offer: the plan's next step, and whatever may legally go with it.
 ///
 /// This mirrors [`crate::planner::Frontier`]'s readiness rule rather than inventing a second one —
 /// an absent state reads as open, so a subtask whose state was never recorded is work to do. A
 /// completed row leaves no claim file behind, so the CAS would hand it out again quite happily;
 /// this filter is what stops a resumed run from redoing finished work.
 ///
-/// Ids are sorted, because the graph's node iterator is a hash map's and a run that offered rows in
-/// a different order on every start would make a report unreproducible for no benefit.
+/// #973: two rules decide what comes back.
+///
+/// 1. The order is the row's POSITION in the plan, not its id. The id is `todo-{hash of the row's
+///    text}` (`jack_tools::todo`), so sorting by it ran the plan in hash order — a `push and open
+///    the PR` step started five minutes before the code it pushes was written. The position is
+///    already stamped on the row as `priority` when the list is written; nothing read it here.
+/// 2. Only the head of the sequence is offered — see [`sequence_frontier`]. A row starts when
+///    everything before it is done, apart from neighbouring readers and rows in their own worktree.
 ///
 /// `Paused` is excluded alongside the terminal states (#246): a row interrupted by a restart is
 /// work to do, but doing it unasked is exactly the defect — the user resumes it deliberately.
+/// A promoted row is parked `Paused` for the same reason (#973): it is still running out of sight.
 ///
 /// `Dropped` is terminal in the same sense (#276): the operator retired the row, so nothing will
 /// bring it back implicitly.
 #[must_use]
 pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
-    let mut ready: Vec<String> = graph
-        .nodes()
-        .filter(|node| node.kind == NodeKind::Subtask)
+    ordered_subtasks(graph)
+        .into_iter()
         .filter(|node| {
             !matches!(
                 graph.state(&node.id),
@@ -103,9 +109,105 @@ pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
             )
         })
         .map(|node| node.id.clone())
+        .collect()
+}
+
+/// Every subtask row in PLAN order — the one place that order is defined (#973).
+///
+/// `priority` is the position the planner wrote. A row from before the stamp was read carries none
+/// and sorts after every positioned row, by its creation time and then its id — the journal's own
+/// order, since the fold hands back a map.
+///
+/// Both callers need the same answer: [`ready_subtasks`] offers this order, and [`safe_round`] walks
+/// it to find where the sequence stops, so a row that is holding the sequence is visible there.
+fn ordered_subtasks(graph: &Graph) -> Vec<&jack_graph::Node> {
+    let mut rows: Vec<&jack_graph::Node> = graph
+        .nodes()
+        .filter(|node| node.kind == NodeKind::Subtask)
         .collect();
-    ready.sort();
-    ready
+    rows.sort_by(|a, b| {
+        let position = |node: &jack_graph::Node| {
+            node.fields
+                .get("priority")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(u64::MAX)
+        };
+        position(a)
+            .cmp(&position(b))
+            .then(a.ts.cmp(&b.ts))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows
+}
+
+/// Whether a row may be handed out at all: every state but the settled and the parked ones.
+///
+/// `Paused` is out (#246) — the user resumes an interrupted row deliberately — and so are the two
+/// terminal states. [`sequence_frontier`] reads the same predicate to tell a row that is merely not
+/// ready yet (and so keeps its place in the sequence) from one that is finished and holds nothing.
+fn is_dispatchable(graph: &Graph, id: &str) -> bool {
+    !matches!(
+        graph.state(id),
+        Some(NodeState::Done)
+            | Some(NodeState::Exhausted)
+            | Some(NodeState::Paused)
+            | Some(NodeState::Dropped)
+    )
+}
+
+/// The prefix of the plan a round may draw from, in plan order (#973) — the barrier.
+///
+/// Walk the plan and take rows until the sequence has to stop:
+///
+/// * a **settled** row (`done`, `dropped`) holds nothing any more — keep walking past it;
+/// * a **reader** (empty write set, or the typed `investigate` kind) plans no file change and is
+///   independent of its neighbours, so a run of them may still go together (rule 2's exception);
+/// * a row with its own `worktree` gets its own checkout and may run beside its peers as before —
+///   keep walking;
+/// * any other row — a writer in the shared checkout, or an undeclared one — is taken and the walk
+///   STOPS: nothing behind it starts;
+/// * a row that is not dispatchable but not settled (`running`, `paused`, `blocked`) is not taken,
+///   but it still holds its place, so the walk stops there. That is rule 3: a row moved to the
+///   background is still running, which is exactly why it must not lose its place.
+///
+/// A row whose process is *gone* is the deadlock to watch. It cannot hold for ever because it is
+/// parked `Paused` and the resume path re-opens it ([`crate::graph_workers`] callers, #970's `^K`
+/// rule); a `Running` row whose holder died is swept to `Paused` by that same path, and then it
+/// waits for the operator rather than the scheduler. A row left over from an *older* brief is the
+/// third case and must not stop today's work at the door: [`stale_subtasks`] — which deliberately
+/// skips `paused` rows, the very ones that would deadlock — is applied here, and a paused row that
+/// predates the brief is passed over too.
+fn sequence_frontier(graph: &Graph) -> Vec<String> {
+    let brief_ms = graph.brief_ms();
+    let stale = stale_subtasks(graph, brief_ms);
+    let mut frontier = Vec::new();
+    for node in ordered_subtasks(graph) {
+        // #276: an earlier brief's row holds nothing, whoever left it there.
+        if stale.contains(&node.id)
+            || (brief_ms > 0
+                && matches!(graph.state(&node.id), Some(NodeState::Paused))
+                && graph.touched_at(&node.id, node.ts) < brief_ms)
+        {
+            continue;
+        }
+        if matches!(
+            graph.state(&node.id),
+            Some(NodeState::Done) | Some(NodeState::Dropped)
+        ) {
+            continue;
+        }
+        let holds = !is_dispatchable(graph, &node.id)
+            || !(write_set_of(&node.fields).is_some_and(|files| files.is_empty())
+                || declares_read_only(&node.fields)
+                || declares_worktree(&node.fields));
+        if is_dispatchable(graph, &node.id) {
+            frontier.push(node.id.clone());
+        }
+        if holds {
+            break;
+        }
+    }
+    frontier
 }
 
 /// The rows [`ready_subtasks`] offers that **predate `brief_ms`** — another brief's plan, still
@@ -265,11 +367,34 @@ where
     // is still open. This is the number a renderer puts in "waiting on N subtasks", and what tells a
     // caller that this turn did not finish the work. #276: filtered like the round, or a stopped row
     // from an old plan reads as work the parent is still waiting on.
+    //
+    // #973: counted over every unfinished row, NOT over the ready frontier. With a barrier the ready
+    // set is empty whenever the head of the sequence is parked or in flight, so counting it alone
+    // would answer 0 and tell the parent a plan with six rows left had nothing to wait for. The
+    // parked row itself is in the number for the same reason — the parent is waiting on it.
     let after = journal.replay()?;
+    let waiting = stale_filtered(&after, open_subtasks(&after)).len();
     Ok(RunReport {
-        pending: stale_filtered(&after, ready_subtasks(&after)).len(),
+        pending: waiting,
         ..total
     })
+}
+
+/// Every subtask that is neither finished nor retired, in plan order — what a run has left to reach.
+///
+/// Distinct from [`ready_subtasks`]: this is the whole remainder of the plan, including the rows a
+/// barrier is holding back, so it is what `pending` is counted over (#973).
+fn open_subtasks(graph: &Graph) -> Vec<String> {
+    ordered_subtasks(graph)
+        .into_iter()
+        .filter(|node| {
+            !matches!(
+                graph.state(&node.id),
+                Some(NodeState::Done) | Some(NodeState::Dropped)
+            )
+        })
+        .map(|node| node.id.clone())
+        .collect()
 }
 
 /// The width this round should run at: the round's size, bounded by `cap` (#609).
@@ -294,12 +419,17 @@ pub fn max_width() -> usize {
 ///
 /// ## The rule
 ///
-/// A subtask's declared write set classifies it, and the class decides whether it may overlap a peer:
+/// Only **neighbouring rows of the same class** share a round (#973 rule 2). The HEAD of the
+/// sequence decides what the round is, and the walk stops at the first row of another class — "read
+/// the code" and "change the code" must not start at the same instant, and a test run placed in
+/// front of a writer would see half a change.
 ///
-/// * **declares an empty set** — a *reader*. It plans no file change, so it is independent of
-///   everything and any number of readers may run together. "Plans no file change" is narrower than
-///   "writes nothing": the row keeps its shell, and a `python3 -c` there does write (#960). The
-///   write set CHECK is what names such a write, not this rule.
+/// A subtask's declared write set classifies it:
+///
+/// * **declares an empty set** — a *reader*. It plans no file change, so it is independent of its
+///   neighbours and a run of them is one round. "Plans no file change" is narrower than "writes
+///   nothing": the row keeps its shell, and a `python3 -c` there does write (#960). The write set
+///   CHECK is what names such a write, not this rule.
 /// * **declares a non-empty set** — a *writer*. A declared set is **not** enough to make two writers
 ///   safe in a shared checkout. `WRITE_TOOL_NAMES` covers `Write` / `Edit` / `MultiEdit` /
 ///   `NotebookEdit`, but `Bash` is a complete write path (redirects, `sed -i`, `git checkout`,
@@ -307,9 +437,14 @@ pub fn max_width() -> usize {
 ///   sets are disjoint can still overwrite each other through the shell, so disjointness is not a
 ///   licence to pair them: at most **one** non-isolated writer runs per round.
 /// * **declares nothing** — *undetermined*. It could write anything, so it cannot be vouched for
-///   beside any peer; it serialises the round.
-/// * **declares `isolation: "worktree"`** — each writer gets its own checkout (#397), so writers may
-///   overlap; that is the only path to two concurrent writers, and it is opt-in per subtask.
+///   beside any peer; it runs alone.
+/// * **declares `isolation: "worktree"`** — each writer gets its own checkout (#397), so writers of
+///   that class may band together, with each other only, and only once the rows in front of the
+///   group are done.
+///
+/// A writer never joins the reader band in front of it: the readers are the round, the writer is the
+/// next one. That is the deliberate cost — a plan of readers alone stays as fast as before, a mixed
+/// plan gets slower.
 ///
 /// ## Why the width comes from here and not from disjointness alone
 ///
@@ -322,44 +457,63 @@ pub fn max_width() -> usize {
 /// round on two runs, or two reports cannot be compared.
 #[must_use]
 pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
-    let mut readers: Vec<String> = Vec::new();
-    let mut isolated_writers: Vec<String> = Vec::new();
-    let mut shared_writers: Vec<String> = Vec::new();
-    let mut undetermined = false;
-    for id in ready {
-        let Some(node) = graph.node(id) else { continue };
-        match write_set_of(&node.fields) {
-            // #120 part 2: a node that declares no write set is not automatically undetermined —
-            // the typed `SubtaskKind` (#641) the planner stamps on the node is evidence too. A
-            // kind that does not ask for a change (`SubtaskKind::asks_for_change`, the same typed
-            // flag #765 reads) is a reader: it promised no edit, so any number may overlap. A
-            // record carrying neither a set nor a kind is still silence, which still serialises.
-            None if declares_read_only(&node.fields) => readers.push(id.clone()),
-            // Silence is not evidence of independence: it runs alone.
-            None => undetermined = true,
-            Some(files) if files.is_empty() => readers.push(id.clone()),
-            Some(_) if declares_worktree(&node.fields) => isolated_writers.push(id.clone()),
-            Some(_) => shared_writers.push(id.clone()),
-        }
+    // #973: the walk that decides the sequence is asked rather than trusted from `ready` — a caller
+    // may hand a list that still holds a row the walk would stop before, and admitting it would
+    // start work past the barrier. `ready` still bounds the round though: a caller that narrowed
+    // its own list (the pool hands its stale-filtered frontier) keeps that narrowing, and the walk
+    // is applied on top, so the round is at most `ready` and never wider than the sequence.
+    let frontier: Vec<String> = sequence_frontier(graph)
+        .into_iter()
+        .filter(|id| ready.contains(id))
+        .collect();
+    // #973 rule 2, second reading: only NEIGHBOURING rows of the SAME class go together, and a row
+    // of another class behind them does NOT join them. "Read the code" and "change the code" must
+    // not start at the same instant — a writer that starts beside the readers in front of it has
+    // not read them, and a test run in front of a writer would see half a change. So the HEAD of
+    // the sequence decides what this round is, and the walk stops at the first row of another
+    // class. The classes are: readers band together (the exception that keeps a read-only plan as
+    // fast as it was), worktree rows band together (their own checkouts), and anything else — a
+    // shared-checkout writer, or a row that declares nothing — runs alone.
+    let Some(head) = frontier.first().and_then(|id| graph.node(id)) else {
+        return Vec::new();
+    };
+    // #120 part 2: a node that declares no write set is not automatically undetermined — the typed
+    // `SubtaskKind` (#641) the planner stamps on the node is evidence too. A kind that does not ask
+    // for a change (`SubtaskKind::asks_for_change`, the same typed flag #765 reads) is a reader: it
+    // promised no edit, so any number may overlap. A record carrying neither a set nor a kind is
+    // still silence, which still serialises.
+    let reader = |node: &jack_graph::Node| match write_set_of(&node.fields) {
+        Some(files) => files.is_empty(),
+        None => declares_read_only(&node.fields),
+    };
+    if reader(head) {
+        // A band of adjoining readers. Their order among themselves is free, so all of them start.
+        return frontier
+            .iter()
+            .take_while(|id| graph.node(id).is_some_and(reader))
+            .cloned()
+            .collect();
     }
-    if undetermined {
-        // An undeclared peer could write anything, so nothing may overlap it — not even a reader,
-        // whose promise only covers the tools this guard can see. Exactly ONE subtask goes in the
-        // round: returning the whole frontier here would run undeclared peers in parallel on the
-        // strength of silence, which is the case the rule exists to prevent.
-        return ready.first().cloned().into_iter().collect();
+    let isolated = |node: &jack_graph::Node| {
+        write_set_of(&node.fields)
+            .is_some_and(|files| !files.is_empty() && declares_worktree(&node.fields))
+    };
+    if !isolated(head) {
+        // A shared-checkout writer, or silence: alone, because neither can be fenced from a peer.
+        return vec![head.id.clone()];
     }
-    let mut round = readers;
-    // OVERLAP is a second, orthogonal reason to serialise, and it is the one a worktree does NOT
-    // fix: two subtasks that declare the same path are the same file however many checkouts they
-    // get, so admitting both would let the round's second writer discard the first's work at
-    // integration time. Admission is first-come in `ready` order and is judged against everything
-    // already admitted, so the answer stays reproducible.
+    // A band of adjoining worktree rows. One checkout each keeps them apart, but OVERLAP still
+    // serialises: two rows that declare the same path are the same file however many checkouts they
+    // get, so the second would discard the first's work at integration time. Admission is
+    // first-come in plan order and judged against everything already admitted, so the answer is
+    // reproducible.
+    let mut round: Vec<String> = Vec::new();
     let mut admitted: Vec<std::collections::BTreeSet<String>> = Vec::new();
-    for id in isolated_writers {
-        let Some(node) = graph.node(&id) else {
-            continue;
-        };
+    for id in &frontier {
+        let Some(node) = graph.node(id) else { continue };
+        if !isolated(node) {
+            break;
+        }
         let Some(files) = write_set_of(&node.fields) else {
             continue;
         };
@@ -367,23 +521,7 @@ pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
             continue;
         }
         admitted.push(files);
-        round.push(id);
-    }
-    // AT MOST ONE non-isolated writer (the structural half), and only one that overlaps nothing
-    // already admitted: a shared-checkout writer is the one that cannot be fenced from a peer it
-    // declares a file with.
-    for id in shared_writers {
-        let Some(node) = graph.node(&id) else {
-            continue;
-        };
-        let Some(files) = write_set_of(&node.fields) else {
-            continue;
-        };
-        if admitted.iter().any(|taken| sets_overlap(taken, &files)) {
-            continue;
-        }
-        round.push(id);
-        break;
+        round.push(id.clone());
     }
     round
 }
@@ -402,16 +540,17 @@ pub fn safe_round(graph: &Graph, ready: &[String]) -> Vec<String> {
 /// rather than re-deriving the answer: [`safe_round`] is run over the batch and compared with the
 /// batch length, so this rule and the dispatcher cannot drift apart. Reading that back:
 ///
-/// * **two or more readers**, or any number of **`isolation: "worktree"` writers** (#397), all land
-///   in the round and pay.
-/// * **a reader beside a shared-checkout writer** lands in the round too - one writer per round -
-///   and pays, because the main thread waits a single round for both. The first cut of this rule
-///   declined on the mere PRESENCE of a shared writer and so refused the one-reader-one-writer pair
-///   `#611` pins, which the scheduler really does run concurrently.
+/// * **two or more readers**, or any number of **`isolation: "worktree"` writers** (#397) with each
+///   other, all land in the round and pay.
+/// * **a reader beside ANY writer** does not: since #973 rule 2 the two are different classes and
+///   take two rounds, so the batch declines. This is the arm the earlier cut of this rule got
+///   backwards — it counted the pair as one round because no barrier existed to stop the writer
+///   joining the reader in front of it. A plan of readers only keeps the old speed; a mixed plan is
+///   deliberately slower.
 /// * **two or more shared-checkout writers** overflow the round and decline. That is the operator's
-///   serial chain: one reader + four writers takes four rounds (344 s frozen). The three-reader case
-///   beside it is parallel - one round - and pays; it was slow, not serial, which is what the wait
-///   row (the other half of #782) shows instead of a bare `Thinking`.
+///   serial chain: one reader + four writers takes five rounds (344 s frozen). The three-reader case
+///   beside it is still parallel - one round - and pays; it was slow, not serial, which is what the
+///   wait row (the other half of #782) shows instead of a bare `Thinking`.
 /// * an **undeclared** ready row collapses the round to a single row in [`safe_round`], so any plan
 ///   beside one declines - the verdict that row already gets at dispatch. This is asked over the
 ///   whole frontier, not the batch, so an open undeclared `todo-*` row outside the plan is counted.
@@ -1365,6 +1504,7 @@ fn failure_evidence(
     let class = match failure {
         Failure::Transient => "transient — retryable",
         Failure::Hard => "hard — not retried unchanged",
+        Failure::Parked => "parked — still running in the background",
     };
     let brief: String = prompt.trim().chars().take(ATTEMPT_BRIEF_CHARS).collect();
     let mut line =
@@ -1392,6 +1532,133 @@ fn promoted_reason(prompt: &str, wall_ms: u64) -> String {
         "still running in the background after {wall_ms} ms, not failed — its report arrives on \
          another channel, so do not re-dispatch it; trying: {brief}"
     )
+}
+
+/// The spawn id a [`crate::promotion::promoted_text`] placeholder names, when it names one.
+///
+/// The park record is keyed by it, because that is the only identity the eventual report carries:
+/// the report is attributed to the spawn, so the spawn is what has to lead back to the row. Matched
+/// on the `spawn ` prefix of the quoted id rather than by splitting the prose, so a description that
+/// itself says "spawn" cannot be mistaken for the id.
+fn spawn_id_from_placeholder(text: &str) -> Option<String> {
+    let rest = text.split("spawn ").nth(1)?;
+    let id: String = rest
+        .chars()
+        .take_while(|c| *c != ')' && *c != ',')
+        .collect();
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// Where a row's park is recorded — the marker id (#973).
+///
+/// A `GraphEvent::Node` cannot update the node it describes (a second record for the same id is a
+/// `DuplicateNode`), so the park is a record of its own. It carries the spawn id and names the row,
+/// and the settle below reads the row back off it: the join only knows the spawn.
+fn parked_marker_id(subtask: &str, spawn_id: &str) -> String {
+    format!("{subtask}#parked-{spawn_id}")
+}
+
+/// The row parked for `spawn_id`, if this graph holds one (#973).
+///
+/// Answering `None` for an unknown spawn is what keeps an ordinary background child — one no plan
+/// ever dispatched — out of the settle path entirely.
+#[must_use]
+pub fn parked_row_for(graph: &Graph, spawn_id: &str) -> Option<String> {
+    graph
+        .nodes()
+        .find(|node| {
+            node.fields.get("spawn").and_then(serde_json::Value::as_str) == Some(spawn_id)
+                && node.id.contains("#parked-")
+        })
+        .and_then(|node| {
+            node.fields
+                .get("subtask")
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(str::to_string)
+}
+
+/// How a parked row's child ended — read at the join, where the child's own run is still in hand.
+pub enum ParkedVerdict {
+    /// It finished and reported. `writes` is its own write count (`0` means "changed nothing").
+    Landed {
+        /// How many write calls the child made.
+        writes: usize,
+        /// What it reported.
+        report: String,
+    },
+    /// It failed, naming why.
+    Failed {
+        /// The failure text the lead would otherwise only see in the report.
+        why: String,
+    },
+    /// It was cancelled by the operator.
+    Cancelled,
+    /// Its process is gone without a verdict (a panic, an abort, a shutdown).
+    Lost,
+}
+
+/// Settle a row that was parked `Paused` when its own background child reported (#973).
+///
+/// Rule 3 parks a promoted row so the pool stops offering it while the child still works. Without
+/// this function nothing ever un-parks it: `Paused` is not dispatchable, so the row that used to be
+/// `Exhausted` (and harmless) now holds the sequence for ever — the deadlock the review found.
+///
+/// The row is settled by the **foreground rules**, not by a second set of them: a report that landed
+/// is `Done`, a row that declared files and changed none is `landed=none` and `Exhausted` (#956), a
+/// failure, a cancellation and a lost child are `Exhausted`. `Exhausted` rather than `Open` because
+/// the row was already dispatched once: re-offering it unchanged would re-run work whose result is
+/// sitting in the report.
+///
+/// Answers the row it settled, or `None` when the spawn parked no row — every other background child.
+/// The report itself is the caller's business: it still reaches the lead exactly as before.
+pub fn settle_parked(journal: &Journal, spawn_id: &str, verdict: ParkedVerdict) -> Option<String> {
+    let graph = journal.replay().ok()?;
+    let row = parked_row_for(&graph, spawn_id)?;
+    // Only a row still waiting is settled. A row the operator resumed (or dropped) while the child
+    // ran has made its own decision, and the pool has already judged it.
+    if graph.state(&row) != Some(NodeState::Paused) {
+        return None;
+    }
+    let node = graph.node(&row)?;
+    let attempt = result_count(&graph, &row).saturating_add(1);
+    let (state, reason) = match verdict {
+        ParkedVerdict::Landed { writes, report } => {
+            let declared = write_set_of(&node.fields).is_some_and(|files| !files.is_empty());
+            if declared && writes == 0 {
+                (
+                    NodeState::Exhausted,
+                    "landed=none: it reported from the background and changed none of the files it \
+                     declared, so the row is handed back rather than retired"
+                        .to_string(),
+                )
+            } else {
+                (NodeState::Done, report)
+            }
+        }
+        ParkedVerdict::Failed { why } => (NodeState::Exhausted, why),
+        ParkedVerdict::Cancelled => (
+            NodeState::Exhausted,
+            "cancelled in the background: the operator stopped it, so it is not offered again"
+                .into(),
+        ),
+        ParkedVerdict::Lost => (
+            NodeState::Exhausted,
+            "its background child is gone without a report (a panic, an abort or a shutdown)"
+                .into(),
+        ),
+    };
+    append_observation(journal, &row, &reason, 0, attempt);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64);
+    let _ = journal.append(&GraphEvent::State {
+        id: row.clone(),
+        state,
+        ts,
+    });
+    Some(row)
 }
 
 /// How many `#result-` observations the subtask already carries, i.e. how many times it has ended.
@@ -1772,13 +2039,29 @@ pub(crate) fn run_graph_workers_with_cancel(
             // thing the placeholder tells the caller not to do. Exhausting the row ends the pool's
             // interest in it without claiming the work failed, and leaves the row's state visible to
             // the parent, which is what #723's item 1 asks for.
+            // #973: `Parked`, not `Hard`. The row is still running, so it must be neither retired
+            // (`Exhausted`) nor re-offered (`Open`) — both of which the old `Hard` did or forced a
+            // caller to work around. `Parked` records `Paused`, the state that means exactly this:
+            // out of the pool, still the plan's next step, visible to the parent.
             if is_promoted_placeholder(&run.content) {
                 let reason = promoted_reason(&prompt, wall_ms);
                 reasons
                     .lock()
                     .map(|mut held| held.push((id.to_string(), reason)))
                     .ok();
-                return Err(Failure::Hard);
+                // #973: record WHICH spawn this row is parked on, so the join can find the row
+                // again when that child reports. The report names the spawn and nothing else, so
+                // without this marker the park is a dead end and the sequence never moves again.
+                if let Some(spawn) = spawn_id_from_placeholder(&run.content) {
+                    let marker = parked_marker_id(id, &spawn);
+                    let _ = journal.append(&GraphEvent::Node {
+                        id: marker,
+                        kind: NodeKind::Observation,
+                        ts: wall_ms,
+                        fields: serde_json::json!({ "subtask": id, "spawn": spawn }),
+                    });
+                }
+                return Err(Failure::Parked);
             }
             // #956: a row that declared FILES and had none of them changed is a give-up, however
             // cleanly it ended. A row that declared none had nothing to change, so its report IS the
@@ -1925,8 +2208,31 @@ mod tests {
 
         assert_eq!(
             ready_subtasks(&graph),
-            vec!["blocked".to_string(), "open".to_string()],
-            "done and exhausted are finished; an absent state reads as open"
+            vec!["open".to_string(), "blocked".to_string()],
+            "done and exhausted are finished; an absent state reads as open — and the order is \
+             the plan's, so `open` (written first) comes before `blocked`"
+        );
+    }
+
+    /// The complement of the row above, and the reason the barrier is NOT in `ready_subtasks`: the
+    /// ready set stays "every unfinished row", so a caller can see what is left behind a barrier.
+    /// The ROUND is what the barrier narrows, which the rows below pin.
+    #[test]
+    fn the_ready_set_does_not_apply_the_barrier() {
+        let graph = plan_graph_rows(&[
+            ("w", Some(&["a.rs"][..])),
+            ("w2", Some(&["b.rs"][..])),
+            ("r", Some(&[][..])),
+        ]);
+        assert_eq!(
+            ready_subtasks(&graph),
+            vec!["w".to_string(), "w2".to_string(), "r".to_string()],
+            "every unfinished row is READY; only the round decides what may start"
+        );
+        assert_eq!(
+            safe_round(&graph, &ready_subtasks(&graph)),
+            vec!["w".to_string()],
+            "and the round is the sequence's head alone: `w2` and the reader wait"
         );
     }
 
@@ -2475,9 +2781,11 @@ mod tests {
     }
 
     /// A subtask that asks for its own worktree is the ONE way two writers may overlap (#397): each
-    /// gets a separate checkout, so neither can see the other's tree.
+    /// gets a separate checkout, so neither can see the other's tree. Since #973 rule 2 they band
+    /// only with each other, and the reader written behind them waits for the next round rather than
+    /// joining — the name says so.
     #[test]
-    fn isolated_writers_may_overlap_and_readers_run_beside_one_writer() {
+    fn isolated_writers_may_overlap_but_the_reader_behind_them_waits() {
         let mut graph = Graph::default();
         graph
             .apply(&GraphEvent::Node {
@@ -2520,12 +2828,14 @@ mod tests {
         let ready = ready_subtasks(&graph);
         let round = safe_round(&graph, &ready);
         assert_eq!(
-            round.len(),
-            3,
-            "two worktree-isolated writers plus a reader may share a round: {round:?}"
+            round,
+            vec!["w1".to_string(), "w2".to_string()],
+            "#973: the two worktree writers band together; the reader behind them waits, \
+             because a reader and a writer are different classes: {round:?}"
         );
 
-        // Without the isolation claim, only one of the two writers may enter the round.
+        // Without the isolation claim, the sequence stops at the FIRST shared writer, so only it
+        // runs (#973) — the reader is written last and therefore waits its turn.
         let shared = graph_with_write_sets(
             "g",
             &[
@@ -2537,8 +2847,8 @@ mod tests {
         let round = safe_round(&shared, &ready_subtasks(&shared));
         assert_eq!(
             round.len(),
-            2,
-            "a reader plus AT MOST ONE non-isolated writer: {round:?}"
+            1,
+            "the head writer alone; a later reader is past the barrier: {round:?}"
         );
     }
 
@@ -2628,9 +2938,9 @@ mod tests {
         );
         assert!(!pays_to_decompose(&first, &ready_subtasks(&first)));
 
-        // The second REAL batch: three readers + one writer. Every row still fits the ONE round -
-        // the readers are all admitted and a lone shared writer joins them - so it pays. Old width 4,
-        // and one round is exactly the width, which is the case the width got right by accident.
+        // The second REAL batch: three readers + one writer. The old rule ran all four in one
+        // round; #973 rule 2 now makes the writer a class change, so the readers band and the
+        // writer waits its turn — four rows in two rounds, which is a serial pair and declines.
         let second = graph_with_write_sets(
             "g",
             &[
@@ -2640,7 +2950,7 @@ mod tests {
                 ("w", Some(&["findings.md"][..])),
             ],
         );
-        assert!(pays_to_decompose(&second, &ready_subtasks(&second)));
+        assert!(!pays_to_decompose(&second, &ready_subtasks(&second)));
 
         // An undeclared row collapses the round however many readers surround it.
         let undeclared = graph_with_write_sets(
@@ -2682,8 +2992,11 @@ mod tests {
             "an unrelated undeclared row must not veto a plan that fits a round by itself"
         );
 
-        // A stray row that is DECLARED and collides still declines: it takes the one writer slot
-        // the plan's own writer needs, so dispatch really would run one row per call.
+        // A stray row that is DECLARED and collides is BEHIND the plan's writer, so the sequence
+        // makes it wait its turn and `w` is not displaced by it (#973) — the reverse of the
+        // pre-#973 answer, and the point of the barrier: a row written later cannot start first.
+        // The plan is a reader + a writer, though, which rule 2 now puts in two rounds, so it does
+        // not pay — the round is the reader band and `w` starts when that band is done.
         let collides = graph_with_write_sets(
             "g",
             &[
@@ -2694,16 +3007,23 @@ mod tests {
         );
         assert!(
             !pays_to_decompose(&collides, &["r1".to_string(), "w".to_string()]),
-            "a frontier writer over the same file wins the only writer slot, so the plan spills"
+            "a reader + a writer is two classes, so the pair takes two rounds"
+        );
+        assert_eq!(
+            safe_round(&collides, &ready_subtasks(&collides)),
+            vec!["r1".to_string()],
+            "the colliding stray row waits behind `w`, and `w` behind the reader"
         );
     }
 
-    /// A reader beside a writer is two rows in ONE round, so the pair pays - the `#611` decomposition
-    /// shape, and the arm the first cut of this rule got wrong by refusing a shared writer outright.
-    /// A worktree writer additionally survives a second writer beside it; a shared one does not,
-    /// because `safe_round` admits only one per round and the third row would spill.
+    /// A reader beside a writer is two classes in TWO rounds, so the pair declines - it was one round
+    /// before #973 rule 2, which is why this row was named "pays" and now is not. The `#611`
+    /// decomposition shape is a plan of readers only, and that one is still one round.
+    ///
+    /// A worktree writer still survives a second writer beside it; a shared one does not, because
+    /// only one shared writer is ever admitted per round and the third row would spill.
     #[test]
-    fn a_reader_beside_one_writer_pays_but_two_shared_writers_do_not() {
+    fn a_reader_beside_one_writer_takes_two_rounds_and_does_not_pay() {
         let mut graph = Graph::default();
         graph
             .apply(&GraphEvent::Node {
@@ -2740,16 +3060,18 @@ mod tests {
                 .expect("edge");
         }
         assert!(
-            pays_to_decompose(&graph, &ready_subtasks(&graph)),
-            "a reader beside an isolated writer are two rows in one round"
+            !pays_to_decompose(&graph, &ready_subtasks(&graph)),
+            "#973 rule 2: a reader beside an isolated writer is TWO classes, so the pair takes \
+             two rounds rather than one and declines"
         );
 
-        // Same shape, shared writer: still ONE round, so the pair still pays.
+        // Same shape, shared writer: also two classes and two rounds.
         let shared =
             graph_with_write_sets("g", &[("r", Some(&[][..])), ("w", Some(&["a.rs"][..]))]);
-        assert!(pays_to_decompose(&shared, &ready_subtasks(&shared)));
+        assert!(!pays_to_decompose(&shared, &ready_subtasks(&shared)));
 
-        // Two shared writers beside the reader spill the round (one writer per round), and decline.
+        // Two shared writers beside the reader: still two classes (readers, then one writer per
+        // round), so also two or more rounds and declined.
         let two = graph_with_write_sets(
             "g",
             &[
@@ -2800,16 +3122,16 @@ mod tests {
                 })
                 .expect("edge");
         }
-        // `ready_subtasks` sorts, so the admission order is `narrow`, `sibling`, `wide` — the file
-        // claim is considered BEFORE the subtree that covers it.
+        // #973: the admission order is the PLAN's now, not the id's — `wide` is written first, so
+        // the subtree claim is considered BEFORE the file it covers.
         let round = safe_round(&graph, &ready_subtasks(&graph));
         assert!(
-            round.contains(&"narrow".to_string()),
-            "the file claim is admitted first: {round:?}"
+            round.contains(&"wide".to_string()),
+            "the subtree claim is admitted first: {round:?}"
         );
         assert!(
-            !round.contains(&"wide".to_string()),
-            "a subtree that covers an admitted file is an overlap: {round:?}"
+            !round.contains(&"narrow".to_string()),
+            "a file inside an admitted subtree is an overlap: {round:?}"
         );
         assert!(
             round.contains(&"sibling".to_string()),
@@ -2979,19 +3301,21 @@ mod tests {
             "three subtasks that write nothing are independent of everything"
         );
 
-        // An empty subtask does not COLLIDE with a declared one either: it claims no file, so it
-        // can never be the reason a peering is refused.
+        // #973 rule 2 (changed): the reader and the writer are NEIGHBOURS but of DIFFERENT classes,
+        // so they no longer share a round. Only rows of one class go together: `read the code` and
+        // `change the code` must not start at the same instant, or the reader reads half a change.
+        // This plan is a serial pair and does not pay.
         let mixed = graph_with_write_sets(
             "g",
             &[
-                ("declared", Some(&["known.rs"][..])),
                 ("empty", Some(&[][..])),
+                ("declared", Some(&["known.rs"][..])),
             ],
         );
         assert_eq!(
             planned_width(&mixed, &ready_subtasks(&mixed), 8),
-            2,
-            "a read-only subtask is independent of a writer"
+            1,
+            "a read-only subtask in front of a writer waits for it to finish, not beside it"
         );
 
         // Silence is the case that still serialises, and it serialises ALL peers — the declared
@@ -3672,8 +3996,12 @@ mod tests {
 
         assert_eq!(report.done, 0, "a placeholder never retires the row Done");
         assert_eq!(
-            report.exhausted, 1,
-            "the row is ended, with a state the parent can see"
+            report.parked, 1,
+            "#973: the row is PARKED, not exhausted — it did not fail, it is still running"
+        );
+        assert_eq!(
+            report.exhausted, 0,
+            "nothing failed, so nothing is exhausted"
         );
         let graph = journal.replay().expect("replay");
         assert_ne!(
@@ -3683,13 +4011,16 @@ mod tests {
         );
         assert_eq!(
             graph.state("a"),
-            Some(NodeState::Exhausted),
-            "and it is offered to the pool no more, since the child is still running it"
+            Some(NodeState::Paused),
+            "and it stays the sequence's head: the child is still running it out of sight"
         );
         assert_eq!(
             graph
                 .nodes()
                 .filter(|node| node.kind == NodeKind::Observation)
+                // #973: the park marker is an observation record too, but it is bookkeeping, not a
+                // result — a successor deriving from it would derive from `spawn-…`, not from work.
+                .filter(|node| !node.id.contains("#parked-"))
                 .count(),
             0,
             "the placeholder is never stored as a result a successor could derive from"
@@ -4421,6 +4752,534 @@ mod tests {
         assert_eq!(
             narrow.pending, 1,
             "#120 scope: the second undetermined row is left for the next call, not run beside it"
+        );
+    }
+
+    /// A plan whose ids sort the OPPOSITE way to its list order, so an order assertion cannot pass
+    /// on the alphabet by accident. Real ids are `todo-{hash}`, which is the whole point.
+    fn plan_graph_rows(rows: &[(&str, Option<&[&str]>)]) -> Graph {
+        let mut graph = Graph::default();
+        graph
+            .apply(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (i, (id, files)) in rows.iter().enumerate() {
+            let mut fields = json!({ "priority": i as u64 });
+            if let Some(files) = files {
+                fields["write_set"] = json!(files);
+            }
+            graph
+                .apply(&GraphEvent::Node {
+                    id: (*id).to_string(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields,
+                })
+                .expect("subtask");
+            graph
+                .apply(&GraphEvent::Edge {
+                    from: "g".into(),
+                    to: (*id).to_string(),
+                    kind: EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        graph
+    }
+
+    /// #973 cause 1: the list is a SEQUENCE, and `ready_subtasks` threw it away with `sort()`.
+    ///
+    /// The id is a hash of the row's own text, so sorting ids ran the plan in hash order — the
+    /// operator watched `push once and open the PR` start at 11:38 while the code it pushes was
+    /// still being written, 5 minutes into a 15-minute run of seven steps. The position is already
+    /// stored on the row as `priority`, put there when the list was written; nothing read it.
+    ///
+    /// All-reader rows are used on purpose: they are all offered, so this asserts the ORDER itself
+    /// rather than which single row a writer band happens to let through.
+    #[test]
+    fn rows_are_offered_in_plan_order_not_hash_order() {
+        // Written so the list order is the REVERSE of the alphabet: a `sort()` answers
+        // a,b,c,d,e,f,g and the plan is g,f,e,d,c,b,a.
+        let graph = plan_graph_rows(&[
+            ("todo-g", Some(&[][..])),
+            ("todo-f", Some(&[][..])),
+            ("todo-e", Some(&[][..])),
+            ("todo-d", Some(&[][..])),
+            ("todo-c", Some(&[][..])),
+            ("todo-b", Some(&[][..])),
+            ("todo-a", Some(&[][..])),
+        ]);
+        assert_eq!(
+            ready_subtasks(&graph),
+            vec![
+                "todo-g".to_string(),
+                "todo-f".to_string(),
+                "todo-e".to_string(),
+                "todo-d".to_string(),
+                "todo-c".to_string(),
+                "todo-b".to_string(),
+                "todo-a".to_string(),
+            ],
+            "the plan is offered in the order it was written, not the order its hashes sort"
+        );
+    }
+
+    /// #973 rule 1, the fallback for rows written before the position existed: creation time, and
+    /// the journal's own order for a tie. Id-sorting would put `aaa` first although it was last.
+    #[test]
+    fn rows_without_a_stored_position_keep_creation_order() {
+        let mut graph = Graph::default();
+        graph
+            .apply(&GraphEvent::Node {
+                id: "g".into(),
+                kind: NodeKind::Goal,
+                ts: 1,
+                fields: json!({}),
+            })
+            .expect("goal");
+        for (ts, id) in [(90u64, "aaa"), (10, "zzz"), (50, "mmm")] {
+            graph
+                .apply(&GraphEvent::Node {
+                    id: id.into(),
+                    kind: NodeKind::Subtask,
+                    ts,
+                    // Readers, so the barrier offers all three and the assertion measures the
+                    // ORDER rather than stopping at the first undeclared row.
+                    fields: json!({ "write_set": [] }),
+                })
+                .expect("subtask");
+        }
+        assert_eq!(
+            ready_subtasks(&graph),
+            vec!["zzz".to_string(), "mmm".to_string(), "aaa".to_string()],
+            "an old row has no stored position, so its creation time orders it"
+        );
+    }
+
+    /// #973 cause 2 and rule 3: a row moved to the background is STILL RUNNING — it keeps its place
+    /// and nothing after it starts.
+    ///
+    /// The defect: the promoted placeholder came back with `is_error: false`, so `pool_execute`
+    /// built a *done* run, the placeholder check then answered `Err(Failure::Hard)`, and the verdict
+    /// exhausted the row and released its claim. The log is `claimed=1 done=0 exhausted=1`, and the
+    /// next request started the next row beside a child that was still working.
+    #[test]
+    fn a_row_moved_to_the_background_keeps_its_place_and_blocks_the_next() {
+        let dir = scratch("backgrounded-row-holds");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).into(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "priority": i as u64, "write_set": ["a.rs"] }),
+                })
+                .expect("append");
+        }
+        let placeholder = crate::promotion::promoted_text(
+            "spawn-1",
+            "graph subtask a",
+            std::time::Duration::from_secs(crate::promotion::PROMOTE_SECS),
+        );
+        let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let report = run_graph_workers(&journal, dir.join("claims"), |id, _p, _d, _i| {
+            seen.lock().expect("seen").push(id.to_string());
+            match id {
+                "a" => SubtaskRun::done(placeholder.clone(), 5),
+                _ => SubtaskRun::done("written", 5),
+            }
+        })
+        .expect("a promoted row is not a pool error");
+
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec!["a".to_string()],
+            "the row behind a backgrounded one must not start"
+        );
+        assert_eq!(
+            report.exhausted, 0,
+            "it did not fail, so it is not exhausted"
+        );
+        let graph = journal.replay().expect("replay");
+        assert_eq!(
+            graph.state("a"),
+            Some(NodeState::Paused),
+            "still running: out of the pool's way, but holding its place in the sequence"
+        );
+        assert_eq!(graph.state("b"), None, "the row behind it is untouched");
+        assert!(
+            safe_round(&graph, &ready_subtasks(&graph)).is_empty(),
+            "nothing may start until the background child is dealt with — the paused row is the \
+             head, so it is dispatchable to nobody and everything behind it waits"
+        );
+    }
+
+    /// #973 rule 4: a failed row stops the sequence too — the lead decides what happens next, and
+    /// b and c must not run past a row that failed.
+    #[test]
+    fn a_failed_row_in_the_middle_stops_the_sequence() {
+        let dir = scratch("failed-row-stops");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).into(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "priority": i as u64, "write_set": ["a.rs"] }),
+                })
+                .expect("append");
+        }
+        let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let report = run_graph_workers(&journal, dir.join("claims"), |id, _p, _d, _i| {
+            seen.lock().expect("seen").push(id.to_string());
+            if id == "a" {
+                SubtaskRun::failed_with("boom", Failure::Hard, 2)
+            } else {
+                SubtaskRun::done("written", 2)
+            }
+        })
+        .expect("a failing subtask is not a pool error");
+
+        assert_eq!(report.exhausted, 1);
+        assert_eq!(
+            *seen.lock().expect("seen"),
+            vec!["a".to_string()],
+            "b and c wait behind the row that failed"
+        );
+        let graph = journal.replay().expect("replay");
+        assert!(
+            safe_round(&graph, &ready_subtasks(&graph)).is_empty(),
+            "an exhausted head hands the sequence back to the lead: `b` and `c` are ready, but the \
+             failed row is still the head and is dispatchable to nobody"
+        );
+        assert_eq!(graph.state("b"), None);
+        assert_eq!(graph.state("c"), None);
+    }
+
+    /// #973 the deadlock the review found: a PARKED row used to be `Exhausted`, which nobody had to
+    /// move on — the state was terminal. Now it is `Paused`, which is not dispatchable, so without a
+    /// settle the sequence behind it stops for ever the moment a row is promoted.
+    ///
+    /// The row is settled by the FOREGROUND rules, not a second set of them: a report that landed has
+    /// the verdict a foreground clean ending has, a failure has the one a foreground failure has (and
+    /// that one still holds the sequence, because the lead decides what happens next). The failure
+    /// half is pinned separately below.
+    #[test]
+    fn a_parked_row_whose_child_reports_frees_the_next_row() {
+        let dir = scratch("parked-child-lands");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).into(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "priority": i as u64, "write_set": ["a.rs"] }),
+                })
+                .expect("append");
+        }
+        let placeholder = crate::promotion::promoted_text(
+            "spawn-1",
+            "graph subtask a",
+            std::time::Duration::from_secs(crate::promotion::PROMOTE_SECS),
+        );
+        run_graph_workers(&journal, dir.join("claims"), |id, _p, _d, _i| {
+            if id == "a" {
+                SubtaskRun::done(placeholder.clone(), 5)
+            } else {
+                SubtaskRun::done("written", 5)
+            }
+        })
+        .expect("a promoted row is not a pool error");
+
+        let parked = journal.replay().expect("replay");
+        assert_eq!(parked.state("a"), Some(NodeState::Paused));
+        assert!(
+            safe_round(&parked, &ready_subtasks(&parked)).is_empty(),
+            "precondition: parked, so nothing behind it runs before the child reports"
+        );
+
+        // The child reports from the background: it landed, and it wrote what it declared.
+        assert_eq!(
+            settle_parked(
+                &journal,
+                "spawn-1",
+                ParkedVerdict::Landed {
+                    writes: 1,
+                    report: "wrote a.rs".into(),
+                }
+            ),
+            Some("a".to_string()),
+            "the spawn in the park marker leads back to the row"
+        );
+
+        let graph = journal.replay().expect("replay");
+        assert_eq!(
+            graph.state("a"),
+            Some(NodeState::Done),
+            "a clean background report retires the row exactly as a clean foreground one does"
+        );
+        assert_eq!(
+            safe_round(&graph, &ready_subtasks(&graph)),
+            vec!["b".to_string()],
+            "and the next row starts with the next request — the sequence is not stuck"
+        );
+    }
+
+    /// The failing half of the same rule: a background child that FAILS exhausts its row, and an
+    /// exhausted row hands the sequence back to the lead rather than starting `b` on its own.
+    #[test]
+    fn a_parked_row_whose_child_fails_exhausts_and_does_not_start_the_next() {
+        let dir = scratch("parked-child-fails");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).into(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "priority": i as u64, "write_set": ["a.rs"] }),
+                })
+                .expect("append");
+        }
+        let placeholder = crate::promotion::promoted_text(
+            "spawn-2",
+            "graph subtask a",
+            std::time::Duration::from_secs(crate::promotion::PROMOTE_SECS),
+        );
+        run_graph_workers(&journal, dir.join("claims"), |_id, _p, _d, _i| {
+            SubtaskRun::done(placeholder.clone(), 5)
+        })
+        .expect("a promoted row is not a pool error");
+
+        settle_parked(
+            &journal,
+            "spawn-2",
+            ParkedVerdict::Failed {
+                why: "the compiler said no".into(),
+            },
+        );
+
+        let graph = journal.replay().expect("replay");
+        assert_eq!(
+            graph.state("a"),
+            Some(NodeState::Exhausted),
+            "a failure is not a retry: the foreground exhausts the row and so does the background"
+        );
+        assert!(
+            safe_round(&graph, &ready_subtasks(&graph)).is_empty(),
+            "`b` is ready but waits behind the failed row, exactly as in the foreground"
+        );
+        assert_eq!(graph.state("b"), None, "b was never touched");
+    }
+
+    /// Cancellation and loss are the two endings with no report: both exhaust, and neither leaves the
+    /// row parked.
+    #[test]
+    fn a_cancelled_or_lost_background_child_never_leaves_the_row_parked() {
+        for (tag, verdict) in [
+            ("cancel", ParkedVerdict::Cancelled),
+            ("lost", ParkedVerdict::Lost),
+        ] {
+            let dir = scratch(&format!("parked-child-{tag}"));
+            let journal = Journal::new(dir.join("g.ndjson"));
+            journal
+                .append(&GraphEvent::Node {
+                    id: "a".into(),
+                    kind: NodeKind::Subtask,
+                    ts: 2,
+                    fields: json!({ "priority": 0, "write_set": ["a.rs"] }),
+                })
+                .expect("append");
+            let placeholder = crate::promotion::promoted_text(
+                "spawn-3",
+                "graph subtask a",
+                std::time::Duration::from_secs(crate::promotion::PROMOTE_SECS),
+            );
+            run_graph_workers(&journal, dir.join("claims"), |_id, _p, _d, _i| {
+                SubtaskRun::done(placeholder.clone(), 5)
+            })
+            .expect("a promoted row is not a pool error");
+
+            assert_eq!(
+                settle_parked(&journal, "spawn-3", verdict),
+                Some("a".into())
+            );
+            let graph = journal.replay().expect("replay");
+            assert_eq!(
+                graph.state("a"),
+                Some(NodeState::Exhausted),
+                "{tag}: the row is retired, never left holding the sequence as `Paused`"
+            );
+        }
+    }
+
+    /// A settle for a spawn that parked no row is a no-op: every ordinary `run_in_background` child
+    /// that no plan dispatched goes through the same join.
+    #[test]
+    fn a_settle_for_a_spawn_that_parked_nothing_changes_nothing() {
+        let dir = scratch("parked-unknown-spawn");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "a".into(),
+                kind: NodeKind::Subtask,
+                ts: 2,
+                fields: json!({ "priority": 0, "write_set": ["a.rs"] }),
+            })
+            .expect("append");
+        assert_eq!(
+            settle_parked(
+                &journal,
+                "spawn-nobody",
+                ParkedVerdict::Landed {
+                    writes: 1,
+                    report: "x".into()
+                }
+            ),
+            None
+        );
+        assert_eq!(journal.replay().expect("replay").state("a"), None);
+    }
+
+    /// #973 rule 2, the exception that must NOT be lost: neighbouring pure readers still run
+    /// together. A reader plans no file change, so its order among readers is free.
+    #[test]
+    fn neighbouring_readers_still_run_together() {
+        let graph = plan_graph_rows(&[
+            ("r1", Some(&[][..])),
+            ("r2", Some(&[][..])),
+            ("r3", Some(&[][..])),
+        ]);
+        let ready = vec!["r1".to_string(), "r2".to_string(), "r3".to_string()];
+        assert_eq!(
+            ready_subtasks(&graph),
+            ready,
+            "three readers in a row share one round"
+        );
+        assert_eq!(safe_round(&graph, &ready).len(), 3);
+    }
+
+    /// #973 rule 2, the other half: a reader band stops AT the next writer and does not reach past
+    /// it. `w2` is a second writer, so it waits for its own turn — it is READY, but not in the round.
+    #[test]
+    fn a_reader_band_does_not_reach_past_the_next_writer() {
+        let graph = plan_graph_rows(&[
+            ("r1", Some(&[][..])),
+            ("r2", Some(&[][..])),
+            ("w", Some(&["a.rs"][..])),
+            ("w2", Some(&["b.rs"][..])),
+        ]);
+        assert_eq!(
+            ready_subtasks(&graph),
+            vec![
+                "r1".to_string(),
+                "r2".to_string(),
+                "w".to_string(),
+                "w2".to_string()
+            ],
+            "all four are unfinished, so all four are ready"
+        );
+        assert_eq!(
+            safe_round(&graph, &ready_subtasks(&graph)),
+            vec!["r1".to_string(), "r2".to_string()],
+            "#973 rule 2: the reader band is the whole round — the writer behind it is another \
+             class and starts when the readers are done; `w2` waits one turn further"
+        );
+    }
+
+    /// #973, the deadlock the brief warns of: a row whose process is GONE must not hold the
+    /// sequence for ever.
+    ///
+    /// The barrier makes an unfinished row block everything behind it, so the freeing mechanism has
+    /// to exist and be named. It is the one that already does this job for a restart: the next
+    /// resume sweeps the dead holder's claim and, finding no live lease, writes `Paused` to the row
+    /// (`jack-cli/src/turn.rs`, the `state == Running` arm). `Paused` is not dispatchable, so the
+    /// row still holds its place — but it is visible, it is named on stderr, and the operator
+    /// re-opens it (the `resume_plans` arm just above) instead of waiting for a child that is gone.
+    ///
+    /// What must NOT happen is the row being skipped over: everything behind it depends on it.
+    #[test]
+    fn a_row_left_running_by_a_dead_process_pauses_and_keeps_its_place() {
+        let dir = scratch("dead-holder-holds");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (i, id) in ["a", "b"].iter().enumerate() {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).into(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "priority": i as u64, "write_set": ["a.rs"] }),
+                })
+                .expect("append");
+        }
+        // `a` was in flight when the process died: the claim file is gone, the state is not.
+        journal
+            .append(&GraphEvent::State {
+                id: "a".into(),
+                state: NodeState::Paused,
+                ts: 9,
+            })
+            .expect("state");
+        let graph = journal.replay().expect("replay");
+        assert!(
+            safe_round(&graph, &ready_subtasks(&graph)).is_empty(),
+            "a paused row is not dispatchable, so nothing behind it may start"
+        );
+        let mut resumed = graph.clone();
+        resumed
+            .apply(&GraphEvent::State {
+                id: "a".into(),
+                state: NodeState::Open,
+                ts: 40,
+            })
+            .expect("resume");
+        assert_eq!(
+            safe_round(&resumed, &ready_subtasks(&resumed)),
+            vec!["a".to_string()],
+            "the operator re-opening the row is what frees the sequence, one row at a time"
+        );
+    }
+
+    /// #973 with #276: a paused row from an EARLIER brief must not hold today's sequence.
+    ///
+    /// The barrier walks the whole plan, so without the stale rule a row left paused days ago would
+    /// stop every new brief at the door — the pool already filters such rows out of its round, and
+    /// the walk has to agree with it or the two disagree about the same row.
+    #[test]
+    fn a_stale_row_does_not_hold_a_new_brief() {
+        let dir = scratch("stale-row-does-not-hold");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (i, id) in ["old", "new"].iter().enumerate() {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).into(),
+                    kind: NodeKind::Subtask,
+                    ts: 2 + i as u64,
+                    fields: json!({ "priority": i as u64, "write_set": ["a.rs"] }),
+                })
+                .expect("append");
+        }
+        // The old row is paused from the previous plan, and the new brief arrives after both rows.
+        journal
+            .append(&GraphEvent::State {
+                id: "old".into(),
+                state: NodeState::Paused,
+                ts: 9,
+            })
+            .expect("state");
+        journal.stamp_arrival(100).expect("brief");
+        let graph = journal.replay().expect("replay");
+        assert_eq!(
+            ready_subtasks(&graph),
+            vec!["new".to_string()],
+            "the earlier brief's paused row is not today's step, so today's row runs"
         );
     }
 }

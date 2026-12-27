@@ -143,14 +143,30 @@ pub fn shared_provider(wire: Arc<dyn Provider>) -> Box<dyn Provider> {
 /// runtime, which is dropped when the turn ends — killing a `run_in_background` child and losing its
 /// report. Spawning through the captured session handle pins every child to the long-lived runtime
 /// the session was started on, so a background report still folds in on the lead's next turn (#181).
-pub struct RuntimeDispatcher(tokio::runtime::Handle);
+pub struct RuntimeDispatcher {
+    handle: tokio::runtime::Handle,
+    /// #973: the plan journal, so a row parked `Paused` on a promoted child is settled when that
+    /// child reports. `None` for a dispatcher built without a plan (every headless path): the join
+    /// then settles nothing and behaves as before.
+    journal: Option<jack_graph::Journal>,
+}
 
 impl RuntimeDispatcher {
     /// A dispatcher that spawns background children on `handle` — the session runtime
     /// ([`tokio::runtime::Handle::current`] at the point the session is wired).
     #[must_use]
     pub fn new(handle: tokio::runtime::Handle) -> Self {
-        Self(handle)
+        Self {
+            handle,
+            journal: None,
+        }
+    }
+
+    /// #973: arm the plan journal, so the join can settle the row a promoted child was parked on.
+    #[must_use]
+    pub fn with_journal(mut self, journal: Option<jack_graph::Journal>) -> Self {
+        self.journal = journal;
+        self
     }
 }
 
@@ -174,7 +190,10 @@ impl BackgroundDispatcher for RuntimeDispatcher {
         let mut tree_exit = tree.as_ref().map(|tree| {
             jack_core::agents::SubagentExitGuard::arm(Arc::clone(tree), job.handle.id.clone())
         });
-        self.0.spawn(async move {
+        // #973: cloned out of `self` before the task takes the async move — the join settles the
+        // row this child was parked on, and it needs the journal to do it.
+        let journal = self.journal.clone();
+        self.handle.spawn(async move {
             // #462: close the entry at this task's TRUE exit. The `finish` below is the reported
             // outcome, but a run that unwinds (a panic) or whose future is dropped (an abort,
             // runtime shutdown) never reaches it and used to leave the entry `Running` — a dead
@@ -317,6 +336,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 tasks: job.tasks,
                 tree,
                 brief,
+                journal: journal.clone(),
             }
             .report(outcome);
         });
@@ -348,6 +368,8 @@ impl BackgroundDispatcher for RuntimeDispatcher {
         let slot = StopSlot::new();
         let tasks = job.tasks.clone();
         let tree = job.tree.clone();
+        // #973: cloned out of `self` before the task takes the async move (see `dispatch`).
+        let self_journal = self.journal.clone();
         // #501: the tree row was opened by `subagent_started` when this spawn was dispatched (or
         // when the foreground run promoted), and only `subagent_finished` closes it — which
         // `Completion::report` fires at the join below. Arm the witness HERE, outside the task, so
@@ -412,18 +434,19 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                     tasks: job.tasks,
                     tree: job.tree,
                     brief,
+                    journal: self_journal,
                 }
                 .report(outcome);
             }
         };
         let spawned = self
-            .0
+            .handle
             .spawn(crate::adopt_probe::AdoptProbe::new(id.clone(), adopt_task));
         slot.store(spawned);
         if let Some(tasks) = &tasks {
             let stop_id = id.clone();
             let slot = Arc::clone(&slot);
-            let rt = self.0.clone();
+            let rt = self.handle.clone();
             let tree_disarm = tree_disarm.clone();
             tasks.set_stopper(
                 id,
@@ -546,10 +569,16 @@ struct Completion {
     tree: Option<Arc<dyn jack_core::TurnObserver>>,
     /// #577: the child's typed result, read from its own run at the join.
     brief: Option<serde_json::Value>,
+    /// #973: the plan journal, so a row this child parked `Paused` is settled when the child
+    /// reports. `None` for a dispatcher built without a plan.
+    journal: Option<jack_graph::Journal>,
 }
 
 impl Completion {
     fn report(self, outcome: Result<jack_core::RunResult, ProviderError>) {
+        // #973: the child's own write count, read while its messages are still in hand. `None` on
+        // the error path, where nothing was written.
+        let mut writes: Option<usize> = None;
         let (report, bound_note, is_error, cancelled) = match outcome {
             Ok(result) => {
                 let cancelled = result.outcome == jack_core::TurnOutcome::Aborted;
@@ -567,6 +596,8 @@ impl Completion {
                         | jack_core::TurnOutcome::MalformedToolCalls { .. }
                 );
                 let text = crate::turn::final_text(&result.messages);
+                // #973: the child's own count, taken before the messages go out of scope below.
+                writes = Some(jack_core::read_budget::write_calls(&result.messages));
                 let report = if no_answer {
                     // The ending carries the sentence, in the same vocabulary the foreground
                     // report and the stream `failure_detail` use, so the lead reads why there is
@@ -662,6 +693,26 @@ impl Completion {
         } else {
             is_error.then(|| report.clone())
         };
+        // #973: a row this child parked `Paused` is settled HERE, by the foreground rules — a landed
+        // report is `done` (or `landed=none` and `exhausted` when it declared files and changed
+        // none), a failure, a cancellation and a lost child are `exhausted`. Without this the row
+        // stays `Paused`, which is not dispatchable, and the sequence behind it never moves: the
+        // deadlock the review found. The report still reaches the lead exactly as before.
+        if let Some(journal) = &self.journal {
+            let verdict = match (cancelled, is_error, writes) {
+                (true, _, _) => jack_core::graph_workers::ParkedVerdict::Cancelled,
+                // A panic leaves no `writes` count: the child is gone, not failed with a reason.
+                (_, true, None) => jack_core::graph_workers::ParkedVerdict::Lost,
+                (_, true, Some(_)) => jack_core::graph_workers::ParkedVerdict::Failed {
+                    why: report.clone(),
+                },
+                (_, false, writes) => jack_core::graph_workers::ParkedVerdict::Landed {
+                    writes: writes.unwrap_or(0),
+                    report: report.clone(),
+                },
+            };
+            jack_core::graph_workers::settle_parked(journal, &self.handle.id, verdict);
+        }
         // #306 S2 (note 15456 R1): deposit the report BEFORE closing the entry. `finish` fires
         // the registry's one wake, and the driver must observe a non-empty queue when it wakes;
         // reversing these two would let the driver wake, find nothing, and sleep past the
@@ -2139,6 +2190,9 @@ pub fn agent_tool_runner(
     // spawn that names a model (`ChildFactory::prime_model_catalogue`), so a session that never
     // spawns — or spawns only inheriting children — issues no request at all.
     inner: Box<dyn ToolRunner>,
+    // #973: the plan journal, handed to the background dispatcher so a row a promoted child was
+    // parked on is settled when that child reports. `None` on a run with no persisted plan.
+    journal: Option<jack_graph::Journal>,
 ) -> (Box<dyn ToolRunner>, jack_core::graph_workers::GraphExecute) {
     let factory = ChildFactory {
         provider,
@@ -2174,7 +2228,8 @@ pub fn agent_tool_runner(
         // #674: unprimed — the catalogue is fetched at the first spawn that names a model.
         models: tokio::sync::OnceCell::new(),
     };
-    let dispatcher = RuntimeDispatcher::new(tokio::runtime::Handle::current());
+    let dispatcher =
+        RuntimeDispatcher::new(tokio::runtime::Handle::current()).with_journal(journal);
     let mut spawner = SubagentRunner::new(factory)
         .with_background(Arc::new(dispatcher), channel)
         .with_task_registry(tasks)

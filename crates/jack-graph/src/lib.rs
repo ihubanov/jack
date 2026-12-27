@@ -956,8 +956,12 @@ impl Graph {
     }
 
     /// When a row was last moved: its newest `state` record, or `created` when it never had one.
+    ///
+    /// Public because the #973 sequence walk needs it: the pool's stale rule ([`Self::stale_subtasks_for`])
+    /// deliberately leaves `paused` rows out, but a walk that STOPS at an unfinished row must treat a
+    /// paused row from an earlier brief as holding nothing — otherwise it deadlocks the new brief.
     #[must_use]
-    fn touched_at(&self, id: &str, created: u64) -> u64 {
+    pub fn touched_at(&self, id: &str, created: u64) -> u64 {
         self.touched
             .get(id)
             .copied()
