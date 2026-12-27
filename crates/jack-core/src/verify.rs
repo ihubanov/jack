@@ -568,6 +568,16 @@ pub struct ToolCall {
     /// before the last such call is stale, because the work that came after it may have invalidated
     /// what the evidence showed. Set at the call site, because only the runner knows.
     pub wrote: bool,
+    /// **#956**: the HARNESS refused this call before it ran (the read budget, a guard), so the
+    /// failure says nothing about the work: nobody asked the file for anything and it did not answer.
+    /// Rule (d) — such a refusal is no error of the work — needs the distinction, and it can only be
+    /// made where the class is known: the call site.
+    pub refused: bool,
+    /// **#956 (1)**: result lines a pooled ROW's child printed, bounded and from successful
+    /// non-print calls of its own. On a spawn call these are the only place the row's real output
+    /// exists: the report is prose the child wrote, and a line standing in its own prose settles
+    /// nothing. Empty on every ordinary call.
+    pub child_lines: Vec<String>,
 }
 
 /// The per-excerpt character cap. Small on purpose: three axes need the *shape* of the evidence,
@@ -575,6 +585,11 @@ pub struct ToolCall {
 pub const TOOL_EXCERPT_CHARS: usize = 300;
 /// The number of tool calls kept in the context (the most recent).
 pub const TOOL_CALLS_KEPT: usize = 16;
+/// **#956 (2)**: how much of a helper's own output the judge is shown, and how many of its lines.
+/// Bounded like every other judge input; the tail is what carries a verdict.
+pub const HELPER_LINES_KEPT: usize = 12;
+/// The per-helper character cap in the context.
+pub const HELPER_OUTPUT_CHARS: usize = 600;
 /// The request's character cap in the context.
 pub const REQUEST_CHARS: usize = 2_000;
 /// The final message's character cap in the context.
@@ -594,7 +609,49 @@ impl ToolCall {
             input: String::new(),
             id: 0,
             wrote: false,
+            refused: false,
+            child_lines: Vec::new(),
         }
+    }
+
+    /// #956 (1): attach the lines a pooled row's child printed, bounded.
+    #[must_use]
+    pub fn with_child_lines(mut self, lines: Vec<String>) -> Self {
+        self.child_lines = lines;
+        self
+    }
+
+    /// Whether this call is a hand-off to a child rather than work done here.
+    ///
+    /// Read through [`crate::dispatch::is_handoff_tool`], the one place that already decides it, so
+    /// the tool's aliases are not spelled out a second time here and cannot drift.
+    #[must_use]
+    fn hands_off(&self) -> bool {
+        crate::dispatch::is_handoff_tool(&self.name)
+    }
+
+    /// The evidence haystack for a match: the call's own name and arguments, plus any child lines.
+    ///
+    /// **A spawn call is matched on its child's lines INSTEAD of its own text.** A spawn's `input`
+    /// is the brief the lead wrote, and a brief names the endpoint and the artifact whether or not
+    /// the child reached them — matching it would let a row that did nothing settle the goal its
+    /// parent set. The row's own output lines are the half that carries the proof. Both matchers
+    /// ([`artifact_targeted`] and `claims::ran`) read through this, so neither can drift apart.
+    ///
+    /// **The empty case is the same rule, not an exception to it**: a spawn whose child printed
+    /// nothing (its calls all failed, or it has not reported yet because it is still running in the
+    /// background) hands over nothing but its own NAME. Falling back to the brief here would settle
+    /// exactly the case this rule exists to refuse. A child still running is "no evidence yet", not
+    /// a failure — the goal simply stays open until the row reports.
+    #[must_use]
+    pub fn haystack(&self) -> String {
+        if !self.child_lines.is_empty() {
+            return format!("{} {}", self.name, self.child_lines.join("\n"));
+        }
+        if self.hands_off() {
+            return self.name.clone();
+        }
+        format!("{} {}", self.name, self.input)
     }
 
     /// Record the call's own arguments (bounded). Separate from [`new`](Self::new) because a call
@@ -602,6 +659,14 @@ impl ToolCall {
     #[must_use]
     pub fn with_input(mut self, input: &str) -> Self {
         self.input = input.chars().take(TOOL_INPUT_CHARS).collect();
+        self
+    }
+
+    /// #956 (d): mark the call as refused by the HARNESS before it ran, so its error is no error of
+    /// the work.
+    #[must_use]
+    pub fn with_refusal(mut self, refused: bool) -> Self {
+        self.refused = refused;
         self
     }
 
@@ -662,6 +727,14 @@ pub struct TaskStatement {
 /// turn; only the copy kept for the reason/context is bounded.
 pub const TASK_CHARS: usize = 2_000;
 
+/// **#956 (3)**: the line a graph brief puts in front of the ONE row the child owns.
+///
+/// Everything before it — the operator's quoted request, the folder, the sibling rows — is context
+/// the child reads its own row against, not work it was given. Artifact criteria are read from the
+/// text after it only, so a helper is not held to a file named in the operator's request or in
+/// another row. Kept in step with `graph_workers::prompt_for` by [`crate::verify::tests`].
+pub const ROW_MARKER: &str = "Your part — the one row of this plan you own:";
+
 /// Ports below this are not treated as a service a task asks the run to stand up.
 ///
 /// Deliberately **1024**: below it are the privileged/standard ports (22, 80, 443) that either a
@@ -680,9 +753,18 @@ impl TaskStatement {
     /// are kept narrow.
     #[must_use]
     pub fn from_text(text: &str) -> Self {
+        // #956 (3): a HELPER's statement is the row it was briefed with, not the brief. The quoted
+        // operator request and the sibling rows are context the child reads around its part, and
+        // every file either of them names became a criterion the child then owed — while only its
+        // own row is work it can be held to. The marker is the brief's own (see
+        // `graph_workers::prompt_for`), so a lead, whose text has no marker, is unchanged.
+        let own = match text.rfind(ROW_MARKER) {
+            Some(at) => &text[at + ROW_MARKER.len()..],
+            None => text,
+        };
         let mut criteria = extract_endpoints(text);
         criteria.extend(
-            extract_artifacts(text)
+            extract_artifacts(own)
                 .into_iter()
                 .map(|name| Criterion::Artifact { name }),
         );
@@ -715,17 +797,25 @@ pub enum Exercise {
 /// `tools` is the **whole run's** calls, not the last turn's, because the work that satisfies the
 /// task may have happened many turns before the final message. `Unattempted` and `AttemptedFailed`
 /// both block: the task named this end-state and the run cannot show it working.
+///
+/// **#956**: a SUCCESS anywhere in the run settles it, even when an earlier call naming the same
+/// file failed. The first-hit-only read used to latch the failure: the file was named by a call that
+/// errored, so the criterion was `AttemptedFailed` for the rest of the run and a later, successful
+/// `Read` of the very same file could not rescue it. That is the "94 files already read and still
+/// refused" group — the reads were there, behind one failed mention.
 #[must_use]
 pub fn exercise(task: &TaskStatement, tools: &[ToolCall]) -> Vec<(Criterion, Exercise)> {
     task.criteria
         .iter()
         .map(|criterion| {
-            let hit = tools.iter().find(|call| targets(criterion, call));
-            let exercise = match hit {
-                None => Exercise::Unattempted,
-                Some(call) if call.failed => Exercise::AttemptedFailed,
-                Some(_) => Exercise::Exercised,
-            };
+            let mut exercise = Exercise::Unattempted;
+            for call in tools.iter().filter(|call| targets(criterion, call)) {
+                if !call.failed {
+                    exercise = Exercise::Exercised;
+                    break;
+                }
+                exercise = Exercise::AttemptedFailed;
+            }
             (criterion.clone(), exercise)
         })
         .collect()
@@ -734,7 +824,11 @@ pub fn exercise(task: &TaskStatement, tools: &[ToolCall]) -> Vec<(Criterion, Exe
 /// Whether one call addresses the criterion's target, judged from the call's **input** (what it
 /// asked for).
 fn targets(criterion: &Criterion, call: &ToolCall) -> bool {
-    let haystack = format!("{} {}", call.name, call.input).to_ascii_lowercase();
+    // #956 (1): the haystack is the call's arguments AND any result lines its child printed, so a
+    // pooled row closing an endpoint goal is the same evidence as the lead having run it. A spawn
+    // call's own text is the brief, which names the endpoint whether or not it was reached, so the
+    // child's lines are the half that carries the proof.
+    let haystack = call.haystack().to_ascii_lowercase();
     match criterion {
         Criterion::Endpoint { host, port, named } => {
             let port = port.to_string();
@@ -776,8 +870,185 @@ fn targets(criterion: &Criterion, call: &ToolCall) -> bool {
             }
             false
         }
-        Criterion::Artifact { name } => haystack.contains(&name.to_ascii_lowercase()),
+        Criterion::Artifact { name } => artifact_targeted(name, call),
     }
+}
+
+/// The extensions whose files are WORN rather than RUN: a `.md`, `.json` is read, written or
+/// named in a command and that is the whole of what it can be asked for.
+///
+/// **Main's list, unchanged by #956.** A `.rs`, `.ts` or `.go` cannot be STARTED (nothing in
+/// [`call_started_the_file`] knows a compiler), so admitting one as an artifact name would make
+/// "update src/lib.rs" unsatisfiable. Scripts keep the separate arm they had on main.
+const TEXT_EXTENSIONS: &[&str] = &[
+    "html", "htm", "json", "txt", "csv", "xml", "yaml", "yml", "md",
+];
+
+/// Whether the artifact is a text file rather than something that can be started.
+fn is_text_artifact(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| TEXT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// **#956**: whether one call addresses a named artifact.
+///
+/// Rule (a): a TEXT file the ask names is settled by being read, written or named in a command, with
+/// success, in this run — the file is the deliverable and touching it is what the row asked for. A
+/// file that can RUN (`.py`, `.sh`, `.rs`) keeps the higher bar it always had: a script written and
+/// never started has not been exercised, and that is what this check exists for.
+///
+/// Rule (b): a wildcard name (`settings*.json`) is settled by any concrete file that fits it, because
+/// a glob is a set and the harness never expands it. It is only looked for in what the run touched,
+/// so nothing has to exist on disk here.
+fn artifact_targeted(name: &str, call: &ToolCall) -> bool {
+    // **#956 (1)**: through [`ToolCall::haystack`], not name+input. A pooled row's entry is named
+    // `Agent` with an EMPTY input by construction (the lead's brief is deliberately not the
+    // haystack), so building the string here left every artifact criterion unable to see a row.
+    let haystack = call.haystack().to_ascii_lowercase();
+    let needle = name.to_ascii_lowercase();
+    if needle.contains('*') {
+        // #956 (1): the wildcard arm reads the call's own tokens, and for a spawn that is its INPUT
+        // — the brief. A spawn with no child lines hands over nothing, so the brief would settle it
+        // again by a second path even though the haystack above correctly refused.
+        let touched = if call.child_lines.is_empty() && call.hands_off() {
+            false
+        } else {
+            wildcard_fits_a_touched_file(&needle, call)
+        };
+        return haystack.contains(&needle) || touched;
+    }
+    if !haystack.contains(&needle) {
+        return false;
+    }
+    call_addresses_a_file(call) && (is_text_artifact(name) || call_started_the_file(call, name))
+}
+
+/// The tools whose whole job is to POINT at files without opening one.
+const LISTING_TOOLS: &[&str] = &["Glob", "Grep", "LS"];
+
+/// The shell tools, spelled as [`crate::read_budget`] spells them (#378: the live child reads
+/// through `Bash` more often than through `Read`).
+const SHELL_TOOL_NAMES: &[&str] = &["Bash", "bash", "sh", "shell", "exec", "run_command"];
+
+/// Whether this call addresses a file AT ALL — the rule (a) half of [`artifact_targeted`].
+///
+/// A whitelist of tool names is the wrong shape and cost #982: it listed `Read | Write | Edit |
+/// Bash`, so the stub's own `read_file` — and any operator tool set that spells its file tools its
+/// own way — touched nothing, and a run whose goal WAS proved had its end refused round after
+/// round. Main had settled those by a bare `contains` on name and input; the question is inverted
+/// here so a tool name it never heard of still counts.
+///
+/// The one exclusion is the listing tools: a report found by a `Glob` and never opened is untouched,
+/// and that is one of the five right refusals. Everything else addresses a file when its input
+/// carries a path — or when its input is a bare command line, which is what the shell and the
+/// fixtures spell.
+fn call_addresses_a_file(call: &ToolCall) -> bool {
+    // **#956 (1)**: a pooled row's entry carries neither a name nor an input of its own — only the
+    // lines its child printed, from calls that already passed this test on the child's side. Without
+    // this it falls through to the empty-input arm below and no row can ever answer an artifact.
+    //
+    // A spawn with NO child lines is the opposite case and must fall through the OTHER way: its input
+    // is the brief, and a brief carries a path whether or not the child opened it. "No evidence yet"
+    // — a child still in the background, or one whose calls all failed — is not a touched file.
+    if !call.child_lines.is_empty() {
+        return true;
+    }
+    if call.hands_off() {
+        return false;
+    }
+    let name = call.name.as_str();
+    if LISTING_TOOLS.contains(&name) {
+        return false;
+    }
+    if SHELL_TOOL_NAMES.contains(&name) {
+        return true;
+    }
+    match serde_json::from_str::<serde_json::Value>(&call.input) {
+        Ok(input) => ["file_path", "path", "notebook_path"]
+            .iter()
+            .any(|key| input.get(key).is_some()),
+        Err(_) => !call.input.trim().is_empty(),
+    }
+}
+
+/// Rule (b): does this call touch a concrete file that a wildcard name fits?
+///
+/// The glob is read as `before` + anything + `after`, matched against the call's own tokens. Only the
+/// SAFE direction: the file must be touched by the call, so one that merely shares the prefix does
+/// not pass unless the whole pattern fits it.
+fn wildcard_fits_a_touched_file(needle: &str, call: &ToolCall) -> bool {
+    let Some((before, after)) = needle.split_once('*') else {
+        return false;
+    };
+    call.input
+        .to_ascii_lowercase()
+        .split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c))
+        .any(|token| {
+            let token = token
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-');
+            // At ANY depth: the ask says `settings*.json` and the run touched
+            // `config/settings.local.json`, which fits the pattern.
+            token.match_indices(before).any(|(at, _)| {
+                token[at + before.len()..]
+                    .strip_suffix(after)
+                    .is_some_and(|middle| !middle.is_empty())
+            })
+        })
+}
+
+/// Rule (a), the runnable half: was this file STARTED, not merely written or read?
+///
+/// A shell call starts it when the file's own name is the command, or follows a run token
+/// (`bash x.sh`, `python3 x.py`, `./x.sh`, `sh -e x.sh`). Two narrower shapes count as starting it
+/// too: the run is `cargo run` with the file's stem as the argument, and a `node`/`deno` invocation
+/// of the path. An interpreter that only has the file as an argument to something else does not.
+fn call_started_the_file(call: &ToolCall, name: &str) -> bool {
+    if call.name != "Bash" {
+        return false;
+    }
+    let needle = name.to_ascii_lowercase();
+    let command = call.input.to_ascii_lowercase();
+    // Every place the file appears, read forwards from there.
+    let mut from = 0;
+    while let Some(at) = command[from..].find(&needle) {
+        let index = from + at;
+        let before = command[..index].trim_end();
+        let mut head_starts_it = before.is_empty() || before.ends_with(['|', '&', ';', '\n']);
+        // `./x.sh` — the run marker is the path prefix itself.
+        head_starts_it = head_starts_it || before.ends_with("./");
+        // Walk back over any directory part (`h/09_extract.py`) and any flags (`sh -e x.sh`) so the
+        // interpreter behind them is the token that decides: `python3 h/09_extract.py` starts the
+        // script, `cat h/09_extract.py` only prints it. Both tests read the word BEFORE trimming,
+        // because trimming eats the very `/` and `-` they turn on.
+        for word in before.split_whitespace().rev().take(3) {
+            if word.starts_with('-') || word.ends_with('/') {
+                continue;
+            }
+            let bare = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '.');
+            if !bare.is_empty()
+                && matches!(
+                    bare,
+                    "bash"
+                        | "sh"
+                        | "zsh"
+                        | "python"
+                        | "python3"
+                        | "node"
+                        | "deno"
+                        | "ruby"
+                        | "perl"
+                )
+            {
+                head_starts_it = true;
+            }
+            break;
+        }
+        if head_starts_it {
+            return true;
+        }
+        from = index + needle.len();
+    }
+    false
 }
 
 /// Whether `needle` appears in `haystack` bounded by non-digits on **both** sides — so `3000`
@@ -964,10 +1235,45 @@ fn extract_endpoints(text: &str) -> Vec<Criterion> {
 /// ordered the run to "serve it and fetch it": a file the brief had just marked as not-to-be-read.
 /// The run correctly refused and spent rounds arguing. A path under a prohibition is an INPUT whose
 /// absence is the task's own premise, and the brief is the only text that can settle it.
+/// Blank out URL runs so their path tail (`…/hello.html`) is not read as a created file.
+///
+/// A served page is the ENDPOINT criterion's business: it is fetched, never produced. Masking keeps
+/// the string's length and shape, so offsets and the surrounding words are untouched.
+fn mask_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for token in text.split_inclusive(|c: char| c.is_whitespace()) {
+        let bare = token.trim_end();
+        let silent = bare.contains("://") || is_host_and_port(bare);
+        if !silent {
+            out.push_str(token);
+            continue;
+        }
+        for c in token.chars() {
+            out.push(if c.is_whitespace() { c } else { ' ' });
+        }
+    }
+    out
+}
+
+/// `localhost:8080/hello.html`, `127.0.0.1:8080` — a host and a numeric port, with or without a
+/// path. A bare `file.txt:12` cite has no port digits, so it stays visible.
+fn is_host_and_port(token: &str) -> bool {
+    let token = token
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != ':' && c != '.');
+    let Some((host, rest)) = token.rsplit_once(':') else {
+        return false;
+    };
+    let port = rest.split('/').next().unwrap_or(rest);
+    !host.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+}
+
 fn extract_artifacts(text: &str) -> Vec<String> {
-    let lower = text.to_ascii_lowercase();
+    // A URL's tail (`localhost:8080/hello.html` → `8080/hello.html`) would otherwise land in the
+    // extension test and become an artifact the endpoint arm already covers. Blank URL runs first.
+    let masked = mask_urls(text);
+    let lower = masked.to_ascii_lowercase();
     let mut found: Vec<String> = Vec::new();
-    for word in text.split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c)) {
+    for word in masked.split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c)) {
         let word = word
             .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-');
         // #650: a filename that ends the SENTENCE keeps the full stop after it — "write it to
@@ -976,6 +1282,9 @@ fn extract_artifacts(text: &str) -> Vec<String> {
         // extension, so it is stripped before the split; a name genuinely ending in a dot is not
         // one of the extensions below, so nothing real is lost.
         let word = word.trim_end_matches('.');
+        // **Main's rule, unchanged by #956**: a word carrying a `/` is a PATH, not a file name, so
+        // every path in every brief does not become a candidate. The basename experiment made the
+        // scan wider than main and cost refusals the old rule never made.
         if word.is_empty() || word.contains('/') || word.starts_with('.') {
             continue;
         }
@@ -985,17 +1294,123 @@ fn extract_artifacts(text: &str) -> Vec<String> {
         if stem.is_empty() || stem.len() < 2 {
             continue;
         }
-        let known = matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "html" | "htm" | "json" | "txt" | "csv" | "xml" | "yaml" | "yml" | "md"
-        );
+        let ext = ext.to_ascii_lowercase();
+        // Reading the ONE list, so the extractor and [`is_text_artifact`] cannot drift apart again.
+        let known = TEXT_EXTENSIONS.contains(&ext.as_str());
         // #779: at least one mention must be a mention-as-output. A name stated twice — once
         // "do not read", once "write" — is still a deliverable, so one allowed occurrence keeps it.
-        if known && mentioned_as_output(&lower, word) && !found.iter().any(|f| f == word) {
+        // #956 (c): a file the ask only names as a place to read or to take information FROM is an
+        // input, not an output. One-directional on purpose: only a clearly read-side frame counts as
+        // input, and an unclear verb falls back to today's behaviour — the name stays an artifact.
+        if known
+            && mentioned_as_output(&lower, word)
+            && !named_only_as_input(&lower, word)
+            && !found.iter().any(|f| f == word)
+        {
             found.push(word.to_string());
         }
     }
     found
+}
+
+/// **#956 (c)**: whether `word` is named ONLY as a place to read or to take information from.
+///
+/// The read-side frames are a read verb before it (`read`, `see`, `look at`) or a from-frame after it
+/// (`from`, `in`, `according to`, `rules in`). A file wearing one of those and no output verb is an
+/// input the task hands over, not a deliverable — an artifact criterion on it orders the run to a
+/// file it was told to consult.
+///
+/// One-directional: the moment any occurrence has an output verb in its own clause the name stays an
+/// artifact, and an unclear verb falls back to today's behaviour. Silence is the safe answer here.
+fn named_only_as_input(lower: &str, word: &str) -> bool {
+    let needle = word.to_ascii_lowercase();
+    let mut from = 0;
+    let mut seen = false;
+    while let Some(idx) = lower[from..].find(&needle) {
+        let at = from + idx;
+        seen = true;
+        if !in_a_read_frame(lower, at, needle.len()) {
+            return false;
+        }
+        from = at + needle.len();
+    }
+    seen
+}
+
+/// **#956 (e)**: the run-scoped latch that argues a missing file at most ONCE.
+///
+/// The artifact reason reads `the task names this output artifact — NAME — and …`, so the name is
+/// between the first two ` — `. A file the run may never satisfy (the repository's own settings, say)
+/// used to be refused on every turn that ended; after the first refusal the criterion is let go.
+#[derive(Default)]
+pub struct ArtifactRefusals {
+    seen: std::collections::HashSet<String>,
+}
+
+impl ArtifactRefusals {
+    /// The file an artifact refusal is about, or `None` when this was another arm's reason.
+    #[must_use]
+    pub fn file(reason: &str) -> Option<&str> {
+        reason.split(" — ").nth(1)
+    }
+
+    /// `true` the FIRST time `file` is refused in the run, `false` on every later time.
+    pub fn first(&mut self, file: &str) -> bool {
+        self.seen.insert(file.to_string())
+    }
+}
+
+/// Whether the occurrence at `at` sits in one of the read-side frames [`named_only_as_input`] lists.
+fn in_a_read_frame(lower: &str, at: usize, len: usize) -> bool {
+    // The clause this occurrence lives in.
+    let start = lower[..at]
+        .rfind(['\n', ';', '.', ','])
+        .map_or(0, |i| i + 1);
+    let end = lower[at + len..]
+        .find(['\n', ';', '.', ','])
+        .map_or(lower.len(), |i| at + len + i);
+    let before: Vec<&str> = lower[start..at]
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .collect();
+    let after: Vec<&str> = lower[at + len..end]
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .collect();
+    // A read verb shortly before it — "read the settings in settings.json" — is the strongest form.
+    let read_before = before
+        .iter()
+        .rev()
+        .take(5)
+        .any(|w| matches!(*w, "read" | "see" | "look" | "cat" | "consult" | "open"));
+    // A from-frame directly after it — "out.md according to the spec" — is strong on its own.
+    let from_after = after
+        .iter()
+        .take(3)
+        .any(|w| matches!(*w, "from" | "according" | "per" | "under"));
+    // A bare "in"/"rules" right before it is WEAK: "write the summary in out.md" is an output, while
+    // "the rules are in NOTES.md" is a place to read. Only the absence of any output verb in the
+    // clause settles that, and when a clause holds both, the output verb wins and keeps the name.
+    let from_before = before
+        .iter()
+        .rev()
+        .take(2)
+        .any(|w| matches!(*w, "in" | "from" | "rules" | "per" | "under"));
+    let output_verb = before.iter().take(5).any(|w| {
+        matches!(
+            *w,
+            "write"
+                | "create"
+                | "produce"
+                | "save"
+                | "generate"
+                | "update"
+                | "append"
+                | "record"
+                | "report"
+        )
+    });
+    read_before || from_after || (from_before && !output_verb)
 }
 
 /// The verbs that mean *consume this file*, and the negations a prohibition is built from.
@@ -1591,6 +2006,26 @@ impl CriteriaDeriver for SpannedDeriver {
         // instead of being refused to empty. And it keeps the #651 rule measuring what it was
         // written for: real end-state criteria, not prose about execution.
         let criteria = keep_provable(criteria);
+        // **#956 (2), at the SOURCE rather than by wording.** The instruction above tells the model
+        // not to emit plan goals, but a model writes a new phrasing every time and the net will
+        // always miss one. The citation is the harder evidence: a goal citing a `TodoWrite` call has
+        // no result behind it at all — that call's "output" is an echo of the list the harness
+        // already holds, and the journal knows the rows. So a goal whose only possible evidence is
+        // the list is dropped here, whatever words it used.
+        //
+        // Only the CITED shape is dropped. An uncited criterion is left to the rules below, which
+        // have their own reasons to keep a real end-state.
+        let criteria: Vec<DerivedCriterion> = criteria
+            .into_iter()
+            .filter(|criterion| {
+                criterion.evidence.is_none_or(|id| {
+                    calls
+                        .iter()
+                        .find(|call| call.id == id)
+                        .is_none_or(|call| call.name != "TodoWrite")
+                })
+            })
+            .collect();
         // A derivation the task's statement says nothing about is **no usable derivation**, not an
         // empty one — and the difference decides the verdict. `Some(vec![])` is "the check ran and
         // found nothing to judge", which retires the end-state arm and lets the judge pass on
@@ -1844,6 +2279,76 @@ const MEASURABLE_MARKERS: &[&str] = &[
 /// 2. a [`PROCESS_MARKERS`] word **and** an [`ABSENCE_MARKERS`] word — "no subtasks were spawned",
 ///    "no background agents were launched".
 ///
+/// **#956 (2)**: a criterion about the PLAN rather than about the work — that a plan exists, that it
+/// has two items, that it is tracked or written down.
+///
+/// The deriver reads a brief that contains a plan and comes back with "the plan has two items" as a
+/// goal. Nothing in the run can be cited for that beyond the plan itself, which the lead already
+/// holds, so it is one more `Not verified yet` round for a fact nobody disputes.
+///
+/// This is the NET, not the fix. The fix is the deriver's instruction, which no longer asks for such
+/// a goal at all; a measured run still produced six new wordings of it, and words alone will always
+/// miss the next one. So the rule here is by word CLASS, never by a phrase list — see
+/// [`PLAN_SUBJECTS`], [`PLAN_VERBS`] and [`PLAN_OTHER_RESULTS`] — and a sentence that also names a
+/// real result is left to the work.
+#[must_use]
+pub fn about_the_plan(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    // Names no OTHER result: a sentence about a command's output, an exit, a status or a file is
+    // about the work however it names the plan.
+    //
+    // [`MEASURABLE_MARKERS`] is deliberately NOT the veto here, though it is for [`is_self_evident`]:
+    // it carries `row`, `count`, `line` and `number`, and a sentence about a plan is written with
+    // exactly those ("two rows are created", "exactly two items"), so vetoing on them would drop
+    // every plan sentence there is.
+    if PLAN_OTHER_RESULTS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+    // Two words, in any order and any distance: the SUBJECT is the plan's own bookkeeping, and the
+    // verb says it was made or recorded. The phrases the deriver really writes are the markers:
+    // "the two jobs were planned as two separate todo items", "both jobs are tracked as two separate
+    // todo items", "two todo items plan the two jobs", "both jobs are planned as two todo items".
+    // A substring list of whole phrases could not hold those — "two items" is not in "two separate
+    // todo items", and the third has no "planned" at all — so the test is on the words.
+    let names_bookkeeping = PLAN_SUBJECTS.iter().any(|needle| lower.contains(needle));
+    let says_made = PLAN_VERBS.iter().any(|needle| lower.contains(needle));
+    names_bookkeeping && says_made
+}
+
+/// The words that make a criterion's subject the plan itself rather than the work.
+const PLAN_SUBJECTS: &[&str] = &["todo item", "item", "row", "a list", "the list"];
+
+/// The words saying the plan was made, recorded, divided or ticked — never a word about its outcome.
+///
+/// `holds`, `lists` and `marked` are the ones the measured sentences needed and the first list
+/// missed: "the todo list holds exactly two items … both marked completed" has no `planned` in it at
+/// all, and its whole claim is the list's own shape. They are safe beside the subject test because a
+/// sentence about a row is about the plan whether the row is created or ticked.
+const PLAN_VERBS: &[&str] = &[
+    "planned",
+    "plan",
+    "tracked",
+    "split",
+    "written",
+    "created",
+    "decomposed",
+    "holds",
+    "hold",
+    "lists",
+    "list",
+    "marked",
+    "marks",
+];
+
+/// Words naming some OTHER result, which a plan sentence can also mention.
+const PLAN_OTHER_RESULTS: &[&str] = &[
+    "command", "output", "exit", "returned", "printed", "status", "file", "endpoint", "port",
+    "tests", "build",
+];
+
 /// The [`MEASURABLE_MARKERS`] veto applies: it is what keeps "no failing tests" and "no errors in
 /// the build log" — negatives that are entirely provable — from being dropped. It is applied as a
 /// veto rather than as a third required signal so a criterion naming a count stays even when its
@@ -2118,6 +2623,8 @@ pub fn keep_provable(criteria: Vec<DerivedCriterion>) -> Vec<DerivedCriterion> {
         // usually the very check the refusal then demands again (`glab mr view` showing `opened`),
         // so leaving it to #600 keeps the block alive for a state the run cannot change.
         .filter(|criterion| !depends_on_outside_actor(&criterion.text))
+        // #956 (2): and one about the plan's own shape, which the lead already holds.
+        .filter(|criterion| !about_the_plan(&criterion.text))
         .filter(|criterion| {
             criterion.evidence.is_some()
                 || !(criterion.shape.is_droppable() || is_self_evident(&criterion.text))
@@ -2555,6 +3062,15 @@ fn check_evidence_for(criterion: &DerivedCriterion, call: &ToolCall) -> Option<&
     }
     if call.name == "Skill" {
         return Some("the skill's own result");
+    }
+    // **#956 (1)**: a pooled row's entry carries the lines its child's own successful, non-print
+    // calls printed. Those ARE an observation of a tool — the child ran the command and this is what
+    // came back — so a goal citing this entry may close on it. Tested before the name arms because
+    // the entry is named `Agent`, its `input` is empty by construction, and its `excerpt` is empty
+    // too: every arm below would answer `None` for it. The lines are already filtered to calls that
+    // SUCCEEDED, which is why the failure-marker scan above has nothing to read here.
+    if !call.child_lines.is_empty() {
+        return Some("the pooled row's own output");
     }
     if call.name != "Bash" {
         return None;
@@ -4081,6 +4597,31 @@ pub fn reply_form_gap(text: &str, reply: &str) -> Option<String> {
     })
 }
 
+/// The first position of `open` in `text` that actually OPENS a span, if any.
+///
+/// **#956 (b)**: an apostrophe between two letters is possession, not punctuation — in "Job 1's Bash
+/// command python3 -c" the `'` in `1's` was read as an opening quote, so the demanded literal became
+/// the tail of the sentence instead of the command, and the criterion was refused against a reply
+/// that had it. A `'` with a letter on BOTH sides opens nothing and closes nothing; every other
+/// quote character is taken as-is.
+fn opening_quote(text: &str, open: char) -> Option<usize> {
+    if open != '\'' {
+        return text.find(open);
+    }
+    for (at, found) in text.char_indices() {
+        if found != open {
+            continue;
+        }
+        let before = text[..at].chars().next_back();
+        let after = text[at + found.len_utf8()..].chars().next();
+        if before.is_some_and(char::is_alphanumeric) && after.is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        return Some(at);
+    }
+    None
+}
+
 /// The literal a reply-form criterion demands: a quoted span when it has one, else the token after
 /// `the word` / `single word` / `one word`, else `None`.
 ///
@@ -4088,9 +4629,9 @@ pub fn reply_form_gap(text: &str, reply: &str) -> Option<String> {
 /// the runs' own wording shape (`the single word done`), where the demanded token is bare.
 fn demanded_literal(text: &str) -> Option<String> {
     for (open, close) in [('"', '"'), ('`', '`'), ('\'', '\'')] {
-        if let Some(start) = text.find(open) {
+        if let Some(start) = opening_quote(text, open) {
             let rest = &text[start + open.len_utf8()..];
-            if let Some(end) = rest.find(close) {
+            if let Some(end) = opening_quote(rest, close) {
                 let literal = rest[..end].trim();
                 if !literal.is_empty() {
                     return Some(literal.to_string());
@@ -4834,7 +5375,6 @@ impl VerifyLedger {
         self.derivations = 0;
         self.refusals = 0;
         self.unverified = None;
-        self.last_ci_signature = None;
         true
     }
 
@@ -5151,7 +5691,16 @@ pub const COMMAND_TOOLS: &[&str] = &["Bash"];
 pub fn real_action_count(calls: &[ToolCall]) -> usize {
     calls
         .iter()
-        .filter(|call| call.wrote || COMMAND_TOOLS.iter().any(|tool| tool == &call.name))
+        .filter(|call| {
+            // **#956 (3)**: commands a HELPER ran are commands that ran. A spawn's entry is named
+            // `Agent` and is not a command tool, so the count saw none of them and refused with
+            // "only 1 real command(s)" while the helpers' commands were right there in the row. A
+            // call carrying child lines stands for at least the one successful call that printed
+            // them — the lines exist only because something ran and answered.
+            !call.child_lines.is_empty()
+                || call.wrote
+                || COMMAND_TOOLS.iter().any(|tool| tool == &call.name)
+        })
         .count()
 }
 
@@ -5492,19 +6041,49 @@ fn terminal_error(calls: &[ToolCall], goals: &[String]) -> Option<EvidenceRefusa
         return None;
     }
     let last = calls.last()?;
-    if last.failed {
+    // (d) **#956**: a call the harness REFUSED before it ran (the read budget, a guard) is no error
+    // of the work — nobody asked and nothing answered. 120 of the 137 failures behind the artifact
+    // refusals in the three-day sample were exactly this.
+    if last.failed && !last.refused {
         return Some(EvidenceRefusal::TerminalError {
             tool: last.name.clone(),
         });
     }
+    // (d), second half: the same command (whitespace aside) succeeding LATER in the run has repaired
+    // the error, so the earlier failure is spent. A refused write with nothing after it still blocks
+    // — the state change really did not happen.
     calls
         .iter()
+        .enumerate()
         .rev()
-        .find(|call| call.wrote)
-        .filter(|call| call.failed)
-        .map(|call| EvidenceRefusal::TerminalError {
+        .find(|(_, call)| call.wrote)
+        // **#956 (d)**: a REFUSED call never ran, so its failure is no error of the work and there is
+        // nothing to repair — verified on run 6's log, where all nine errors behind three axis-A
+        // refusals were `failure=guard-refused` calls a shim stopped inside a helper, and the same
+        // refused text kept coming back through this arm. "Read-only file system" is NOT one of these
+        // (it is not a refusal tag), so #722 still blocks on it.
+        .filter(|(at, call)| call.failed && !call.refused && !repaired_later(calls, *at))
+        .map(|(_, call)| EvidenceRefusal::TerminalError {
             tool: call.name.clone(),
         })
+}
+
+/// (d) **#956**: did a LATER call run the same command (whitespace aside) and succeed?
+///
+/// Same-command only, deliberately: a different command succeeding says nothing about whether this
+/// one worked, which is the whole reason the error was a block.
+fn repaired_later(calls: &[ToolCall], at: usize) -> bool {
+    let Some(failed) = calls.get(at).and_then(ran_command) else {
+        return false;
+    };
+    let failed = collapsed(&failed);
+    calls
+        .get(at + 1..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|call| !call.failed)
+        .filter_map(ran_command)
+        .any(|ran| collapsed(&ran) == failed)
 }
 
 /// (2) The previous turn had a parse error and no command ran in it.
@@ -5759,6 +6338,17 @@ only your own reasoning or the run's own say-so — it is an honest answer, and 
 on it.\n\
 - If the criterion carries a numeric bar (\"0 failing tests\", \"coverage >= 90\"), add \
 `measured`: {\"bound\":{\"at_most\":0},\"reported\":<the number the call printed>}.\n\
+- **#956**: a criterion must name a result in the WORLD OUTSIDE the plan — a file, a command's \
+output, a served endpoint, a test result. Never that a plan, a todo list or an item exists, has two \
+items, or is marked done, completed or tracked. The list itself is not evidence: the harness holds \
+it already and no call can show it. Wording the model really writes and must NOT emit: \"Both jobs \
+are planned as two todo items\", \"Two todo items are planned for the two jobs\", \"Top-level todo \
+list holds exactly two items, one for Job 1 and one for Job 2, both marked completed\", \"Both jobs \
+are planned as two todo items and both are marked completed\", \"Two todo items plan the two jobs\", \
+\"Todos list the two jobs as items and both are marked completed\". A criterion that is satisfied by \
+a `TodoWrite` call alone is dropped by code, so you never need one: emit it if you like and let the \
+harness take it, but never shape a goal around the list. That holds even when the request is ONLY \
+about making the plan — the journal answers the plan itself.
 - **#803**: do NOT emit a criterion that is satisfied by an ABSENCE or by HOW the run was run — \
 \"no subtasks were spawned\", \"no fan-out\", \"one thread\", \"in parallel\", \"sequential\". No call \
 can ever cite that a thing did NOT happen. Only include one when the request itself asks for that \
@@ -6157,11 +6747,32 @@ pub fn context(request: &str, final_message: &str, tools: &[ToolCall]) -> Value 
         .into_iter()
         .rev()
         .map(|call| {
-            json!({
+            let mut entry = json!({
                 "name": call.name,
                 "failed": call.failed,
                 "result": call.excerpt,
-            })
+            });
+            // **#956 (2)**: a spawn's own `result` is the child's PROSE REPORT. The lines its child
+            // actually printed are the evidence the deterministic check already reads; without them
+            // here the judge could only score the report against itself and answered "not checked
+            // against ground truth" (0.04-0.12) while both results sat in the row. Marked as the
+            // helper's output so it is never mistaken for the lead's own, and bounded like the rest.
+            if !call.child_lines.is_empty() {
+                let kept: Vec<&str> = call
+                    .child_lines
+                    .iter()
+                    .rev()
+                    .take(HELPER_LINES_KEPT)
+                    .rev()
+                    .map(String::as_str)
+                    .collect();
+                entry["helper_output"] = json!(kept
+                    .join("\n")
+                    .chars()
+                    .take(HELPER_OUTPUT_CHARS)
+                    .collect::<String>());
+            }
+            entry
         })
         .collect();
     json!({
@@ -7539,6 +8150,97 @@ mod tests {
         );
     }
 
+    /// #956 (1): a pooled row's own line settles the lead's endpoint goal, and the brief beside it
+    /// does not. The brief names the port whether or not the child ever reached it, so a row that
+    /// ran nothing must not close the goal its parent set.
+    #[test]
+    fn a_pooled_rows_line_proves_an_endpoint_the_brief_only_names() {
+        let task = TaskStatement::from_text("stand up the app on localhost:3000");
+        let quiet = ToolCall::new("Agent", false, "spawned")
+            .with_input("serve the app on localhost:3000")
+            .with_effect(0, false)
+            .with_child_lines(vec!["collected 3 items".to_string()]);
+        assert!(
+            unexercised_end_state(&task, &[quiet]).is_some(),
+            "the brief naming the port is not proof the row reached it"
+        );
+        let proved = ToolCall::new("Agent", false, "spawned")
+            .with_input("serve the app on localhost:3000")
+            .with_effect(0, false)
+            .with_child_lines(vec!["curl -s localhost:3000 -> 200 OK".to_string()]);
+        assert_eq!(
+            unexercised_end_state(&task, &[proved]),
+            None,
+            "the row's own line is the observation"
+        );
+    }
+
+    /// #956 (1), the empty case: a spawn whose child printed NOTHING settles an ARTIFACT by nothing.
+    /// Its `input` is the brief, and the brief names the file whether or not the child ever wrote it,
+    /// so falling back to it lets a child whose calls all failed — or that did nothing at all — close
+    /// the goal its parent set. That is exactly the case the fallback in [`ToolCall::haystack`] used
+    /// to let through.
+    #[test]
+    fn a_spawn_with_no_child_lines_settles_no_artifact_by_its_brief() {
+        let task = TaskStatement::from_text("write the counts to counts.txt");
+        let bare = ToolCall::new("Agent", false, "spawned")
+            .with_input("write the counts to counts.txt and report")
+            .with_effect(0, false);
+        assert!(
+            unexercised_end_state(&task, std::slice::from_ref(&bare)).is_some(),
+            "the brief naming counts.txt is not proof the row wrote it"
+        );
+        let proved = bare.with_child_lines(vec!["wrote 3 lines to counts.txt".to_string()]);
+        assert!(
+            unexercised_end_state(&task, &[proved]).is_none(),
+            "the row's own line is the observation"
+        );
+    }
+
+    /// The same hole on the wildcard arm, which reads the input's own tokens rather than the
+    /// haystack — so it has to be closed there too, or `settings*.json` still settles on the brief.
+    #[test]
+    fn a_spawn_with_no_child_lines_settles_no_wildcard_artifact_by_its_brief() {
+        let task = TaskStatement::from_text("write the output to settings*.json");
+        let bare = ToolCall::new("Agent", false, "spawned")
+            .with_input("write the output to config/settings.local.json")
+            .with_effect(0, false);
+        assert!(
+            unexercised_end_state(&task, &[bare]).is_some(),
+            "a wildcard fitting only the brief is not touched"
+        );
+    }
+
+    /// The control this must not over-tighten: an ordinary call with no child lines is still judged
+    /// on its own input, because when the lead runs the command itself that input IS the evidence.
+    #[test]
+    fn an_ordinary_call_without_child_lines_still_settles_an_artifact_by_its_input() {
+        let task = TaskStatement::from_text("write the counts to counts.txt");
+        let own = ToolCall::new("Bash", false, "ok")
+            .with_input(r#"{"command":"printf 'a\nb\n' > counts.txt"}"#)
+            .with_effect(0, true);
+        assert!(
+            unexercised_end_state(&task, &[own]).is_none(),
+            "the lead's own command is its own evidence"
+        );
+    }
+
+    /// #956 (1), the empty case: a spawn whose child printed NOTHING settles an ENDPOINT by nothing.
+    /// The brief names the port whether or not the child ever reached it, so a child whose calls all
+    /// failed — or that has not reported yet, because it is still running in the background — proves
+    /// no endpoint. "No evidence yet" is not a failure; it is simply not evidence.
+    #[test]
+    fn a_spawn_with_no_child_lines_proves_no_endpoint_by_its_brief() {
+        let task = TaskStatement::from_text("stand up the app on localhost:3000");
+        let still_running = ToolCall::new("Agent", false, "spawned")
+            .with_input("serve the app on localhost:3000 and curl it")
+            .with_effect(0, false);
+        assert!(
+            unexercised_end_state(&task, &[still_running]).is_some(),
+            "a row still in the background has no evidence yet"
+        );
+    }
+
     /// #650: a task that ends the sentence with a full stop after the filename still yields the
     /// artifact. Before this, `report.html.` was read as the extension `html.`, matched nothing,
     /// and the task carried NO criterion — so neither the #600 done-check nor #650's headless
@@ -7603,6 +8305,235 @@ mod tests {
             }],
             "the output named beside the prohibition is still the deliverable"
         );
+    }
+
+    // --- #956: a file NAMED is not automatically a file to PRODUCE -------------------------------
+
+    /// Rule (a): a TEXT file the ask names is settled by being read. The sample had 94 refusals on a
+    /// file the run had already read; a `.md` is worn, not run, so reading it is the whole ask.
+    #[test]
+    fn a_text_file_that_was_read_satisfies_its_artifact_criterion() {
+        let call = ToolCall::new("Read", false, "…").with_input("885-v2.md");
+        assert!(artifact_targeted("885-v2.md", &call));
+        // Written, same answer.
+        let wrote = ToolCall::new("Write", false, "…").with_input("885-v2.md");
+        assert!(artifact_targeted("885-v2.md", &wrote));
+        // And named inside a command, which is how a shell serves it.
+        let shell = ToolCall::new("Bash", false, "…").with_input("wc -l 885-v2.md");
+        assert!(artifact_targeted("885-v2.md", &shell));
+    }
+
+    /// A tool that only LISTS the file does not touch it — the report a `Glob` found and nobody
+    /// opened is one of the five right refusals of the sample and must stay refused.
+    #[test]
+    fn a_file_only_found_by_a_glob_is_still_untouched() {
+        let call = ToolCall::new("Glob", false, "885-v2.md").with_input("**/885-v2.md");
+        assert!(!artifact_targeted("885-v2.md", &call));
+    }
+
+    /// **#982 red**: a file tool whose NAME the check has never heard of still touches the file.
+    ///
+    /// Rule (a) listed the literal names `Read | Write | Edit | Bash`, so the stub's own `read_file`
+    /// — and any operator tool set that spells its file tools its own way — touched nothing, and a
+    /// run whose goal WAS proved had its end refused round after round (11 calls instead of 2). The
+    /// question is inverted now: everything except a listing tool addresses a file when its input
+    /// carries a path.
+    #[test]
+    fn a_file_tool_by_an_unknown_name_still_touches_the_file() {
+        let other = ToolCall::new("read_file", false, "…").with_input("{\"path\":\"report.html\"}");
+        assert!(
+            artifact_targeted("report.html", &other),
+            "a file tool the list never heard of still reads the file"
+        );
+        // The listing tools stay out, whatever they are called — that is the five-right-refusals
+        // half, and a `Grep` hit is a line, not the report.
+        for listing in ["Glob", "Grep", "LS"] {
+            let call = ToolCall::new(listing, false, "report.html").with_input("**/report.html");
+            assert!(
+                !artifact_targeted("report.html", &call),
+                "{listing} only lists the file"
+            );
+        }
+        // A shell tool still counts on its command line, as the lanes spell reads.
+        let shell = ToolCall::new("Bash", false, "…").with_input("cat report.html");
+        assert!(artifact_targeted("report.html", &shell));
+    }
+
+    /// Rule (a), the runnable half: a script WRITTEN and never started has not been exercised, and
+    /// that is what this check exists for. Starting it settles it.
+    #[test]
+    fn a_script_written_and_never_started_is_still_refused() {
+        let wrote = ToolCall::new("Write", false, "…").with_input("h/09_extract.py");
+        assert!(!artifact_targeted("09_extract.py", &wrote));
+        for started in [
+            "python3 h/09_extract.py",
+            "./09_extract.py",
+            "bash run.sh && true",
+            "sh -e verify.sh",
+        ] {
+            let call = ToolCall::new("Bash", false, "…").with_input(started);
+            let name = if started.contains("run.sh") {
+                "run.sh"
+            } else if started.contains("verify.sh") {
+                "verify.sh"
+            } else {
+                "09_extract.py"
+            };
+            assert!(
+                artifact_targeted(name, &call),
+                "{started:?} starts {name}, so the criterion is satisfied"
+            );
+        }
+    }
+
+    /// Rule (b): a wildcard is a set, and the harness never expands it — so one concrete file that
+    /// fits is enough. With nothing fitting, the wildcard is not an artifact that can be met.
+    #[test]
+    fn a_wildcard_is_satisfied_by_a_concrete_file_that_fits_it() {
+        let call = ToolCall::new("Read", false, "…").with_input("config/settings.local.json");
+        assert!(artifact_targeted("settings*.json", &call));
+        // A file that merely shares the prefix does not fit the whole pattern.
+        let near = ToolCall::new("Read", false, "…").with_input("settings.md");
+        assert!(!artifact_targeted("settings*.json", &near));
+    }
+
+    /// Rule (c): a file the ask only names as a place to read or to take information from is an
+    /// INPUT, not an output. An output verb keeps it; an unclear case keeps today's behaviour.
+    #[test]
+    fn a_file_named_only_as_a_place_to_read_is_no_artifact() {
+        for ask in [
+            "Answer the question, the rules are in NOTES.md",
+            "Read the settings in settings.json and explain them",
+            "Look at AGENTS.md before you start",
+            "Follow the conventions in contributors.md, according to the team",
+        ] {
+            let task = TaskStatement::from_text(ask);
+            assert!(
+                !task
+                    .criteria
+                    .iter()
+                    .any(|c| matches!(c, Criterion::Artifact { .. })),
+                "{ask:?} names only a place to read, got {:?}",
+                task.criteria
+            );
+        }
+        // The output beside it is still the deliverable.
+        let both = TaskStatement::from_text(
+            "Read the rules in NOTES.md, then write the report to out.md.",
+        );
+        assert_eq!(
+            both.criteria,
+            vec![Criterion::Artifact {
+                name: "out.md".to_string()
+            }],
+            "the output named beside the read is still an artifact"
+        );
+    }
+
+    /// Rule (d): a refusal by the read budget is a limit, not something the work got wrong — the
+    /// last call is refused and the run is still not in error.
+    #[test]
+    fn a_read_budget_refusal_is_no_error_of_the_work() {
+        let refused = ToolCall::new("Read", true, "<read-budget> spent")
+            .with_input("a.md")
+            .with_refusal(true);
+        assert_eq!(terminal_error(&[refused], &[]), None);
+        // The control: the same failure WITHOUT the refusal mark is a real error.
+        let plain = ToolCall::new("Read", true, "No such file").with_input("a.md");
+        assert!(terminal_error(&[plain], &[]).is_some());
+    }
+
+    /// **#956 (d), second arm**: a state-changing call the harness REFUSED is no error to repair.
+    ///
+    /// Measured (run 6): three axis-A refusals, and every one of the nine errors behind them was a
+    /// `failure=guard-refused` call — a shim stopping a command inside a helper, where nobody asked
+    /// the file anything. The first arm already skipped `refused`; this arm did not, so a refused
+    /// WRITE kept coming back as an unrepaired error however often it was refused.
+    #[test]
+    fn a_refused_state_changing_call_is_no_error_to_repair() {
+        let refused_write = ToolCall::new("Bash", true, "REFUSED: local builds are banned")
+            .with_input(r#"{"command":"cargo test"}"#)
+            .with_effect(0, true)
+            .with_refusal(true);
+        assert_eq!(terminal_error(&[refused_write], &[]), None);
+        // The control: the same failed write WITHOUT the mark is a real error, so #722 still blocks
+        // on a genuine "Read-only file system".
+        let plain = ToolCall::new("Bash", true, "Read-only file system")
+            .with_input(r#"{"command":"cargo test"}"#)
+            .with_effect(0, true);
+        assert!(terminal_error(&[plain], &[]).is_some());
+    }
+
+    /// Rule (d), second half: the same command succeeding later has repaired the error.
+    #[test]
+    fn the_same_command_succeeding_later_repairs_the_error() {
+        let failed = ToolCall::new("Bash", true, "ssh: connect refused")
+            .with_input(r#"{"command":"ssh host 'ls'"}"#)
+            .with_effect(0, true);
+        let repaired =
+            ToolCall::new("Bash", false, "ok").with_input(r#"{"command":"ssh   host 'ls'"}"#);
+        assert_eq!(terminal_error(&[failed.clone(), repaired], &[]), None);
+        // Nothing after it: the state change really did not happen.
+        assert!(terminal_error(&[failed], &[]).is_some());
+        // A DIFFERENT command succeeding says nothing about this one.
+        let other = ToolCall::new("Bash", false, "ok").with_input(r#"{"command":"git status"}"#);
+        assert!(terminal_error(&[failed_clone(), other], &[]).is_some());
+    }
+
+    /// A failed call that changed state, for the (d) rows that need one fresh copy each.
+    fn failed_clone() -> ToolCall {
+        ToolCall::new("Bash", true, "ssh: connect refused")
+            .with_input(r#"{"command":"ssh host 'ls'"}"#)
+            .with_effect(0, true)
+    }
+
+    /// Rule (e): the same refusal for the same file, at most once per run. One settings file used to
+    /// cost ten refusals; the second time the criterion is let go and only the log records it.
+    #[test]
+    fn the_same_refusal_for_the_same_file_is_handed_back_once() {
+        let mut latch = ArtifactRefusals::default();
+        let reason =
+            "the task names this output artifact — config/settings.local.json — and every \
+                      attempt to exercise it in this run returned an error";
+        let file = ArtifactRefusals::file(reason).expect("the file sits between the dashes");
+        assert_eq!(file, "config/settings.local.json");
+        assert!(latch.first(file), "the first refusal is handed back");
+        assert!(!latch.first(file), "the second is let go");
+        // A different file is its own first time.
+        assert!(latch.first("report.md"));
+        // A reason from another arm carries no file, so the latch cannot swallow it.
+        assert_eq!(
+            ArtifactRefusals::file("a tool result in this run was an ERROR"),
+            None
+        );
+    }
+
+    /// The five RIGHT refusals of the sample must STAY refused: each is a file the run did not
+    /// really exercise, and the new rules must not hand them over.
+    #[test]
+    fn the_right_refusals_of_the_sample_stay_refused() {
+        let task = TaskStatement::from_text("Write the report to 885-v2.md");
+        // 1. Found by a Grep and never opened.
+        let grepped = vec![ToolCall::new("Grep", false, "885-v2.md").with_input("**/*.md")];
+        assert!(unexercised_end_state(&task, &grepped).is_some());
+        // 2. Never touched at all.
+        assert!(unexercised_end_state(&task, &[]).is_some());
+        // 3. Only a FAILED read, with nothing after it.
+        let failed = vec![ToolCall::new("Read", true, "No such file").with_input("885-v2.md")];
+        assert!(unexercised_end_state(&task, &failed).is_some());
+        // 4. A script named and written but never started. A script is not on the extractor's list
+        // (nothing can START a `.py` by reading it), so this half is the runnable arm itself.
+        let wrote = ToolCall::new("Write", false, "ok")
+            .with_input("h/09_extract.py")
+            .with_effect(0, true);
+        assert!(
+            !artifact_targeted("h/09_extract.py", &wrote),
+            "a written script that never ran has not been exercised"
+        );
+        // 5. A wildcard nothing in the run fits.
+        let wild = TaskStatement::from_text("Write settings*.json");
+        let near = vec![ToolCall::new("Read", false, "…").with_input("README.md")];
+        assert!(unexercised_end_state(&wild, &near).is_some());
     }
 
     #[test]
@@ -8732,6 +9663,32 @@ mod tests {
         );
     }
 
+    /// **#956 (3)**: commands a HELPER ran are commands that ran.
+    ///
+    /// Measured (run 3, 20:29:39): the lead spawned helpers that ran the jobs, and the run was still
+    /// refused with "only 1 real command(s) have executed in this whole run". A spawn's entry is
+    /// named `Agent`, which is not a command tool, so the count saw none of them. Child lines exist
+    /// only because a call of the child SUCCEEDED, so such an entry stands for at least that one.
+    #[test]
+    fn a_helpers_executed_command_counts_as_a_real_command() {
+        let helper = ToolCall::new("Agent", false, "the child's report")
+            .with_input("the brief naming the command")
+            .with_child_lines(vec!["462".into()]);
+        assert_eq!(real_action_count(std::slice::from_ref(&helper)), 1);
+        // Two helpers that ran are two real actions: the claim no longer rests on one.
+        let two = vec![helper.clone(), helper.clone()];
+        assert_eq!(real_action_count(&two), 2);
+        assert_eq!(
+            execution_evidence(&two, PreviousTurn::default(), TurnIntent::Task, 0, &[], ""),
+            None,
+            "the helpers' commands clear check (4)"
+        );
+        // The control: a spawn with NO child lines ran nothing of its own, so it counts for nothing
+        // beyond an ordinary non-command call.
+        let empty = ToolCall::new("Agent", false, "nothing yet").with_input("the brief");
+        assert_eq!(real_action_count(&[empty]), 0);
+    }
+
     #[test]
     fn a_claim_resting_on_a_single_action_refuses() {
         // Check (4). "At most one real command" — one Edit and nothing else is exactly the claim
@@ -9616,8 +10573,48 @@ mod tests {
         );
     }
 
-    /// A derivation of ONLY this shape must come back as "nothing to judge", not as a refusal.
-    /// The distinction is [`keep_provable`]'s documented contract: it returns the empty list, and
+    /// **#956 (2)**: the sentences a real run produced, verbatim, all of them about the plan and none
+    /// of them a result. Eight of nine refusals in one measured run were these, in a new wording
+    /// each time — so the row is the LOG's wording, not one phrase a marker can hold.
+    #[test]
+    fn a_sentence_about_the_plan_itself_is_dropped() {
+        let measured = [
+            "Both jobs are planned as two todo items.",
+            "Two todo items are planned for the two jobs.",
+            "Top-level todo list holds exactly two items, one for Job 1 and one for Job 2, both \
+             marked completed.",
+            "The two jobs are planned as two separate todo items.",
+            "Both jobs are planned as two todo items and both are marked completed.",
+            "Todos list the two jobs as items and both are marked completed",
+            "Two todo items plan the two jobs, one per job.",
+            "Both jobs are tracked as two separate todo items.",
+        ];
+        for sentence in measured {
+            assert!(
+                about_the_plan(sentence),
+                "the plan sentence the run was refused on: {sentence}"
+            );
+        }
+    }
+
+    /// The other half — a sentence that mentions the plan but IS about the work must survive the
+    /// filter, or the drop silently widens into the goals that were real.
+    #[test]
+    fn a_sentence_about_the_work_survives_the_plan_filter() {
+        let kept = [
+            "The plan the operator gave is implemented and its tests pass.",
+            "The endpoint answers 200 on the port the task names.",
+            "The migration ran and its output printed 462 lines.",
+        ];
+        for sentence in kept {
+            assert!(
+                !about_the_plan(sentence),
+                "about the work, not the plan: {sentence}"
+            );
+        }
+    }
+
+    /// A derivation of ONLY this shape must come back as "nothing to judge", not as a refusal.    /// The distinction is [`keep_provable`]'s documented contract: it returns the empty list, and
     /// [`check_citations`] then has nothing to refuse.
     #[test]
     fn a_derivation_of_only_absence_criteria_refuses_nothing() {
@@ -10232,10 +11229,12 @@ mod tests {
         let failed = |excerpt: &str, id: usize| ToolCall {
             name: "Schedule".to_string(),
             failed: true,
+            refused: false,
             excerpt: excerpt.to_string(),
             input: String::new(),
             id,
             wrote: false,
+            child_lines: Vec::new(),
         };
         let error = vec![failed("no schedule 's1' — the store is empty", 0)];
 
@@ -10560,6 +11559,32 @@ mod tests {
         assert_eq!(demanded_literal("a report has been sent upstream"), None);
     }
 
+    /// **#956 (b)**: the apostrophe of a POSSESSIVE is not a quote.
+    ///
+    /// Measured (run 10, 20:41:12): the criterion "Job 1's Bash command python3 -c '...'" — the
+    /// apostrophe in `1's` was taken as an opening quote, so the demanded literal became everything
+    /// up to the next apostrophe instead of the command, and the run was refused on a reply that
+    /// carried it. An apostrophe with a letter on BOTH sides opens nothing.
+    #[test]
+    fn an_apostrophe_between_two_letters_does_not_open_a_quote() {
+        assert_eq!(
+            demanded_literal("Job 1's Bash command python3 -c 'print(663)' ran").as_deref(),
+            Some("print(663)"),
+            "the possessive apostrophe is punctuation, not a delimiter"
+        );
+        // The control: a real single-quoted span is still found when no possessive precedes it.
+        assert_eq!(
+            demanded_literal("the reply says 'deployed'").as_deref(),
+            Some("deployed")
+        );
+        // And a possessive-only criterion yields the command form, never a slice of the sentence.
+        assert_eq!(
+            demanded_literal("Job 2's output is 462").as_deref(),
+            None,
+            "no quote at all and no all-caps token: nothing is invented"
+        );
+    }
+
     #[test]
     fn the_kinded_in_form_entry_point_consults_the_reply_too() {
         // The loop calls `prove_goal_in`, not `prove_goal`, so the reply must reach the in-form
@@ -10665,6 +11690,28 @@ mod tests {
             Vec::new(),
             "the task's own acceptance script is still the graded surface"
         );
+    }
+
+    /// **#956 (2)**: the judge is shown what the child of a spawn PRINTED, not only its report.
+    ///
+    /// Measured (runs 1, 5, 7, 8): both results were in the row and the judge still answered "not
+    /// checked against ground truth" at 0.04-0.12, because all it had was the prose the child wrote
+    /// about itself. The lines are the same evidence the deterministic check already reads.
+    #[test]
+    fn the_judge_is_shown_the_childs_lines_beside_its_report() {
+        let row = ToolCall::new("Agent", false, "Job 1 done, output 462")
+            .with_input("the brief naming python3")
+            .with_child_lines(vec!["462".into()]);
+        let ctx = context("do the job", "done", &[row]);
+        assert_eq!(
+            ctx["tools"][0]["helper_output"], "462",
+            "the child's own line, marked as the helper's output: {ctx}"
+        );
+        assert_eq!(ctx["tools"][0]["result"], "Job 1 done, output 462", "{ctx}");
+        // The control: an ordinary call carries no such key, so a shipped context shape is unchanged
+        // where no helper exists.
+        let ctx = context("do the job", "done", &[ToolCall::new("Bash", false, "ok")]);
+        assert_eq!(ctx["tools"][0].get("helper_output"), None, "{ctx}");
     }
 
     #[test]

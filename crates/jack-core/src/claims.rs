@@ -609,8 +609,22 @@ fn ran(command: &str, used: &[ToolCall]) -> bool {
     let wanted = squash(command);
     !wanted.is_empty()
         && used.iter().any(|call| {
-            !call.failed
-                && !prints_its_own_text(&call.input)
+            if call.failed {
+                return false;
+            }
+            // #956 (1): a spawn call is settled by its CHILD's printed lines, not by the brief the
+            // lead wrote — a brief names the command whether or not it was ever run. Those lines are
+            // carried pre-filtered (successful, non-print calls of the child only).
+            //
+            // The EMPTY case is the same rule: no child lines (its calls all failed, or it is still
+            // running in the background) means no evidence, so a spawn is never read on its own
+            // input. `haystack()` already answers the bare name for it, and nothing in the brief can
+            // match a command. An ordinary call keeps its own input as evidence — that is where its
+            // proof is when it is the one that ran something.
+            if !call.child_lines.is_empty() || crate::dispatch::is_handoff_tool(&call.name) {
+                return squash(&call.haystack()).contains(&wanted);
+            }
+            !prints_its_own_text(&call.input)
                 && (squash(&call.input).contains(&wanted)
                     || squash(&call.excerpt).contains(&wanted))
         })
@@ -625,7 +639,7 @@ fn ran(command: &str, used: &[ToolCall]) -> bool {
 /// separate statements (split on the shell's own separators) starts with something other than a print
 /// word — after stepping over the inert openers `cd`/`export` and their operand, since
 /// `cd /app && echo x` prints nothing of its own either.
-fn prints_its_own_text(input: &str) -> bool {
+pub(crate) fn prints_its_own_text(input: &str) -> bool {
     // A heredoc is a note only when the heredoc is what PRINTS it — the statement's head command is
     // `cat` or `tee`, with or without a redirect and target. `bash <<EOF … EOF`, `python3 - <<EOF`
     // and `ssh host bash <<EOF` run a real command and their output is a run's output: that is how
@@ -807,6 +821,49 @@ mod tests {
             started,
         };
         (dir, clock)
+    }
+
+    /// #956 (1): a pooled row's line settles the lead's claim — the whole point, because the lead
+    /// never ran the command and its own call text is the brief.
+    #[test]
+    fn a_pooled_rows_printed_line_settles_the_leads_claim() {
+        let spawn = call("Agent", "run the suite", false, false)
+            .with_child_lines(vec!["1 passed; 0 failed".to_string()]);
+        assert!(gaps("The suite said `1 passed`.", &[spawn], &unstattable()).is_empty());
+    }
+
+    /// And the sharpness the other way: the BRIEF names the command too, so a row that ran nothing
+    /// must not settle it. `1 passed` sits in the lead's own words and nowhere in the child's output.
+    #[test]
+    fn a_brief_that_names_the_command_is_not_the_rows_output() {
+        let spawn = call("Agent", "run `pytest -q` and report 1 passed", false, false)
+            .with_child_lines(vec!["collected 3 items".to_string()]);
+        let found = gaps("The suite said `1 passed`.", &[spawn], &unstattable());
+        assert_eq!(found[0].claim, Claim::Ran("1 passed".into()));
+    }
+
+    /// #956 (1), the empty case: a spawn whose child printed NOTHING has no evidence at all. Its
+    /// `input` is the brief, and the brief names the command whether or not anything ran — so a
+    /// child whose calls all failed, or that did nothing, settles nothing by its own text.
+    #[test]
+    fn a_spawn_with_no_child_lines_settles_nothing_by_its_brief() {
+        let bare = call("Agent", "run `pytest -q` and report 1 passed", false, false);
+        assert_eq!(
+            gaps("The suite said `1 passed`.", &[bare], &unstattable())[0].claim,
+            Claim::Ran("1 passed".into()),
+            "the brief's own words are not the row's output"
+        );
+    }
+
+    /// The control, and the half that must NOT be tightened: an ordinary call is still judged on its
+    /// own input, because that is where its evidence is when it is the one that ran something.
+    #[test]
+    fn an_ordinary_call_without_child_lines_still_settles_by_its_own_input() {
+        let ran_it = call("Bash", "pytest -q -> 1 passed", false, false);
+        assert!(
+            gaps("The suite said `1 passed`.", &[ran_it], &unstattable()).is_empty(),
+            "a real call's own text is its evidence"
+        );
     }
 
     /// #820: the disk settles it and the LOG CANNOT. `build_mxl.py` writes `harmony.mxl` without the

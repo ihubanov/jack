@@ -688,6 +688,109 @@ pub fn writes_outcome(writes: usize) -> serde_json::Value {
     serde_json::json!({ WRITES_OUTCOME_KEY: writes })
 }
 
+/// **#956 (1)**: the `ToolOutput.outcome` key carrying the result lines a pooled row's child printed.
+///
+/// The row's report is prose the child wrote, and a line standing in that prose settles nothing —
+/// the child may have typed it. What settles a claim or a goal is a line that stood in the OUTPUT of
+/// one of the child's own successful, non-print calls. Those are harvested here, bounded, and carried
+/// on the spawn result as typed data (never scraped out of the report at the join).
+pub const CHILD_LINES_OUTCOME_KEY: &str = "child_lines";
+
+/// How many result lines one row may hand its lead.
+pub const MAX_CHILD_LINES: usize = 60;
+/// The cap per carried line — a claim is matched against a line, not against a whole log.
+pub const CHILD_LINE_CHARS: usize = 200;
+/// **#956 (3)**: how many opening lines of one call's output are kept. The banner says what ran.
+pub const CHILD_HEAD_LINES: usize = 2;
+/// **#956 (3)**: how many closing lines of one call's output are kept — where a verdict stands.
+pub const CHILD_TAIL_LINES: usize = 10;
+
+/// The result lines a child's transcript shows, from **successful** calls that did not merely print
+/// their own text, bounded to [`MAX_CHILD_LINES`] and [`CHILD_LINE_CHARS`].
+///
+/// `echo "3 passed"` typed the line and a heredoc note spelled it, so neither is a run's output;
+/// [`crate::claims::prints_its_own_text`] is the same test the lead's own calls are held to, applied
+/// to the child's input. A failed call contributes nothing: a red line cannot settle a green claim.
+#[must_use]
+pub fn printed_lines(messages: &[jack_provider::Message]) -> Vec<String> {
+    use jack_provider::ContentBlock;
+    let mut commands: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    for block in messages.iter().flat_map(|message| &message.content) {
+        if let ContentBlock::ToolUse { id, input, .. } = block {
+            let text = input
+                .get("command")
+                .or_else(|| input.get("cmd"))
+                .or_else(|| input.get("file_path"))
+                .or_else(|| input.get("path"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            commands.insert(id.as_str(), text.to_string());
+        }
+    }
+    // **#956 (3): the result of a run stands at the END of its output, so a head-taker keeps the
+    // banner and drops the verdict.** The first sixty lines of a `cargo test` are `Compiling …`.
+    // Per call this takes the last [`CHILD_TAIL_LINES`] lines and the first [`CHILD_HEAD_LINES`],
+    // and the CALLS are walked newest-first, so a child that ran ten commands hands over the ten
+    // verdicts it ended on rather than the opening of the first one.
+    let mut lines = Vec::new();
+    let blocks: Vec<_> = messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                ..
+            } if !is_error => Some((tool_use_id, content)),
+            _ => None,
+        })
+        .collect();
+    for (tool_use_id, content) in blocks.into_iter().rev() {
+        let Some(command) = commands.get(tool_use_id.as_str()) else {
+            continue;
+        };
+        if crate::claims::prints_its_own_text(command) {
+            continue;
+        }
+        // A structured (non-text) result has no lines, and inventing a spelling of it here would be
+        // a second renderer.
+        let Some(text) = content.as_str() else {
+            continue;
+        };
+        let kept: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        let head = kept.len().min(CHILD_HEAD_LINES);
+        let tail_from = kept.len().saturating_sub(CHILD_TAIL_LINES).max(head);
+        for line in kept[..head].iter().chain(&kept[tail_from..]) {
+            lines.push(line.chars().take(CHILD_LINE_CHARS).collect::<String>());
+            if lines.len() >= MAX_CHILD_LINES {
+                return lines;
+            }
+        }
+    }
+    lines
+}
+
+/// Read the carried result lines back out of a spawn result's structured outcome.
+#[must_use]
+pub fn child_lines_from_outcome(outcome: Option<&serde_json::Value>) -> Vec<String> {
+    outcome
+        .and_then(|value| value.get(CHILD_LINES_OUTCOME_KEY))
+        .and_then(serde_json::Value::as_array)
+        .map(|lines| {
+            lines
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Read a child's `Edit`/`Write` call count back out of a spawn result's structured outcome.
 ///
 /// `None` is an abstention (the executor could not measure it), never a zero.
@@ -821,6 +924,13 @@ pub struct SubtaskRun {
     /// make every file-declaring row read as a silent give-up, so the verdict is only taken where
     /// the count is actually known.
     pub writes: Option<usize>,
+    /// **#956 (1)**: the result lines this child printed from its own successful, non-print calls
+    /// ([`printed_lines`]). Carried here because the row's `content` is prose the child wrote: a
+    /// line standing in that prose settles nothing, the child may have typed it.
+    ///
+    /// Empty on the ordinary paths — only the dispatch bridge fills it, and only from a transcript
+    /// it really has.
+    pub child_lines: Vec<String>,
 }
 
 impl SubtaskRun {
@@ -838,6 +948,7 @@ impl SubtaskRun {
                 ..Spent::default()
             },
             writes: None,
+            child_lines: Vec::new(),
         }
     }
 
@@ -858,6 +969,7 @@ impl SubtaskRun {
                 ..Spent::default()
             },
             writes: None,
+            child_lines: Vec::new(),
         }
     }
 
@@ -873,6 +985,7 @@ impl SubtaskRun {
                 ..Spent::default()
             },
             writes: None,
+            child_lines: Vec::new(),
         }
     }
 
@@ -884,6 +997,13 @@ impl SubtaskRun {
     #[must_use]
     pub fn with_writes(mut self, writes: usize) -> Self {
         self.writes = Some(writes);
+        self
+    }
+
+    /// Attach the lines the child's own successful calls printed (#956 (1)).
+    #[must_use]
+    pub fn with_child_lines(mut self, lines: Vec<String>) -> Self {
+        self.child_lines = lines;
         self
     }
 }
@@ -1473,6 +1593,23 @@ fn append_observation(
     wall_ms: u64,
     attempt: usize,
 ) {
+    append_observation_with(journal, subtask, content, &[], wall_ms, attempt);
+}
+
+/// [`append_observation`] carrying the child's own result lines onto the node (#956 (1)).
+///
+/// The lines ride a `child_lines` field on the observation, which is the only record of a finished
+/// row that survives the round: the `RunReport` a pool returns is a tally, and the graph is what
+/// `done_rows` reads back. A successor ignores the field; the lead's evidence is what needs it,
+/// because a line standing in the child's prose proves nothing while its own output does.
+fn append_observation_with(
+    journal: &Journal,
+    subtask: &str,
+    content: &str,
+    child_lines: &[String],
+    wall_ms: u64,
+    attempt: usize,
+) {
     // The attempt is in the id for two reasons (#782 b). The graph refuses a duplicate node id, so a
     // resumed or retried row must not reuse one — and a reader gets the attempt number for free,
     // which is exactly the "third go at this" a planner needs.
@@ -1484,16 +1621,27 @@ fn append_observation(
     // cannot make every later replay huge, and the cap keeps the HEAD because that is where a
     // verdict is written.
     let evidence: String = content.chars().take(EVIDENCE_MAX_CHARS).collect();
+    let mut fields = serde_json::json!({
+        "summary": content.chars().take(280).collect::<String>(),
+        "evidence": evidence,
+        "source": "graph-worker",
+        "confidence": 1.0,
+    });
+    // #956 (1): the child's own output, carried on the row's record. Absent rather than empty when
+    // there is none, so a reader can tell "printed nothing" from "not measured".
+    if !child_lines.is_empty() {
+        if let Some(map) = fields.as_object_mut() {
+            map.insert(
+                CHILD_LINES_OUTCOME_KEY.to_string(),
+                serde_json::json!(child_lines),
+            );
+        }
+    }
     let node = GraphEvent::Node {
         id: id.clone(),
         kind: NodeKind::Observation,
         ts: wall_ms,
-        fields: serde_json::json!({
-            "summary": content.chars().take(280).collect::<String>(),
-            "evidence": evidence,
-            "source": "graph-worker",
-            "confidence": 1.0,
-        }),
+        fields,
     };
     let edge = GraphEvent::Edge {
         from: subtask.to_string(),
@@ -2192,10 +2340,13 @@ pub(crate) fn run_graph_workers_with_cancel(
             } else {
                 run.content.clone()
             };
-            append_observation(
+            // #956 (1): and the child's own output lines go on the node beside the report, so the
+            // lead's evidence can carry the row's real result instead of its prose.
+            append_observation_with(
                 journal,
                 id,
                 &content,
+                &run.child_lines,
                 wall_ms,
                 prior_attempts.saturating_add(1),
             );
@@ -2217,6 +2368,62 @@ pub(crate) fn run_graph_workers_with_cancel(
 mod tests {
     use super::*;
     use jack_graph::{EdgeKind, GraphEvent, NodeState};
+
+    /// **#956 (1)**: the harvest keeps a run's own output and drops what merely RESTATES it — an
+    /// `echo`ed line and a heredoc note were typed by the child, so neither is an observation; a
+    /// failed call's line is red, so it cannot settle a green claim.
+    #[test]
+    fn only_successful_non_print_calls_hand_their_lines_over() {
+        use jack_provider::{ContentBlock, Message, Origin, Role};
+        let call = |id: &str, command: &str| Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: id.to_string(),
+                name: "Bash".to_string(),
+                input: serde_json::json!({ "command": command }),
+            }],
+            is_meta: false,
+            origin: Origin::Task,
+        };
+        let result = |id: &str, text: &str, is_error: bool| Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.to_string(),
+                content: serde_json::json!(text),
+                tool_use_result: None,
+                is_error,
+            }],
+            is_meta: false,
+            origin: Origin::ToolRound,
+        };
+        let messages = vec![
+            call("t1", "cargo test -p jack-core"),
+            result("t1", "test result: ok. 3 passed", false),
+            call("t2", r#"echo "1 passed""#),
+            result("t2", "1 passed", false),
+            call("t3", "cat <<EOF\nall green\nEOF"),
+            result("t3", "all green", false),
+            call("t4", "cargo clippy"),
+            result("t4", "error: unused import", true),
+        ];
+        let lines = printed_lines(&messages);
+        assert!(
+            lines.iter().any(|line| line.contains("3 passed")),
+            "a real run's line is kept: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line == "1 passed"),
+            "an echoed line is the child's own text: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line == "all green"),
+            "a heredoc note is the child's own text: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("unused import")),
+            "a failed call's line is red: {lines:?}"
+        );
+    }
 
     use serde_json::json;
     use std::collections::HashMap;

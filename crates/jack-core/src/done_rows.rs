@@ -300,8 +300,29 @@ fn observation_of<'a>(graph: &'a Graph, id: &str) -> Option<&'a jack_graph::Node
         .next_back()
 }
 
-/// Write the whole report beside the journal so the lead can `Read` it, and return the path.
+/// The result lines the child of `id` printed, off the row's newest observation (#956 (1)).
 ///
+/// Read from the node rather than from its rendered report for the same reason the field exists: a
+/// line standing in the child's prose proves nothing, and the prose here is what `render` quotes.
+#[must_use]
+pub fn child_lines_of(graph: &Graph, id: &str) -> Vec<String> {
+    observation_of(graph, id)
+        .and_then(|node| {
+            node.fields
+                .get(crate::graph_workers::CHILD_LINES_OUTCOME_KEY)
+        })
+        .and_then(serde_json::Value::as_array)
+        .map(|lines| {
+            lines
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Write the whole report beside the journal so the lead can `Read` it, and return the path.
 /// The file is named after the observation node, which the graph guarantees unique per attempt, so a
 /// retried row never overwrites the evidence of the try before it. Best-effort: a read-only journal
 /// directory costs the path line, never the message.

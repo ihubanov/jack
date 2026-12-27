@@ -2335,6 +2335,14 @@ pub fn agent_tool_runner(
                         {
                             run = run.with_writes(writes);
                         }
+                        // #956 (1): and the lines its own successful calls printed, which is the
+                        // only place a row's real output reaches the lead — the report is prose.
+                        let lines = jack_core::graph_workers::child_lines_from_outcome(
+                            output.outcome.as_ref(),
+                        );
+                        if !lines.is_empty() {
+                            run = run.with_child_lines(lines);
+                        }
                         run
                     }
                 }

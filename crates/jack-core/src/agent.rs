@@ -8567,6 +8567,25 @@ impl Agent {
                         if let Some(journal) = self.graph_journal.as_ref() {
                             if let Ok(graph) = journal.replay() {
                                 let done = self.done_reported.lock_ok().take_new(&report);
+                                // #956 (1): each finished row's own printed lines enter the LEAD's
+                                // evidence, one entry per row, before the block is pushed. The pool
+                                // starts the run and the row never touches the lead's `used` list,
+                                // so without this a line the child really printed was invisible to
+                                // both the goal and the claim check. It is not the lead's own
+                                // command: `wrote` stays false, and the entry is matched on its
+                                // child lines alone (`ToolCall::haystack`).
+                                for row in &done {
+                                    let lines = crate::done_rows::child_lines_of(&graph, row);
+                                    if lines.is_empty() {
+                                        continue;
+                                    }
+                                    let position = used.len();
+                                    used.push(
+                                        crate::verify::ToolCall::new("Agent", false, "")
+                                            .with_child_lines(lines)
+                                            .with_effect(position, false),
+                                    );
+                                }
                                 if let Some(message) = crate::done_rows::message(
                                     &graph,
                                     &done,
@@ -10752,10 +10771,24 @@ impl Agent {
                         stall_round_had_long_call = true;
                     }
                     let changed_state = call_changed_state(&name, &input);
+                    // #956 (d): a REFUSAL class means the harness stopped the call before it ran —
+                    // the read budget, a guard, a hook. Nobody asked the file for anything and it did
+                    // not answer, so the failure is no error of the work and must not read as one.
+                    let refused = failure_class
+                        .as_ref()
+                        .is_some_and(|class| crate::reasoning::is_refusal_tag(&class.tag()));
                     used.push(
                         crate::verify::ToolCall::new(name.clone(), call_failed, &out.content)
                             .with_input(&input.to_string())
-                            .with_effect(position, changed_state),
+                            .with_effect(position, changed_state)
+                            .with_refusal(refused)
+                            // #956 (1): a spawn call carries the result lines its CHILD printed, so
+                            // the row's real output can close the lead's goal and claim. Empty for
+                            // every other tool, and only the child's own successful non-print calls
+                            // contribute (see `graph_workers::printed_lines`).
+                            .with_child_lines(crate::graph_workers::child_lines_from_outcome(
+                                out.outcome.as_ref(),
+                            )),
                     );
                     // #886 ask 2: a shell call is the one thing that grows a scratch tree, so this is
                     // where the size is looked at. `check_session` carries its own throttle (a minute)
@@ -19751,6 +19784,7 @@ impl Agent {
                 (false, false, false) => crate::verify::prove_goal_in(criteria, &task, used),
             };
             if !unverified.is_empty() {
+                self.verify_ledger.lock_ok().record_unverified(&unverified);
                 // Not a probability: the criterion is the request's own, and the call it cites is
                 // absent, failed or older than the last write, or the evidence it rests on cannot
                 // close a goal. `0.0` reuses the confident-failure end rather than inventing a
@@ -19887,6 +19921,17 @@ impl Agent {
         // end-state the task named. That is precisely the #600 failure.
         if derived.is_none() {
             if let Some(verdict) = crate::verify::unexercised_end_state(&task, used) {
+                // #956 (e): the same refusal for the same file, at most ONCE per run. A settings file
+                // the run may never satisfy was refused ten times. After the first, the criterion is
+                // let go — with a line in the debug log, so the letting-go is visible and countable,
+                // and the file's own name is what keys it.
+                //
+                // (1) fa48: the latch holds only for a file that EXISTS. A deliverable the task
+                // ordered and that was never written keeps the run's WHOLE refusal budget (#509) —
+                // it is the file the run still has turns to write, and dropping it to a single
+                // refusal would spend the budget that exists to give it those turns. "Not on disk"
+                // is the same refusal every turn on purpose; only the refused-and-on-disk case is
+                // the noise this latch is for.
                 emit(verdict.axis, "block", Some(verdict.score), &verdict.reason);
                 return Some(StopDecision {
                     axis: verdict.axis,
@@ -27007,6 +27052,182 @@ mod tests {
         assert!(
             all.contains("s1 finished"),
             "and the second row's follows it: {all}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A deriver shaped like a real one on this road: it cites, by `id`, the call whose result line
+    /// carries the number it is asked for — and the pool never starts an `Agent` call the lead can
+    /// see, so that call can only be the entry this round pushes.
+    struct PooledRowDeriver {
+        /// What it derived, recorded as it goes. On a CLEAN pass the criterion text never reaches a
+        /// provider request — goals only ride the refusal steering — so the run's own transcript
+        /// cannot show that the deriver cited anything. This is the direct read instead: without it
+        /// a deriver that silently cited nothing would pass this row on an empty goal list.
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl crate::verify::CriteriaDeriver for PooledRowDeriver {
+        fn derive(
+            &self,
+            _request: &str,
+            _task: &crate::verify::TaskStatement,
+            calls: &[crate::verify::ToolCall],
+        ) -> Option<Vec<crate::verify::DerivedCriterion>> {
+            let citing = |line: &str, text: &str| {
+                let call = calls
+                    .iter()
+                    .find(|call| call.child_lines.iter().any(|own| own.contains(line)))?;
+                Some(crate::verify::DerivedCriterion::claiming(
+                    text,
+                    crate::verify::Evidence::Observation {
+                        what: line.to_string(),
+                        id: call.id,
+                        confidence: crate::verify::EvidenceConfidence::Observed,
+                        // The model's own word, so §4's bar refuses it unless the cited call's own
+                        // output lifts it — which is the waiver `check_evidence_for` feeds. A wrong
+                        // answer here is exactly the refusal this row exists to forbid.
+                        source: crate::verify::EvidenceSource::ModelAssertion,
+                        measured: None,
+                    },
+                ))
+            };
+            let derived: Vec<_> = [
+                citing("462", "Job 1's command is run and its output is 462"),
+                citing("663", "Job 2's command is run and its output is 663"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            self.seen
+                .lock()
+                .expect("the recorder is never poisoned")
+                .extend(derived.iter().map(|criterion| criterion.text.clone()));
+            Some(derived)
+        }
+    }
+
+    /// **#956 (1), the deciding row.** The lead starts no `Agent` call on this road — it writes a
+    /// plan and the POOL runs the rows — so no row's result ever reached the lead's `used` list, and
+    /// the lead could answer with the numbers it had just been told and still be refused.
+    ///
+    /// Two rows finish with `462` and `663` in their own output; the deriver cites those two entries;
+    /// the lead answers "`462` and `663`". The turn has to END, with neither §4's "its source is the
+    /// model's own" nor axis A ("the task names this output artifact") refusing it — and the axis-F
+    /// error scan must not fire either, because a pooled entry carries only successful output.
+    ///
+    /// The criterion texts are asserted to have reached a request, so a deriver that silently cited
+    /// nothing cannot make this pass by judging a shorter list.
+    #[tokio::test]
+    async fn a_pooled_rows_own_output_closes_a_goal_on_the_leads_side() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("pooled-evidence");
+        // A second row, so both numbers come from a row rather than one row and the lead.
+        open_row(&journal, "s1", "job 2");
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            |id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
+                if id == "s0" {
+                    crate::graph_workers::SubtaskRun::done("job 1 ran, 462 lines", 5)
+                        .with_child_lines(vec!["462".into(), "wrote counts.txt".into()])
+                } else {
+                    crate::graph_workers::SubtaskRun::done("job 2 ran, 663 lines", 5)
+                        .with_child_lines(vec!["663".into()])
+                }
+            },
+        );
+        let derived_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        // Many copies: a refusal buys another round, and a dry script would report a transport
+        // budget instead of the refusal it is the point of the row to measure.
+        let mut stub = StubProvider::new(Quirks::VANILLA).with_script(probe_tool_round());
+        for _ in 0..20 {
+            stub = stub.with_script(end_turn_script("`462` and `663`"));
+        }
+        let provider = SharedStub::new(stub);
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                verify: crate::verify::VerificationSettings {
+                    gate: true,
+                    done_check: true,
+                    ..crate::verify::VerificationSettings::default()
+                },
+                // A wrong refusal buys extra rounds; the count is not the assertion, the steering
+                // text is, so the cap stays open as in the other stop-check rows.
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, &claims_dir)
+        .with_criteria_deriver(Some(Arc::new(PooledRowDeriver {
+            seen: derived_seen.clone(),
+        }) as Arc<dyn crate::verify::CriteriaDeriver>));
+
+        let run = agent
+            .run_with(
+                vec![user_msg(
+                    "run job 1 and job 2, write the counts to counts.txt",
+                )],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+
+        let all: String = provider
+            .requests()
+            .iter()
+            .flat_map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .map(message_text)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Asserted after the text is collected: a refusal names its bar in the steering, where a bare
+        // BudgetExhausted names nothing.
+        assert_eq!(run.outcome, TurnOutcome::EndTurn, "steering: {all}");
+        // Both criteria were really derived AND cited: the deriver found an entry carrying each
+        // number. Read off the deriver, not off the transcript — on a clean pass the goal text rides
+        // no request, so `all` shows nothing here.
+        let derived = derived_seen.lock().expect("recorder");
+        assert_eq!(
+            derived.len(),
+            2,
+            "both goals were derived, seen: {derived:?}"
+        );
+        assert!(
+            derived
+                .iter()
+                .any(|text| text.contains("its output is 462")),
+            "the first goal cited the row that printed 462: {derived:?}"
+        );
+        assert!(
+            derived
+                .iter()
+                .any(|text| text.contains("its output is 663")),
+            "the second cited the row that printed 663: {derived:?}"
+        );
+        // Axis F: the error scan over the entry itself — its `excerpt` is empty, so a failure marker
+        // can only come from treating the empty excerpt as a result.
+        assert!(
+            !all.contains("a tool result in this run was an ERROR"),
+            "no axis-F refusal: {all}"
+        );
+        // Axis A, and §4's bar in the same sentence form.
+        assert!(
+            !all.contains("the task names this output artifact"),
+            "no axis-A refusal: {all}"
+        );
+        assert!(
+            !all.contains("its source is the model's own"),
+            "the row's own output lifted the model-assertion bar: {all}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
