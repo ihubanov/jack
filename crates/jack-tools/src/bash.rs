@@ -1330,10 +1330,12 @@ impl Tool for Bash {
         if let Some(guard) = effect_guard {
             let backup = crate::effect_check::backup_dir(&ctx.call_id);
             if let Some(report) = guard.finish(command, &backup, true) {
-                if let Some(sink) = ctx.output.as_ref() {
-                    for line in &report.operator {
-                        sink(&format!("note: {line}\n"));
-                    }
+                // #961 point 4: `ctx.output` is the card's LIVE sink only — the line vanished with
+                // the card and the debug log had nothing, so an operator whose file had just been
+                // rewritten learned it only if the model happened to mention it. `diag::emit`
+                // writes the debug record and lands the line as its own `-!-` row, which stays.
+                for line in &report.operator {
+                    jack_provider::diag::emit(line);
                 }
                 let note = report.model.concat();
                 outcome = match outcome {
@@ -2172,6 +2174,9 @@ fn spawn_background(
             if let Some(report) = guard.finish(&job_command, &backup, true) {
                 let mut head = String::new();
                 for line in &report.operator {
+                    // #961 point 4: a job's report is a live surface too, so the lasting row (and
+                    // the debug record) is written here exactly as on the foreground path.
+                    jack_provider::diag::emit(line);
                     head.push_str(&format!("note: {line}\n"));
                 }
                 head.push_str(&report.model.concat());

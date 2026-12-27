@@ -374,9 +374,10 @@ pub const MAX_OWN_WRITES: usize = 256;
 /// writes is a policy path: every elided tool result spills a NEW `narrow-<sess>-<serial>.txt` under
 /// the config home, one more key per result for the life of the process, each holding that result's
 /// full capped body. Recording those made the map grow without bound and be deep-cloned around every
-/// shell call. What can be watched is the four settings files, the two MCP configs, the trust record,
-/// and the immediate children of the policy directories — so a path is worth recording when its own
-/// NAME is one of those files or an ancestor IS one of those directories.
+/// shell call — and, until #961, one entry per spilled result could evict the entry for a watched
+/// file. What can be watched is the four settings files, the two MCP configs, the trust record, and
+/// the immediate children of the policy directories — so a path is worth recording when its own
+/// NAME is one of those files, or its PARENT is one of those directories.
 ///
 /// A name test, not a resolved comparison: the writer runs before the parents are known to exist and
 /// has to stay cheap. Recording a path that turns out unwatched costs one entry; missing one that can
@@ -398,9 +399,15 @@ fn can_be_watched(path: &Path) -> bool {
     {
         return true;
     }
-    path.ancestors()
-        .filter_map(|ancestor| ancestor.file_name().and_then(|name| name.to_str()))
-        .any(|name| POLICY_DIRS.contains(&name))
+    // The PARENT only, and no ancestor at all (#961 point 1). The watch side lists each policy
+    // directory one level deep and never walks it, so a file twenty levels inside an installed
+    // plugin was recorded here while nothing ever looked for it — and each one took a slot from
+    // [`MAX_OWN_WRITES`], so a big plugin install could push out the entry for `settings.json` and
+    // the operator's own later write came back reported as foreign. Same rule on both sides now.
+    path.parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| POLICY_DIRS.contains(&name))
 }
 
 /// What Jack last did to one of its own policy paths.

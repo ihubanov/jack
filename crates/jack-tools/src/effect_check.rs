@@ -483,11 +483,19 @@ fn shorten(command: &str) -> String {
 pub(crate) fn keep_old(dir: &Path, index: usize, change: &Change) -> Option<PathBuf> {
     let old = change.old.as_ref()?;
     make_private_dir(dir).ok()?;
-    let name = change
+    // The base name carries a digest of the FULL path (#961 nit), not just the file name: two
+    // watched files can share a basename (the user and the project `settings.json`), and pooling
+    // them made each prune the other's copies. The digest is what `prune_copies` matches on, so
+    // every distinct path keeps its own pool.
+    let base = change
         .path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_string());
+    let name = format!(
+        "{:012x}-{base}",
+        content_digest(change.path.as_os_str().as_encoded_bytes())
+    );
     // The name orders by itself and cannot collide: the bare index restarted with every call, so a
     // second change overwrote the first copy — the ORIGINAL, the one an operator actually wants.
     let stamp = std::time::SystemTime::now()
@@ -529,19 +537,19 @@ fn private_create(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// Drop copies of `name` past [`COPIES_PER_FILE`], never the oldest — which sorts first.
+///
+/// A copy is `<stamp:013>-<seq:06>-<name>`, so the name is matched at an EXACT offset instead of by
+/// `ends_with` (#961 nit): two watched files sharing a basename (the user and the project
+/// `settings.json`) shared one pool of [`COPIES_PER_FILE`] and pruned each other's copies, and a
+/// plugin child called `x-settings.json` matched the `-settings.json` suffix as well.
 fn prune_copies(dir: &Path, name: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let suffix = format!("-{name}");
     let mut mine: Vec<PathBuf> = entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .map(|n| n.to_string_lossy().ends_with(&suffix))
-                .unwrap_or(false)
-        })
+        .filter(|path| copy_name_is(path, name))
         .collect();
     if mine.len() <= COPIES_PER_FILE {
         return;
@@ -552,6 +560,23 @@ fn prune_copies(dir: &Path, name: &str) {
     for path in mine.iter().skip(1).take(excess) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Whether `path` is a copy of `name`, i.e. `<stamp:013>-<seq:06>-<name>` exactly. The stamp and the
+/// sequence always have their fixed width, so the name sits at a known offset — a suffix test cannot
+/// tell `settings.json` from `x-settings.json`.
+///
+/// The cut is by BYTE offset through `get`, not by `[PREFIX..]`: a file name in the folder carrying a
+/// multi-byte character across byte 21 would otherwise panic, since a `str` index must land on a char
+/// boundary (#961 review). `get` yields `None` there, which reads as "not one of mine" — the file is
+/// left alone rather than removed under the wrong name.
+fn copy_name_is(path: &Path, name: &str) -> bool {
+    const PREFIX: usize = 13 + 1 + 6 + 1;
+    let Some(file) = path.file_name() else {
+        return false;
+    };
+    let file = file.to_string_lossy();
+    file.get(PREFIX..) == Some(name)
 }
 
 #[cfg(test)]
@@ -1436,5 +1461,114 @@ mod tests {
             "the name is escaped: {:?}",
             report.model
         );
+    }
+
+    /// #961 point 1: an installed plugin is a TREE, and the watch set lists policy directories one
+    /// level deep. Recording every depth put a 300-file install far over [`jack_config::MAX_OWN_WRITES`]
+    /// and the oldest entry — the operator's `settings.json` — was evicted, so their own next write
+    /// came back reported as a foreign change.
+    #[test]
+    fn a_deep_plugin_install_does_not_push_out_the_settings_entry() {
+        let f = fx();
+        let settings = f.cfg.join("settings.json");
+        jack_config::note_own_write(&settings, None, b"ORIGINAL\n");
+        let deep = f.cfg.join("plugins/inst/0/1/2/3");
+        std::fs::create_dir_all(&deep).unwrap();
+        for serial in 0..300 {
+            let file = deep.join(format!("f{serial}.json"));
+            jack_config::note_own_write(&file, None, b"{}\n");
+        }
+        let held = jack_config::own_writes();
+        assert!(
+            held.contains_key(&settings),
+            "the settings entry was pushed out by an install"
+        );
+        assert!(
+            !held
+                .keys()
+                .any(|p| p.to_string_lossy().contains("/0/1/2/3/")),
+            "a file four levels down was recorded: {:?}",
+            held.keys()
+                .filter(|p| p.to_string_lossy().contains("plugins"))
+                .take(3)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The other half of that row: bounding still WORKS. Immediate children of a policy directory
+    /// are watchable, so the store must stop at [`jack_config::MAX_OWN_WRITES`] and drop the oldest
+    /// rather than grow with the session.
+    #[test]
+    fn the_recorder_stops_at_the_limit() {
+        let f = fx();
+        std::fs::create_dir_all(f.cfg.join("plugins")).unwrap();
+        for serial in 0..(jack_config::MAX_OWN_WRITES + 20) {
+            let file = f.cfg.join(format!("plugins/p{serial}.json"));
+            jack_config::note_own_write(&file, None, b"{}\n");
+        }
+        assert!(
+            jack_config::own_writes().len() <= jack_config::MAX_OWN_WRITES,
+            "the store grew past its bound"
+        );
+    }
+
+    /// #961 point 2: the trust record is on the recorder's name list, so Jack's own `/trust` write
+    /// was marked — but nothing watched the path, so the mark was never read and the operator's
+    /// grant was reported as a foreign change.
+    #[test]
+    fn the_trust_record_is_watched_so_jacks_own_write_is_silent() {
+        let f = fx();
+        let record = f.cfg.join(jack_config::TRUST_RECORD_NAME);
+        std::fs::write(&record, "{\"workspaces\":[]}").unwrap();
+        let g = f.guard();
+        std::fs::write(&record, "{\"workspaces\":[\"/p\"]}").unwrap();
+        jack_config::note_own_write(
+            &record,
+            Some(b"{\"workspaces\":[]}"),
+            b"{\"workspaces\":[\"/p\"]}",
+        );
+        assert!(
+            g.finish("/trust", &f.backup, true).is_none(),
+            "the operator's own grant was reported"
+        );
+    }
+
+    /// #961 nit: copies are pooled per PATH. Two watched files sharing a basename shared one pool
+    /// and pruned each other, and a plugin child ending in `-settings.json` matched the suffix.
+    #[test]
+    fn copies_are_matched_by_exact_name_not_by_suffix() {
+        let f = fx();
+        std::fs::create_dir_all(&f.backup).unwrap();
+        let exact = f
+            .backup
+            .join("0000000000001-000000-deadbeef1234-settings.json");
+        let longer = f
+            .backup
+            .join("0000000000002-000000-deadbeef1234-x-settings.json");
+        std::fs::write(&exact, "a").unwrap();
+        std::fs::write(&longer, "b").unwrap();
+        assert!(copy_name_is(&exact, "deadbeef1234-settings.json"));
+        assert!(!copy_name_is(&longer, "deadbeef1234-settings.json"));
+        assert!(copy_name_is(&longer, "deadbeef1234-x-settings.json"));
+    }
+
+    /// #961 review: the offset is a BYTE count, and `é` straddles byte 21 of this name — so a
+    /// `[PREFIX..]` slice lands mid-character and panics. `get` answers `None` instead: the row must
+    /// not panic, and the file must be left alone rather than removed under a name it does not have.
+    #[test]
+    fn a_multibyte_name_at_the_offset_neither_panics_nor_matches() {
+        let f = fx();
+        std::fs::create_dir_all(&f.backup).unwrap();
+        // 13 stamp + `-` + 5 sequence bytes, then `é` (two bytes) across the offset.
+        let straddling = f.backup.join("0000000000001-00000é-x.json");
+        std::fs::write(&straddling, "a").unwrap();
+        assert!(
+            !copy_name_is(&straddling, "deadbeef1234-x.json"),
+            "byte 21 is inside `é`, so this name cannot be matched at that offset"
+        );
+        // A multibyte character AFTER the offset is matched normally, as any other name is.
+        let clear = f.backup.join("0000000000001-000000-é-x.json");
+        std::fs::write(&clear, "b").unwrap();
+        assert!(copy_name_is(&clear, "é-x.json"));
     }
 }

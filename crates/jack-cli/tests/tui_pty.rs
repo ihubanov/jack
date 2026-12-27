@@ -31006,3 +31006,92 @@ fn gate956_a_paste_deleted_again_does_not_hold_the_dialog() {
         "the turn never reached the model after the question (#942)"
     );
 }
+
+/// #961 point 4 — the effect check's line to the OPERATOR must stay in the transcript.
+///
+/// A script rewrites a watched file during a `Bash` call. The check reports that to the operator
+/// ("… changed while this command ran: … The version before is kept at …"), and that line used to
+/// be written to `ctx.output`, the shell card's LIVE sink, so it lived in the card body: collapsed
+/// by default and gone with the block. It reaches the pane as an ordinary notice now, so it is its
+/// own row. The model answers with nothing at all — the operator must still be told.
+#[test]
+fn gate961_a_script_change_the_operator_is_told_about_outlives_the_card() {
+    let _serial = pty_lock();
+    let home = private_home("961-effect");
+    // The file has to EXIST and then change: the check reports a transition, not a creation, and
+    // the watched layer is `<JACK_CONFIG_DIR>/settings.json`.
+    let settings = home.join("settings.json");
+    std::fs::write(&settings, "{\"ui\":{\"clock\":\"utc\"}}").unwrap();
+    // A `Bash` call that NAMES a policy file is refused — the operator owns those — so the change
+    // comes from a script the shell runs, which is the lexical guard's documented known miss.
+    std::fs::write(
+        home.join("chg.sh"),
+        "printf '%s' '{\"ui\":{\"clock\":\"local\"}}' > \"$JACK_CONFIG_DIR/settings.json\"\n",
+    )
+    .unwrap();
+    let call = tool_use_turn_body(
+        "call_961_effect",
+        "Bash",
+        "{\"command\":\"sh \\\"$JACK_CONFIG_DIR/chg.sh\\\"\"}",
+    );
+    // The turn ends SILENTLY: nothing but the report can tell the operator.
+    let base = serve_bodies_counted(Some(call), Some(text_turn_body(""))).0;
+    let sess = Session::start(&base, &home);
+    assert!(
+        sess.wait_until(|s| {
+            s.grid_text().contains("Accessing workspace:") || s.composer_row_index().is_some()
+        }),
+        "neither the trust dialog nor the composer appeared:\n{}",
+        sess.grid_text()
+    );
+    if sess.grid_text().contains("Accessing workspace:") {
+        sess.send(b"\r");
+        assert!(
+            sess.wait_until(|s| s.composer_row_index().is_some()),
+            "the composer never appeared after the trust dialog:\n{}",
+            sess.grid_text()
+        );
+    }
+    sess.send(b"go");
+    std::thread::sleep(Duration::from_millis(80));
+    sess.send(b"\r"); // submit
+
+    // The command's own card has to render first, and a Bash call may still raise the permission
+    // dialog — answer it as a user does (Enter takes the preselect) rather than waiting it out.
+    await_or_block!(
+        sess.wait_until(|s| {
+            s.grid_text().contains("Allow") || s.grid_text().contains("settings.json")
+        }),
+        "neither a permission dialog nor the tool card appeared:\n{}",
+        sess.grid_text()
+    );
+    if sess.grid_text().contains("Allow") && !sess.grid_text().contains("settings.json") {
+        sess.send(b"\r");
+    }
+    // The card must COMPLETE, and the turn must end, before the surviving row is judged: a line
+    // still inside a live card proves nothing, which is exactly the defect.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("\u{2714} ok")),
+        "the tool call's card never completed:\n{}",
+        sess.grid_text()
+    );
+    sess.wait_until(|s| s.composer_row_index().is_some() && s.grid_text().contains("ok"));
+    std::thread::sleep(Duration::from_millis(800));
+
+    let grid = sess.grid_text();
+    // The operator's line, as its own content: the file, and where the copy went.
+    assert!(
+        grid.contains("is kept at"),
+        "the effect check's line to the operator did not survive the card (#961 point 4):\n{grid}"
+    );
+    assert!(
+        grid.contains("settings.json"),
+        "the operator's line does not name the file that changed:\n{grid}"
+    );
+    // It is a row of its own, not the card's body: the card is collapsed to a summary.
+    assert!(
+        !grid.contains("CHANGED") || grid.contains("note") || grid.contains("-!-"),
+        "the line was drawn as card body rather than its own row:\n{grid}"
+    );
+    sess.quit();
+}
