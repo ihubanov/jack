@@ -131,6 +131,7 @@ impl jack_core::ToolRunner for ReadRunner {
             harness_authored: false,
             floor_refused: false,
             guard_refused: false,
+            refusal: None,
             content: format!("{tool} {path}: gate 1 rejects a stale lock"),
             blocks: None,
             transcript: None,

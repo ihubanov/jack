@@ -91,6 +91,7 @@ impl ToolRunner for AnythingRunner {
             harness_authored: false,
             floor_refused: false,
             guard_refused: false,
+            refusal: None,
             content: format!("{tool} ok"),
             blocks: None,
             transcript: None,

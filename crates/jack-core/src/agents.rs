@@ -3545,6 +3545,7 @@ impl SpawnedAgents {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: format!(
                         "{name} is already continuing a message; wait for its reply before \
                          sending another"
@@ -3640,6 +3641,7 @@ impl SpawnedAgents {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: crate::promotion::detached_continuation_text(name, budget),
                     blocks: None,
                     transcript: None,
@@ -3673,6 +3675,7 @@ impl SpawnedAgents {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: reply,
                     blocks: None,
                     transcript: None,
@@ -3688,6 +3691,7 @@ impl SpawnedAgents {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: subagent_error(&err),
                     blocks: None,
                     transcript: None,
@@ -4134,6 +4138,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -4169,6 +4174,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -4185,6 +4191,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: refusal,
                 blocks: None,
                 transcript: None,
@@ -4420,6 +4427,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                             harness_authored: false,
                             floor_refused: false,
                             guard_refused: false,
+                            refusal: None,
                             content: text,
                             blocks: None,
                             transcript: None,
@@ -4457,6 +4465,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                         harness_authored: false,
                         floor_refused: false,
                         guard_refused: false,
+                        refusal: None,
                         content: crate::promotion::promoted_text(
                             &agent_id,
                             &spec.description,
@@ -4594,6 +4603,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content,
                     blocks: None,
                     transcript: None,
@@ -4632,6 +4642,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: text,
                     blocks: None,
                     transcript: None,
@@ -4682,6 +4693,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: "run_in_background subagents are not yet supported (no background \
                           dispatcher is configured)"
                     .into(),
@@ -4737,6 +4749,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: format!(
                     "The background subagent (\"{}\") did NOT start: {err}. \
                      No child is running and no report will arrive for it — do not describe it as \
@@ -4755,6 +4768,7 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
             harness_authored: false,
             floor_refused: false,
             guard_refused: false,
+            refusal: None,
             content: format!(
                 "{} {} (\"{}\"). It runs while you continue; its report \
                  will arrive as a teammate notification, attributed to this spawn.",
@@ -4816,6 +4830,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content:
                         "Not started: the operator stopped the helpers with ctrl+k and no newer \
                          message has been read yet. Say what you would send, and end the turn — a \
@@ -4835,6 +4850,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
                         harness_authored: false,
                         floor_refused: false,
                         guard_refused: false,
+                        refusal: None,
                         content: notice,
                         blocks: None,
                         transcript: None,
@@ -4847,6 +4863,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: format!("invalid Agent tool input: {err}"),
                     blocks: None,
                     transcript: None,
@@ -4863,6 +4880,7 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: format!("no tool runner configured; cannot run `{tool}`"),
                 blocks: None,
                 transcript: None,
@@ -6015,6 +6033,7 @@ mod tests {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: "spawned".into(),
                 blocks: None,
                 transcript: None,
@@ -7939,6 +7958,7 @@ mod tests {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: "wrote".into(),
                 blocks: None,
                 transcript: None,
@@ -9011,6 +9031,7 @@ mod tests {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: "command finished".into(),
                 blocks: None,
                 transcript: None,
@@ -9114,6 +9135,7 @@ mod tests {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: "probed".into(),
                     blocks: None,
                     transcript: None,
@@ -9187,6 +9209,7 @@ mod tests {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: "probed".into(),
                     blocks: None,
                     transcript: None,
@@ -12973,6 +12996,7 @@ mod report_313_tests {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: "spawned".into(),
                 blocks: None,
                 transcript: None,

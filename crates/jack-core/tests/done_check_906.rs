@@ -254,6 +254,7 @@ fn ok(content: &str) -> ToolOutput {
         harness_authored: false,
         floor_refused: false,
         guard_refused: false,
+        refusal: None,
         content: content.into(),
         blocks: None,
         transcript: None,

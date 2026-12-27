@@ -184,6 +184,7 @@ impl ToolRunner for StopWorkerRunner {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: format!("no tool runner configured; cannot run `{tool}`"),
                     blocks: None,
                     transcript: None,
@@ -201,6 +202,7 @@ impl ToolRunner for StopWorkerRunner {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: format!(
                     "stopped worker `{id}` (matched `{}`); every other worker is still running",
                     who.trim()
@@ -214,6 +216,7 @@ impl ToolRunner for StopWorkerRunner {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: format!(
                     "no single running worker matches `{}`: nothing was stopped (the name is \
                      unknown, already finished, or matches more than one worker — pass a more \
@@ -343,6 +346,7 @@ fn task_tool_output(content: String, is_error: bool) -> ToolOutput {
         harness_authored: false,
         floor_refused: false,
         guard_refused: false,
+        refusal: None,
         content,
         blocks: None,
         transcript: None,

@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::file_history::SessionHistory;
 use crate::ledger::{self, CreatedPaths, ReadLedger};
-use crate::{Outcome, Tool, ToolContext};
+use crate::{Outcome, RefusalKind, Tool, ToolContext};
 
 const NOT_READ: &str =
     "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
@@ -141,7 +141,13 @@ impl Tool for Write {
         if existed && !ledger::has(&self.ledger, &path) {
             crate::edit::refuse_not_read(&self.ledger, &path);
             if crate::edit::read_would_refuse_scope(ctx, &self.created, &path) {
-                return Outcome::harness_error(crate::edit::OUT_OF_SCOPE);
+                // #978: the class is TYPED, exactly as `Edit` types it (:698). Reading it out of
+                // the `OUT_OF_SCOPE` prose works only while that prose is harness-authored, and it
+                // leaves the two tools whose comment says they must not drift actually drifting.
+                return Outcome::harness_refusal(
+                    crate::edit::OUT_OF_SCOPE,
+                    RefusalKind::OutOfScope,
+                );
             }
             return Outcome::harness_error(NOT_READ);
         }
@@ -519,10 +525,15 @@ mod tests {
                 &scoped,
             )
             .await;
-        match out {
-            Outcome::Error { message, .. } => assert_eq!(message, crate::edit::OUT_OF_SCOPE),
-            other => panic!("expected the out-of-scope refusal, got {other:?}"),
-        }
+        let Outcome::Error { ref message, .. } = out else {
+            panic!("expected the out-of-scope refusal, got {out:?}");
+        };
+        assert_eq!(message, crate::edit::OUT_OF_SCOPE);
+        // #978 point 3: the class is TYPED here too, exactly as `Edit` types it
+        // (`an_out_of_scope_refusal_still_shows_no_content`) — the two tools the comment below says
+        // must not drift. Matching only the prose leaves this row green over `harness_error`, which
+        // is how the drift went unnoticed.
+        assert_eq!(out.refusal(), Some(RefusalKind::OutOfScope), "{out:?}");
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep\n"); // untouched
     }
 

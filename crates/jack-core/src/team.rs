@@ -694,6 +694,7 @@ impl ToolRunner for SendMessageRunner {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: format!("no tool runner configured; cannot run `{tool}`"),
                     blocks: None,
                     transcript: None,
@@ -709,6 +710,7 @@ impl ToolRunner for SendMessageRunner {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: "SendMessage requires a `to` address".into(),
                     blocks: None,
                     transcript: None,
@@ -731,6 +733,7 @@ impl ToolRunner for SendMessageRunner {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: "SendMessage requires a `message`".into(),
                     blocks: None,
                     transcript: None,
@@ -806,6 +809,7 @@ impl ToolRunner for ChildMessageRunner {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: "SendMessage requires a `to` address".into(),
                 blocks: None,
                 transcript: None,
@@ -821,6 +825,7 @@ impl ToolRunner for ChildMessageRunner {
                     harness_authored: false,
                     floor_refused: false,
                     guard_refused: false,
+                    refusal: None,
                     content: "SendMessage requires a `message`".into(),
                     blocks: None,
                     transcript: None,
@@ -834,6 +839,7 @@ impl ToolRunner for ChildMessageRunner {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: format!(
                     "a subagent cannot message `{to}` — a spawned child reports only to its lead \
                      (`{LEAD_ADDRESS}`)"
@@ -849,6 +855,7 @@ impl ToolRunner for ChildMessageRunner {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: format!(
                     "a subagent cannot message `{name}` — a spawned child reports only to its lead \
                      (`{LEAD_ADDRESS}`)"
@@ -873,6 +880,7 @@ impl ToolRunner for ChildMessageRunner {
             harness_authored: false,
             floor_refused: false,
             guard_refused: false,
+            refusal: None,
             content: format!("message delivered to {name}"),
             blocks: None,
             transcript: None,
@@ -985,6 +993,7 @@ impl TeammateBus {
                         harness_authored: false,
                         floor_refused: false,
                         guard_refused: false,
+                        refusal: None,
                         content: json!({
                             "success": true,
                             "message": format!("Message sent to {name}'s inbox"),
@@ -1005,6 +1014,7 @@ impl TeammateBus {
                         harness_authored: false,
                         floor_refused: false,
                         guard_refused: false,
+                        refusal: None,
                         content: format!("failed to write {name}'s inbox: {err}"),
                         blocks: None,
                         transcript: None,
@@ -1017,6 +1027,7 @@ impl TeammateBus {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: "broadcast is not implemented".into(),
                 blocks: None,
                 transcript: None,
@@ -1039,6 +1050,7 @@ impl TeammateBus {
                             harness_authored: false,
                             floor_refused: false,
                             guard_refused: false,
+                            refusal: None,
                             content: json!({
                                 "success": false,
                                 "egress": "denied",
@@ -1078,6 +1090,7 @@ impl TeammateBus {
                             harness_authored: false,
                             floor_refused: false,
                             guard_refused: false,
+                            refusal: None,
                             content: json!({
                                 "success": false,
                                 "refused": "pure-acknowledgement",
@@ -1107,6 +1120,7 @@ impl TeammateBus {
                         transcript: None,
                         is_error: true,
                         outcome: None,
+        refusal: None,
                     },
                     Some(transport) => match transport.deliver_tracked(&path, message) {
                         // The observed sender-side success result for a `uds:` target
@@ -1134,6 +1148,7 @@ impl TeammateBus {
                             transcript: None,
                             is_error: false,
                             outcome: None,
+        refusal: None,
                         },
                         Ok(DeliveryReceipt::Delivered) => ToolOutput {
                             harness_authored: false,
@@ -1148,6 +1163,7 @@ impl TeammateBus {
                             transcript: None,
                             is_error: false,
                             outcome: None,
+        refusal: None,
                         },
                         // #749: the frame was WRITTEN and the peer never acknowledged it. Not a
                         // failure to send (the bytes reached the socket) and not a delivery either,
@@ -1172,6 +1188,7 @@ impl TeammateBus {
                             transcript: None,
                             is_error: false,
                             outcome: None,
+        refusal: None,
                         },
                         Ok(DeliveryReceipt::Closed) => ToolOutput {
                             harness_authored: false,
@@ -1189,6 +1206,7 @@ impl TeammateBus {
                             transcript: None,
                             is_error: false,
                             outcome: None,
+        refusal: None,
                         },
                         Err(err) => ToolOutput {
                             harness_authored: false,
@@ -1198,6 +1216,7 @@ impl TeammateBus {
                             transcript: None,
                             is_error: true,
                             outcome: None,
+        refusal: None,
                         },
                     },
                 };
@@ -1224,6 +1243,7 @@ impl TeammateBus {
                             harness_authored: false,
                             floor_refused: false,
                             guard_refused: false,
+                            refusal: None,
                             content: value.to_string(),
                             blocks: None,
                             transcript: None,
@@ -1237,6 +1257,7 @@ impl TeammateBus {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: format!("bridge routing is handled by the peer transport: {id}"),
                 blocks: None,
                 transcript: None,
@@ -2085,6 +2106,7 @@ mod tests {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: format!("inner:{tool}"),
                 blocks: None,
                 transcript: None,

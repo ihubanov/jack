@@ -203,13 +203,40 @@ pub const TAG_GUARD_REFUSED: &str = "guard-refused";
 /// `harness_authored`, so a genuine file-tool refusal keeps its class while a `Bash` body echoing
 /// the same sentence mints `other`.
 #[must_use]
-pub fn classify_result(message: &str, harness_authored: bool) -> FailureClass {
+pub fn classify_result(
+    message: &str,
+    harness_authored: bool,
+    refusal: Option<jack_tools::RefusalKind>,
+) -> FailureClass {
+    // #978: a file tool's TYPED refusal wins over everything the text could say. #976 made the
+    // showing refusals ordinary errors (their block carries a stranger's file text), so the
+    // authorship flag can no longer be the thing that types them — this is the typed half of the
+    // pair, set by the producer beside the flag. Read, never inferred.
+    if let Some(kind) = refusal {
+        return class_of_refusal(kind);
+    }
     if harness_authored {
         return classify(message);
     }
     file_tool_class(message, false)
         .or_else(|| tool_runtime_class(message))
         .unwrap_or(FailureClass::Other)
+}
+
+/// The class a typed [`jack_tools::RefusalKind`] stands for (#978).
+///
+/// A total mapping on purpose: a new kind cannot be added on the tools side and silently classify
+/// `other` here, which is the exact drift that would lose the recovery steer.
+#[must_use]
+pub fn class_of_refusal(kind: jack_tools::RefusalKind) -> FailureClass {
+    match kind {
+        jack_tools::RefusalKind::NotRead => FailureClass::FileNotRead,
+        jack_tools::RefusalKind::OutOfScope => FailureClass::FileOutOfScope,
+        jack_tools::RefusalKind::Stale => FailureClass::FileStale,
+        jack_tools::RefusalKind::NoMatch | jack_tools::RefusalKind::NotUnique => {
+            FailureClass::EditNoMatch
+        }
+    }
 }
 
 /// The refusal sentences that only the harness itself writes, and only when it stamped the result

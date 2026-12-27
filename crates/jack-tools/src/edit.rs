@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 
 use crate::file_history::SessionHistory;
 use crate::ledger::{self, CreatedPaths, Entry, License, ReadLedger};
-use crate::{Outcome, Tool, ToolContext};
+use crate::{Outcome, RefusalKind, Tool, ToolContext};
 
 const NOT_READ: &str =
     "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>";
@@ -266,6 +266,301 @@ pub(crate) fn refuse_stale(path: &std::path::Path) {
     jack_provider::debug::log(&line);
 }
 
+/// How many lines either side of the place a refusal shows (#976).
+const SHOWN_CONTEXT: usize = 20;
+/// Character bound on a shown block, so a minified file cannot flood the result.
+const SHOWN_MAX_CHARS: usize = 4_000;
+/// How many hit lines are listed when the string is not unique.
+const SHOWN_HITS: usize = 10;
+
+/// The 1-based line each occurrence of `needle` starts on.
+fn hit_lines(content: &str, needle: &str) -> Vec<usize> {
+    content
+        .match_indices(needle)
+        .map(|(index, _)| content[..index].matches('\n').count() + 1)
+        .collect()
+}
+
+/// The share of the needle a line must agree with before it counts as "close" (#978 point 3).
+const NEAR_BAR_PERCENT: usize = 60;
+
+/// How far two lines agree: the run they share at the start plus the run they share at the end.
+///
+/// A needle is usually one line with a word changed, so a shared prefix/suffix is the signal. The
+/// two runs are capped so an identical pair does not score double, and LEADING WHITESPACE is
+/// stripped first — re-indentation is not evidence about the place, and counting it made a single
+/// shared `}` at the end reach the bar on a line that had nothing else in common.
+fn line_agreement(line: &str, needle: &str) -> usize {
+    let needle = needle.trim_start();
+    let prefix = line
+        .trim_start()
+        .chars()
+        .zip(needle.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let room = needle.chars().count().saturating_sub(prefix);
+    prefix
+        + line
+            .trim_start()
+            .chars()
+            .rev()
+            .zip(needle.chars().rev())
+            .take_while(|(a, b)| a == b)
+            .count()
+            .min(room)
+}
+
+/// The line `needle` most nearly spells, comparing LINE BY LINE with no model (#976 case 2).
+///
+/// `None` (the caller then falls back to the size and the hint to search) unless one line is
+/// clearly the place. #978 point 3: a score above zero used to be enough, so one common character
+/// counted as "close" and the block landed on an unrelated line. A place now needs
+/// [`NEAR_BAR_PERCENT`] of the needle's own first NON-EMPTY line to agree, and it must be the only
+/// line that good — a tie is two places, and picking one of them is a guess.
+fn nearest_line(lines: &[&str], needle: &str) -> Option<usize> {
+    let needle = needle.lines().find(|line| !line.trim().is_empty())?;
+    let bar = (needle.trim_start().chars().count() * NEAR_BAR_PERCENT).div_ceil(100);
+    let (mut best, mut best_score, mut tied) = (None, 0usize, false);
+    for (index, line) in lines.iter().enumerate() {
+        let score = line_agreement(line, needle);
+        if score > best_score {
+            best = Some(index + 1);
+            best_score = score;
+            tied = false;
+        } else if score == best_score && score > 0 {
+            tied = true;
+        }
+    }
+    // #978 point 5: not `then_some(best?)`. That form unwraps eagerly, so the answer quietly depends
+    // on `best` being a `Some` whenever the score clears the bar. This form cannot unwrap at all.
+    if best_score >= bar && !tied {
+        best
+    } else {
+        None
+    }
+}
+
+/// What the refusal shows instead of sending the model away empty-handed (#976).
+///
+/// Returns the block and the 1-based line range that was shown, which the caller records as a read
+/// — so the part shown IS read in the same sense a `Read` of it would be, and the very same call
+/// can be sent again. A range of `0..=0` is the answer to a string that is not unique or occurs
+/// nowhere: there the caller records no window, only the file.
+fn place_block(content: &str, old_string: &str) -> (String, usize, usize) {
+    let lines: Vec<&str> = content.split('\n').collect();
+    let hits = hit_lines(content, old_string);
+    if hits.len() > 1 {
+        let listed = hits
+            .iter()
+            .take(SHOWN_HITS)
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = match hits.len().checked_sub(SHOWN_HITS) {
+            Some(rest) if rest > 0 => format!(" (and {rest} more)"),
+            _ => String::new(),
+        };
+        return (
+            format!(
+                "Nothing was changed yet. The string occurs {} times, at lines {listed}{more} — \
+                 give more context to name one of them, or set `replace_all: true`.\n",
+                hits.len()
+            ),
+            0,
+            0,
+        );
+    }
+    let found = hits.first().copied();
+    let centre = found.or_else(|| nearest_line(&lines, old_string));
+    let Some(centre) = centre else {
+        // `split` yields a phantom element after a trailing newline, so a 60-line file would be
+        // reported to the model as 61 lines. Count what a numbering would actually show.
+        let count = if content.ends_with('\n') {
+            lines.len().saturating_sub(1)
+        } else {
+            lines.len()
+        };
+        let noun = if count == 1 { "line" } else { "lines" };
+        return (
+            format!(
+                "Nothing was changed yet. The string is not in the file, and no line comes close to \
+                 it. The file has {count} {noun} — search for the text you mean (Grep), or pass a \
+                 shorter anchor.\n"
+            ),
+            0,
+            0,
+        );
+    };
+    let first = centre.saturating_sub(SHOWN_CONTEXT).max(1);
+    // `centre` is inside `1..=lines.len()`, so this cannot underflow.
+    let last = (centre + SHOWN_CONTEXT).min(lines.len());
+    let mut text = String::new();
+    let mut shown_to = first;
+    let mut used = 0usize;
+    for (offset, line) in lines[first - 1..last].iter().enumerate() {
+        let rendered = format!("{}\t{line}\n", first + offset);
+        if used + rendered.chars().count() > SHOWN_MAX_CHARS && shown_to >= first {
+            break;
+        }
+        used += rendered.chars().count();
+        shown_to = first + offset;
+        text.push_str(&rendered);
+    }
+    // #978 point 2: the promise is kept only where it is true. `found` means the string IS in the
+    // file, so sending the same edit again works; a nearest line means it is NOT, and "send it again"
+    // there is a loop — the model re-sends bytes that still do not match.
+    //
+    // #978 point 5: and only when the WHOLE needle was inside what is shown, or the promise would
+    // cover lines that were never displayed. A multi-line needle spanning more than the window is
+    // shown as a place to correct from, not as something to resend.
+    let needle_lines = old_string.split('\n').count();
+    let whole = centre >= first && centre + needle_lines.saturating_sub(1) <= shown_to;
+    let advice = if found.is_some() && whole {
+        "send the same edit again and it will apply"
+    } else if found.is_some() {
+        "the text is in the file; correct old_string from this place, then send it again"
+    } else {
+        "the text is not in the file; this is the closest place, correct old_string from it"
+    };
+    (
+        format!(
+            "Nothing was changed yet. This is the file as it is now, lines {first}-{shown_to} — \
+             {advice}:\n{text}"
+        ),
+        first,
+        shown_to,
+    )
+}
+
+/// Refuse with `prefix`, SHOWING the place (#976).
+///
+/// What was shown is recorded as a read of exactly that range — the same recording a `Read` of the
+/// same window makes — so the very call that was refused can be sent again and succeeds. A block
+/// that showed no window (the string is not unique, or nothing is near it) records nothing here:
+/// the file is already read, and a window would claim more than was shown.
+///
+/// #978: returns whether a window was shown. The caller picks the outcome shape from it, because
+/// the two cases differ in what the result's bytes ARE: a shown window carries file text and must
+/// taint, a hit list is entirely jack's own sentence. The refusal class rides the quiet arm anyway,
+/// so the recovery steer does not depend on this answer.
+fn refuse_showing(
+    ledger: &ReadLedger,
+    path: &std::path::Path,
+    content: &str,
+    old_string: &str,
+    prefix: &str,
+) -> (String, bool) {
+    let (block, first, last) = place_block(content, old_string);
+    let shown = first > 0 && last >= first;
+    if !shown {
+        return (format!("{prefix}\n{block}"), false);
+    }
+    // #978 point 4: the result is bounded AFTER this point, and the bound keeps only the FRONT of an
+    // oversized message — so a block big enough to spill loses its tail while every one of its lines
+    // has already been recorded as read, licensing text the model never got. The prefix is what
+    // grows unbounded (the no-match arm echoes `old_string` whole), so the room left for the block is
+    // what the preview has after it. Measured: the block itself is capped by `SHOWN_MAX_CHARS`
+    // (4 000), the spill threshold is 64 KiB and its preview 8 KiB — unreachable without a huge echo,
+    // which is exactly the case this covers.
+    let whole = prefix.len() + 1 + block.len();
+    if whole > crate::spill::SPILL_THRESHOLD_BYTES {
+        let room = crate::spill::SPILL_PREVIEW_BYTES.saturating_sub(prefix.len() + 1);
+        let kept = clip_lines(&block, room);
+        // Only lines whose rendering survived are recorded: a partial last line cannot be resent
+        // either.
+        let lines = kept.matches('\n').count();
+        if lines == 0 {
+            return (prefix.to_string(), false);
+        }
+        let kept_to = first + lines - 1;
+        ledger::record_lines(ledger, path, first, kept_to);
+        return (format!("{prefix}\n{kept}"), true);
+    }
+    ledger::record_lines(ledger, path, first, last);
+    (format!("{prefix}\n{block}"), shown)
+}
+
+/// The longest head of `block` that is whole lines and at most `room` BYTES.
+///
+/// Bytes, because the spill threshold and its preview are byte counts. A cut mid-line would leave
+/// half a rendered line, and the half would be recorded as read with the rest of it: only the
+/// `\n`-terminated lines that fit are kept, so the cut always falls on a char boundary too.
+fn clip_lines(block: &str, room: usize) -> String {
+    let mut end = 0;
+    let mut used = 0;
+    for line in block.split_inclusive('\n') {
+        used += line.chars().count();
+        if used > room {
+            break;
+        }
+        end += line.len();
+    }
+    block[..end].to_string()
+}
+
+/// #978 point 1: the outcome for a refusal that MAY have shown a place.
+///
+/// A shown window carries lines of the file, so its bytes are no longer only jack's: the result must
+/// taint and be masked exactly as a `Read` of the same window is, which means it may not be
+/// `harness_error` (#965 again — a helper's output is not jack's own words). The class travels
+/// beside the flag instead, so `tool_failure` still recognises the refusal.
+///
+/// A refusal that showed nothing (a hit list, "the string occurs 2 times") carries no file text and
+/// is entirely jack's own sentence, so it keeps the quiet arm — but it still carries its CLASS,
+/// through [`Outcome::harness_refusal`]. Dropping the class with the flag was the bug the
+/// non-unique row caught: `place_block` reports `(_, 0, 0)` for a hit list, so the shown arm never
+/// ran and `tool_failure` fell back to the text.
+fn refusal_outcome(text: String, shown: bool, kind: RefusalKind) -> Outcome {
+    if shown {
+        Outcome::refuse(text, kind)
+    } else {
+        Outcome::harness_refusal(text, kind)
+    }
+}
+
+/// #978 point 4: whether `Read` itself would refuse this file, so a shown block would be a promise
+/// the next `Read` cannot keep.
+///
+/// The same two limits `Read` applies before it loads anything: the inline byte cap and a binary
+/// leading block. Scope is checked by the caller (it has the context); these two need only the path.
+fn read_would_refuse_limits(path: &std::path::Path) -> bool {
+    use std::io::Read as _;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() > crate::scan::READ_MAX_INLINE_BYTES {
+        return true;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut probe = vec![0u8; crate::scan::BINARY_PROBE_BYTES];
+    let Ok(read) = file.read(&mut probe) else {
+        return false;
+    };
+    probe.truncate(read);
+    crate::scan::is_binary_prefix(&probe)
+}
+
+/// #978 point 4: show the place, or fall back to `plain` when `Read` itself would refuse this file.
+///
+/// Every showing arm goes through here, not only the not-read one: a stale or a no-match refusal on a
+/// binary or over-cap file would otherwise display a garbage or half window AND record it as read,
+/// promising the next `Read` more than it can renew. Returns the text and whether anything of the file
+/// is in it, which is what decides the taint flag.
+fn showing_text(
+    ledger: &ReadLedger,
+    path: &std::path::Path,
+    content: &str,
+    old_string: &str,
+    plain: &str,
+) -> (String, bool) {
+    if read_would_refuse_limits(path) {
+        return (plain.to_string(), false);
+    }
+    refuse_showing(ledger, path, content, old_string, plain)
+}
+
 /// The `Edit` tool.
 ///
 /// The description's line-prefix guidance is **built** from the same flag that decides whether
@@ -396,10 +691,20 @@ impl Tool for Edit {
             // lanes round a re-read loop that could never break.
             if read_would_refuse_scope(ctx, &self.created, &path) {
                 refuse_not_read(&self.ledger, &path);
-                return Outcome::harness_error(OUT_OF_SCOPE);
+                // #978 point 4: this refusal SHOWS nothing (the `Read` itself is refused), so it
+                // keeps the flag — but it types its class rather than leaving it to be read out of
+                // the `OUT_OF_SCOPE` prose. Out-of-scope is the one file refusal with a permission
+                // meaning and it is the one a text match is least able to keep straight.
+                return Outcome::harness_refusal(OUT_OF_SCOPE, RefusalKind::OutOfScope);
             }
             refuse_not_read(&self.ledger, &path);
-            return Outcome::harness_error(NOT_READ);
+            // #976: show the place instead of sending the model away. A file that cannot be read
+            // here keeps the plain refusal; the block is only ever an addition to it.
+            let (shown, did_show) = match std::fs::read_to_string(&path) {
+                Ok(content) => showing_text(&self.ledger, &path, &content, old_string, NOT_READ),
+                Err(_) => (NOT_READ.to_string(), false),
+            };
+            return refusal_outcome(shown, did_show, RefusalKind::NotRead);
         }
         // #460: a generated artifact is evidence of what its own script produces. Refuse the hand
         // edit and name the script — checked here so the `NOT_READ` strings stay byte-pinned.
@@ -418,7 +723,14 @@ impl Tool for Edit {
         // generated artifact must still be told to run its script rather than to re-read.
         if !ledger::unchanged(&self.ledger, &path) {
             refuse_stale(&path);
-            return Outcome::harness_error(STALE);
+            // #976: the file changed, so show it AS IT IS NOW — that is exactly the re-read the
+            // refusal asks for, and recording it also refreshes the stamp, so the same edit can
+            // follow at once instead of the model re-reading the wrong part and failing again.
+            let (shown, did_show) = match std::fs::read_to_string(&path) {
+                Ok(content) => showing_text(&self.ledger, &path, &content, old_string, STALE),
+                Err(_) => (STALE.to_string(), false),
+            };
+            return refusal_outcome(shown, did_show, RefusalKind::Stale);
         }
         let original = match std::fs::read_to_string(&path) {
             Ok(original) => original,
@@ -430,21 +742,54 @@ impl Tool for Edit {
         // lines away, in text the model had never seen.
         if !ledger::licenses(&self.ledger, &path, &original, old_string) {
             refuse_unlicensed_match(&self.ledger, &path, &original, old_string);
-            return Outcome::harness_error(NOT_READ);
+            // #976: this is the one refusal where the string IS in the file and the model still
+            // cannot send it — the match sits outside the range that was read. So "send it again"
+            // is wrong here, and showing the place is what makes a CORRECTED resend possible: the
+            // shown window is recorded as a read, so the same edit applies once the model has the
+            // text from it.
+            let (text, did_show) =
+                showing_text(&self.ledger, &path, &original, old_string, NOT_READ);
+            return refusal_outcome(text, did_show, RefusalKind::NotRead);
         }
 
         let count = original.matches(old_string).count();
         if count == 0 {
-            return Outcome::harness_error(format!(
-                "<tool_use_error>String to replace not found in file.\nString: {old_string}</tool_use_error>"
-            ));
+            // #976 case 2: the near line, or the size and the hint to search. The documented
+            // `String: <old_string>` echo is kept as the prefix, so what the model already knows
+            // this refusal to look like is unchanged and the block is added underneath it.
+            let prefix = format!(
+                "<tool_use_error>String to replace not found in file.\nString: {old_string}"
+            );
+            let (text, did_show) =
+                showing_text(&self.ledger, &path, &original, old_string, &prefix);
+            return refusal_outcome(
+                format!("{text}\n</tool_use_error>"),
+                did_show,
+                RefusalKind::NoMatch,
+            );
         }
         if count > 1 && !replace_all {
-            return Outcome::harness_error(format!(
-                "<tool_use_error>Found {count} matches of the string to replace, but replace_all is false. \
-                 To replace all occurrences, set replace_all to true. To replace only one occurrence, please \
-                 provide more context to uniquely identify the intended match.</tool_use_error>"
-            ));
+            // #976 case 3: the hit lines, up to ten, and the two ways on.
+            // #978 item 4: through `showing_text` rather than `refuse_showing` directly. Today the
+            // multi-hit branch lists line NUMBERS and shows no content, so it is safe either way —
+            // but the day it shows a line, the limits gate must already be in front of it, and
+            // `refuse_showing` bypasses that gate.
+            let (text, did_show) = showing_text(
+                &self.ledger,
+                &path,
+                &original,
+                old_string,
+                &format!(
+                    "<tool_use_error>Found {count} matches of the string to replace, but replace_all is false. \
+                     To replace all occurrences, set replace_all to true. To replace only one occurrence, please \
+                     provide more context to uniquely identify the intended match.\nString found:"
+                ),
+            );
+            return refusal_outcome(
+                format!("{text}</tool_use_error>"),
+                did_show,
+                RefusalKind::NotUnique,
+            );
         }
 
         let updated = if replace_all {
@@ -659,7 +1004,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert!(message.starts_with(NOT_READ), "{message}"),
             other => panic!("expected Error, got {other:?}"),
         }
         // The file is untouched.
@@ -706,7 +1051,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert!(message.starts_with(NOT_READ), "{message}"),
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(60));
@@ -734,7 +1079,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert!(message.starts_with(NOT_READ), "{message}"),
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
@@ -821,7 +1166,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert!(message.starts_with(NOT_READ), "{message}"),
             other => panic!("expected Error, got {other:?}"),
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), numbered(20));
@@ -1189,7 +1534,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(message, STALE),
+            Outcome::Error { message, .. } => assert!(message.starts_with(STALE), "{message}"),
             other => panic!("expected the stale refusal, got {other:?}"),
         }
     }
@@ -1246,7 +1591,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(message, NOT_READ),
+            Outcome::Error { message, .. } => assert!(message.starts_with(NOT_READ), "{message}"),
             other => panic!("expected the plain not-read refusal, got {other:?}"),
         }
 
@@ -1277,7 +1622,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(message, STALE),
+            Outcome::Error { message, .. } => assert!(message.starts_with(STALE), "{message}"),
             other => panic!("expected the stale refusal, got {other:?}"),
         }
         // Refused means UNWRITTEN: the append is intact and the edit did not land.
@@ -1361,7 +1706,7 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(message, STALE),
+            Outcome::Error { message, .. } => assert!(message.starts_with(STALE), "{message}"),
             other => panic!("a folded tool must still refuse a stale file, got {other:?}"),
         }
     }
@@ -1410,10 +1755,17 @@ mod tests {
             )
             .await;
         match out {
-            Outcome::Error { message, .. } => assert_eq!(
-                message,
-                "<tool_use_error>String to replace not found in file.\nString: zzz</tool_use_error>"
-            ),
+            Outcome::Error { message, .. } => {
+                // The documented two lines still lead, so the shape the model already knows this
+                // refusal to have is unchanged; #976 adds the place underneath them.
+                assert!(
+                    message.starts_with(
+                        "<tool_use_error>String to replace not found in file.\nString: zzz\n"
+                    ),
+                    "the documented prefix: {message}"
+                );
+                assert!(message.ends_with("</tool_use_error>"), "{message}");
+            }
             other => panic!("expected Error, got {other:?}"),
         }
         // Nothing written.
@@ -1585,5 +1937,383 @@ mod tests {
             .await;
         assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
         assert_eq!(std::fs::read_to_string(&ok_path).unwrap(), "changed\n");
+    }
+
+    /// #976 case 1: an unread file refuses, but SHOWS the place, and the same edit sent again
+    /// then works — one call instead of Read-wrong-part-Edit.
+    #[tokio::test]
+    async fn an_unread_file_shows_the_place_and_the_same_edit_then_applies() {
+        let path = file("show-place", &numbered(60));
+        let ledger = new_ledger();
+        let call = json!({ "file_path": path.to_str().unwrap(), "old_string": "line30\n", "new_string": "CHANGED\n" });
+        let out = Edit::new(ledger.clone()).call(call.clone(), &ctx()).await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the not-read refusal");
+        };
+        assert!(
+            message.starts_with(NOT_READ),
+            "the rule still leads: {message}"
+        );
+        assert!(message.contains("Nothing was changed yet"));
+        // About 20 lines either side, numbered, and the file itself untouched.
+        assert!(message.contains("30\tline30\n"), "{message}");
+        assert!(message.contains("10\tline10\n"), "20 above: {message}");
+        assert!(message.contains("50\tline50\n"), "20 below: {message}");
+        assert!(
+            !message.contains("9\tline9\n"),
+            "no more than 20: {message}"
+        );
+        assert_eq!(std::fs::read_to_string(&*path).unwrap(), numbered(60));
+
+        // The shown part counts as read: the very same call now applies.
+        let again = Edit::new(ledger).call(call, &ctx()).await;
+        assert!(matches!(again, Outcome::Ok { .. }), "{again:?}");
+        assert!(std::fs::read_to_string(&*path)
+            .unwrap()
+            .contains("CHANGED\n"));
+    }
+
+    /// The shown block is bounded, so a minified file cannot flood the result.
+    #[tokio::test]
+    async fn the_shown_place_is_bounded_in_characters() {
+        let wide = format!("{}\n", "x".repeat(200_000));
+        let path = file("show-wide", &format!("{wide}anchor\n{wide}"));
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "anchor", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the not-read refusal");
+        };
+        assert!(
+            message.chars().count() < SHOWN_MAX_CHARS + 400,
+            "bounded, got {} characters",
+            message.chars().count()
+        );
+    }
+
+    /// #976 case 2: the string is not in the file — the nearest line is shown, and with no near
+    /// line at all the size and the hint to search are given instead.
+    #[tokio::test]
+    async fn a_string_that_is_not_in_the_file_shows_the_nearest_line_or_the_size() {
+        let path = file("show-near", &numbered(60));
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line30X", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the not-found refusal");
+        };
+        assert!(message.contains("30\tline30\n"), "the near line: {message}");
+
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "zzzzzzzzzz", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the not-found refusal");
+        };
+        assert!(message.contains("60 lines"), "the size: {message}");
+        assert!(message.contains("Grep"), "the hint to search: {message}");
+    }
+
+    /// #976 case 3: more than one hit lists the hit lines, at most ten, and names the two ways on.
+    #[tokio::test]
+    async fn several_hits_list_their_lines_up_to_ten() {
+        let path = file("show-hits", "present\npresent\npresent\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the non-unique refusal");
+        };
+        assert!(message.contains("3 times"), "{message}");
+        assert!(message.contains("1, 2, 3"), "every hit line: {message}");
+        assert!(message.contains("replace_all"), "the way on: {message}");
+
+        // Twelve hits: ten listed, the rest counted.
+        let many: String = (0..12).map(|_| "present\n").collect();
+        let path = file("show-hits-many", &many);
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the non-unique refusal");
+        };
+        assert!(message.contains("10"), "ten listed: {message}");
+        assert!(
+            message.contains("and 2 more"),
+            "the rest counted: {message}"
+        );
+    }
+
+    /// #976 case 4: out of scope the rule of WHO may read is unchanged — today's text, and no
+    /// content, because a Read of it would be refused too.
+    #[tokio::test]
+    async fn an_out_of_scope_refusal_still_shows_no_content() {
+        let root = std::env::temp_dir().join(format!("jack-edit-s976-{}", std::process::id()));
+        let elsewhere = std::env::temp_dir().join(format!("jack-edit-o976-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let path = elsewhere.join("notes.md");
+        std::fs::write(&path, "present\n").unwrap();
+
+        let mut ctx = ctx();
+        ctx.workspace_root = root.clone();
+        ctx.cwd = root.clone();
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "b" }),
+                &ctx,
+            )
+            .await;
+        let Outcome::Error { ref message, .. } = out else {
+            panic!("expected the out-of-scope refusal");
+        };
+        assert!(message.contains(OUT_OF_SCOPE), "{message}");
+        // #978: the class is TYPED here, so it survives the prose being reworded and does not need
+        // a text match to be recognised. `Write` types the same one (:146).
+        assert_eq!(out.refusal(), Some(RefusalKind::OutOfScope), "{out:?}");
+        assert!(
+            !message.contains("Nothing was changed yet"),
+            "no content out of scope: {message}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&elsewhere);
+    }
+
+    /// #978 point 1: a refusal that SHOWED a place is not jack's own text any more — it carries
+    /// lines of the file — so it may not be `harness_authored`, and the refusal class must travel
+    /// in `refusal` instead or the recovery steer loses it.
+    ///
+    /// RED before the fix: all four returned `Outcome::harness_error`, which stamps `true`, so the
+    /// block was scrubbed of taint and classified by a text path that only runs for jack's words.
+    #[tokio::test]
+    async fn a_showing_refusal_is_not_harness_authored_and_keeps_its_class() {
+        let path = file("show-typed", &numbered(60));
+        let cases = [
+            // not read at all
+            (
+                new_ledger(),
+                "line30\n",
+                RefusalKind::NotRead,
+                "an unread file",
+            ),
+            // read, but the string is not in it
+            (new_ledger(), "line30X\n", RefusalKind::NoMatch, "no match"),
+            // read, string occurs twice without `replace_all`
+            (
+                new_ledger(),
+                "line30\n",
+                RefusalKind::NotUnique,
+                "not unique",
+            ),
+        ];
+        for (ledger, old, kind, what) in cases {
+            let ledger = if matches!(kind, RefusalKind::NotRead) {
+                ledger
+            } else if matches!(kind, RefusalKind::NotUnique) {
+                let twice = file("show-typed-dup", "line30\nline30\n");
+                ledger::record(&ledger, &twice);
+                let out = Edit::new(ledger.clone())
+                    .call(
+                        json!({ "file_path": twice.to_str().unwrap(), "old_string": old, "new_string": "b" }),
+                        &ctx(),
+                    )
+                    .await;
+                assert_eq!(out.refusal(), Some(kind), "{what}: {out:?}");
+                // A hit list is line numbers only — no file text — so this arm stays quiet and
+                // the class rides `refusal` instead of the flag.
+                assert!(
+                    out.is_harness_authored(),
+                    "{what} showed no file text, so jack wrote every byte: {out:?}"
+                );
+                continue;
+            } else {
+                ledger::record(&ledger, &path);
+                ledger
+            };
+            let out = Edit::new(ledger)
+                .call(
+                    json!({ "file_path": path.to_str().unwrap(), "old_string": old, "new_string": "b" }),
+                    &ctx(),
+                )
+                .await;
+            assert_eq!(out.refusal(), Some(kind), "{what}: {out:?}");
+            assert!(!out.is_harness_authored(), "{what} must taint: {out:?}");
+        }
+    }
+
+    /// #978 point 1, the other half: a refusal that showed NOTHING is entirely jack's own sentence,
+    /// so it keeps `harness_authored` and the quiet arm.
+    #[tokio::test]
+    async fn a_refusal_that_showed_nothing_stays_harness_authored() {
+        // A one-line file: no window to show on a miss, so no block comes back.
+        let path = file("show-plain", "only\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "absent\n", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            out.is_harness_authored(),
+            "nothing was shown, so jack wrote every byte: {out:?}"
+        );
+    }
+
+    /// #978 point 2: the promise "send the same edit again" belongs to a string that IS in the
+    /// file. On a nearest-line guess it is a loop — the model re-sends bytes that still miss.
+    #[tokio::test]
+    async fn the_resend_promise_is_made_only_where_the_string_is_in_the_file() {
+        let path = file("promise", &numbered(60));
+
+        // A string that IS present: the promise holds.
+        let ledger = new_ledger();
+        ledger::record_lines(&ledger, &path, 1, 10);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line30\n", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the refusal");
+        };
+        assert!(
+            message.contains("send the same edit again and it will apply"),
+            "{message}"
+        );
+
+        // A string that is NOT present, shown by nearest line: no promise.
+        let ledger = new_ledger();
+        ledger::record_lines(&ledger, &path, 1, 10);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line30X\n", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the refusal");
+        };
+        assert!(
+            !message.contains("send the same edit again and it will apply"),
+            "a nearest line is not a match: {message}"
+        );
+        assert!(message.contains("not in the file"), "{message}");
+    }
+
+    /// #978 point 5: and it is not promised when the window CUTS the needle — the promise would
+    /// cover lines that were never shown. A 60-line needle in a 100-line file is wider than the
+    /// shown block, so only its start is visible.
+    #[tokio::test]
+    async fn a_needle_wider_than_the_window_is_not_promised_to_apply() {
+        let path = file("promise-wide", &numbered(100));
+        let ledger = new_ledger();
+        ledger::record_lines(&ledger, &path, 1, 20);
+        let wide: String = (5..=64).map(|n| format!("line{n}\n")).collect();
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": wide, "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the refusal");
+        };
+        assert!(
+            !message.contains("send the same edit again and it will apply"),
+            "the needle is wider than the shown window: {message}"
+        );
+        assert!(
+            message.contains("correct old_string from this place"),
+            "{message}"
+        );
+    }
+
+    /// #978 point 3: a line sharing one character is not "close". The bar is a share of the
+    /// needle, so `zzzc` no longer lands on a line that only ends in the same letter.
+    #[tokio::test]
+    async fn one_shared_character_is_not_close_enough() {
+        let path = file("near-bar", "abc\nsomething else\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "zzzc", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the refusal");
+        };
+        assert!(
+            message.contains("no line comes close"),
+            "one shared letter is not close: {message}"
+        );
+
+        // The positive side of the same bar: three of four characters do agree, so it IS shown.
+        let path = file("near-bar-hit", "abcd\nelsewhere\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "abcX", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the refusal");
+        };
+        assert!(message.contains("1\tabcd\n"), "close enough: {message}");
+    }
+
+    /// #978 point 4: a file `Read` itself would refuse keeps the plain refusal, because a block
+    /// here is a promise the next `Read` cannot renew. Two limits, the same ones `Read` applies.
+    #[tokio::test]
+    async fn a_file_read_itself_refuses_gets_no_block() {
+        // A binary leading block: `Read` answers with an image/binary stub instead of text.
+        let path = file("unreadable-bin", "present\n\0binary\n");
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "present", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the not-read refusal");
+        };
+        assert!(message.starts_with(NOT_READ), "{message}");
+        assert!(
+            !message.contains("Nothing was changed yet"),
+            "no block for a binary file: {message}"
+        );
+
+        // The two limit tests themselves, so the over-cap arm is covered without a 16 MiB fixture.
+        assert!(read_would_refuse_limits(&path), "a NUL byte is binary");
+        let text = file("unreadable-txt", "present\n");
+        assert!(!read_would_refuse_limits(&text), "plain text is readable");
     }
 }

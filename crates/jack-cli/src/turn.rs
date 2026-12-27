@@ -7134,6 +7134,7 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content,
                 blocks,
                 transcript,
@@ -7141,9 +7142,13 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
                 is_error: false,
             }
         }
+        // #978: the authorship FLAG and the refusal CLASS travel separately. A refusal that showed
+        // lines of the file is no longer wholly jack's own text, so the flag is `false` and the
+        // latch runs on it; the class rides `refusal` so `tool_failure` still types it.
         jack_tools::Outcome::Error {
             message,
             harness_authored,
+            refusal,
         } => ToolOutput {
             content: message,
             blocks: None,
@@ -7153,6 +7158,7 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
             harness_authored,
             floor_refused: false,
             guard_refused: false,
+            refusal,
         },
         // #375: a denial is always the permission engine's own sentence — Jack wrote it, so it is
         // harness-authored. The reason may NAME a path, and may never re-latch it.
@@ -7182,6 +7188,7 @@ pub(crate) fn tool_output(outcome: jack_tools::Outcome) -> ToolOutput {
                 harness_authored: true,
                 floor_refused,
                 guard_refused,
+                refusal: None,
             }
         }
     }
@@ -7298,6 +7305,7 @@ impl ToolRunner for DenyRunner {
                 harness_authored: true,
                 floor_refused: false,
                 guard_refused: false,
+                refusal: None,
                 content: reason,
                 blocks: None,
                 transcript: None,
@@ -7393,6 +7401,7 @@ impl ToolRunner for EgressInterceptRunner {
                         harness_authored: true,
                         floor_refused: false,
                         guard_refused: false,
+                        refusal: None,
                         content: reason,
                         blocks: None,
                         transcript: None,
@@ -7455,6 +7464,7 @@ impl ToolRunner for McpRunner {
                     // A failed start is a normal tool error: the model sees the cause and the
                     // session keeps running (the same posture a dead configured server has).
                     Err(message) => ToolOutput {
+                        refusal: None,
                         harness_authored: false,
                         floor_refused: false,
                         guard_refused: false,
@@ -10103,6 +10113,7 @@ mod deny_tests {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
             self.0.lock().unwrap().push(tool.to_string());
             ToolOutput {
+                refusal: None,
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,
@@ -10257,6 +10268,7 @@ mod egress_intercept_tests {
         async fn run(&self, _call_id: &str, tool: &str, _input: &Value) -> ToolOutput {
             self.0.lock().unwrap().push(tool.to_string());
             ToolOutput {
+                refusal: None,
                 harness_authored: false,
                 floor_refused: false,
                 guard_refused: false,

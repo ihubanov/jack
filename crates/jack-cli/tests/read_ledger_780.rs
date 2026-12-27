@@ -199,9 +199,17 @@ fn a_read_and_an_edit_in_one_parallel_step_are_ordered() {
         out[0]["status"], "error",
         "an edit BEFORE the read in the step is still unlicensed"
     );
-    assert_eq!(
-        out[0]["content"],
-        "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+    // #976/#978: the refusal keeps its byte-pinned sentence and now carries the place under it,
+    // so the sentence is a PREFIX of the result rather than the whole of it.
+    assert!(
+        out[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(
+                "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+            ),
+        "{}",
+        out[0]["content"]
     );
 }
 
@@ -215,9 +223,16 @@ fn an_edit_with_no_prior_read_is_still_refused() {
 
     let out = script(&format!("[{}]", edit(&file.display().to_string())), &[&dir]);
     assert_eq!(out[0]["status"], "error");
-    assert_eq!(
-        out[0]["content"],
-        "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+    // #976/#978: byte-pinned sentence as the PREFIX, the shown place beneath it.
+    assert!(
+        out[0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(
+                "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+            ),
+        "{}",
+        out[0]["content"]
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "present\n");
 }
@@ -345,9 +360,16 @@ fn a_ranged_read_refuses_an_edit_outside_its_window() {
         "an edit past the window must be refused: {}",
         out[1]["content"]
     );
-    assert_eq!(
-        out[1]["content"],
-        "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+    // #976/#978: the byte-pinned sentence is the PREFIX; the place is shown underneath.
+    assert!(
+        out[1]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with(
+                "<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>"
+            ),
+        "{}",
+        out[1]["content"]
     );
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),

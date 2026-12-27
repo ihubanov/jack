@@ -122,9 +122,11 @@ pub(crate) fn bound_outcome(tool: &str, name: &str, outcome: crate::Outcome) -> 
         crate::Outcome::Error {
             message,
             harness_authored,
+            refusal,
         } => crate::Outcome::Error {
             message: bound(tool, &format!("{name}-error"), message),
             harness_authored,
+            refusal,
         },
         other => other,
     }
