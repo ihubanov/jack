@@ -3052,6 +3052,42 @@ mod tests {
         }
     }
 
+    /// #957 2b: a node whose FIRST list fails and whose write then works — the shape of a failed
+    /// pull followed by a push that still runs. `FlakyNode` cannot stand in: it fails a write by
+    /// index and never fails a read, which is the half this distinction needs. Only the first list
+    /// fails because the push re-lists the domain, and a node asleep for both would prove nothing
+    /// about the push.
+    struct DeafNode {
+        inner: MemoryLessonNode,
+        lists: AtomicU64,
+    }
+
+    impl DeafNode {
+        fn new() -> Self {
+            Self {
+                inner: MemoryLessonNode::new(),
+                lists: AtomicU64::new(0),
+            }
+        }
+
+        fn rows(&self) -> Vec<(String, String)> {
+            self.inner.rows()
+        }
+    }
+
+    impl LessonNode for DeafNode {
+        fn write_memory(&self, domain: &str, content: &str) -> Result<String, StoreError> {
+            self.inner.write_memory(domain, content)
+        }
+
+        fn list_memories(&self, domain: &str) -> Result<(Vec<(String, String)>, bool), StoreError> {
+            if self.lists.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(StoreError::Io("503 node asleep (simulated)".into()));
+            }
+            self.inner.list_memories(domain)
+        }
+    }
+
     /// #957 RED: the field defect. A node that REFUSES the write (`domain_claim_restricted`, a
     /// permanent 403) lost the lesson outright: `append_generation` fell back on the *read* only,
     /// the write error escaped, and the generation reached neither store (`write=store-failed`).
@@ -3444,6 +3480,81 @@ mod tests {
                 .join(format!("{}.pull", marker_name(&stale_scope)))
                 .exists(),
             "the stale marker file itself must be removed, not just hidden from the report"
+        );
+    }
+
+    /// #957 2b (968-v2 pt 1): an OWED marker keeps the pull marker alive however old it is.
+    ///
+    /// The mark is renewed only by a write, never by a start, so a scope whose last change was an
+    /// outbound copy sits on an old mtime while its cut is still in force. The `.owed` set is the
+    /// second sign of life and must outrank the age — else the age alone drops a live marker and
+    /// vitals stops warning about a hold that is real. The row above is the contrast: both signs
+    /// absent, and only then does the age decide.
+    #[test]
+    fn an_owed_scope_keeps_an_old_pull_marker_despite_no_scope_file() {
+        let dir = tempdir::TempDir::new("lessons-owed-keeps-marker").unwrap();
+        let scope = scope();
+        pull_incomplete_marker(dir.path(), &scope, 200);
+        pending_marker(dir.path(), &scope);
+
+        let marked = health_dir(dir.path()).join(format!("{}.pull", marker_name(&scope)));
+        age(marked.clone(), 2 * STALE_PULL_MARKER);
+
+        let kept = incomplete_pulls(dir.path());
+        assert_eq!(
+            kept,
+            vec![(marker_name(&scope), 200)],
+            "an owed scope is live however old the marker; incomplete_pulls saw {kept:?}"
+        );
+        assert!(
+            marked.exists(),
+            "the marker file itself must survive, not just its row in the report"
+        );
+    }
+
+    /// #957 2b (968-v2 pt 2): a FAILED pull clears the pull marker, and the push still runs.
+    ///
+    /// A failed pull cannot say the walk was cut, and the push below runs against the file — so a
+    /// cut an earlier start marked no longer holds anything back, and a marker left standing warns
+    /// about a hold that is over. The node writing is the witness that the push really ran.
+    #[test]
+    fn a_failed_pull_clears_the_marker_and_the_push_still_runs() {
+        let dir = tempdir::TempDir::new("lessons-failed-pull").unwrap();
+        let scope = scope();
+        // An earlier start marked the scope cut; this start's read fails outright.
+        pull_incomplete_marker(dir.path(), &scope, 200);
+        assert_eq!(
+            incomplete_pulls(dir.path()).len(),
+            1,
+            "precondition: marked"
+        );
+        // The file holds a set the push is meant to copy, so "the push ran" has a real body.
+        LessonFileStore::open(dir.path().to_path_buf())
+            .put_generation(
+                &scope,
+                &Generation::new(1, vec![lesson()], None, 8).unwrap(),
+            )
+            .unwrap();
+
+        let node = Arc::new(DeafNode::new());
+        let store = store_dyn(Arc::clone(&node) as Arc<dyn LessonNode>, dir.path());
+        let outcome = store
+            .sync_scope(&scope, true)
+            .expect("a failed pull must not fail the whole sync");
+
+        assert_eq!(
+            outcome,
+            SyncOutcome::Pushed,
+            "the push runs against the file after a failed pull"
+        );
+        assert!(
+            incomplete_pulls(dir.path()).is_empty(),
+            "the hold is over, so its marker must be gone"
+        );
+        assert!(
+            !node.rows().is_empty(),
+            "the push really reached the node: {:?}",
+            node.rows()
         );
     }
 
