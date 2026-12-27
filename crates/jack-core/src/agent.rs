@@ -5406,6 +5406,10 @@ pub struct Agent {
     /// before the first ask — a first ask says nothing about change rather than asserting "no
     /// change", which is a different and false claim.
     last_done_or_continue: Arc<Mutex<Option<Vec<bool>>>>,
+    /// #977: the done rows already reported to the lead, so a row enters the done-row block on the
+    /// round it ended in and never again — not after a fold, not when the same row reports a second
+    /// time from the background.
+    done_reported: Mutex<crate::done_rows::DoneLedger>,
     /// #419 / #466: the untrusted origin of the turn in flight, set where a peer message folds
     /// into the turn or where a recalled-memory block is appended, and read when a tool call is
     /// entered into the ambient scope `jack_perm::peer_origin::enter` installs.
@@ -5827,6 +5831,7 @@ impl Agent {
             claims_cwd: Mutex::new(None),
             evidence_tag: false,
             untrusted_origin: Mutex::new(None),
+            done_reported: Mutex::new(crate::done_rows::DoneLedger::default()),
             inherited_untrusted_origin: Mutex::new(None),
             pending_untrusted_origin: Mutex::new(None),
             pending_peer_seeded: Mutex::new(Vec::new()),
@@ -8498,6 +8503,54 @@ impl Agent {
                         // turn is what keeps the escalation out of the same round as the steer,
                         // which the model has not read yet.
                         replan.record_cited(Self::failed_rows(&report), turns);
+                    }
+                    // #977: the SUCCESS half. The arm above is the only thing this block did with
+                    // `report.done` — a line on the screen, and only while rows were pending — so a
+                    // finished row's report reached nothing the model reads. It is a `Report`, not
+                    // an `Operator`, and it is the same class a background helper's report takes:
+                    // meta, foldable into the report ledger, and latched for its taint. Each row
+                    // enters once (the ledger is what holds the fold line), and the whole round is
+                    // one message rather than one per row.
+                    // #980: a round whose only movement is a row PROMOTED to the background moves
+                    // `report.parked`, never `report.done` — the placeholder is not a result. Gate
+                    // on this too, or a round that handed the work to a helper said nothing at all
+                    // and the lead was left with its own stale `[~]` row.
+                    if report.done > 0 || report.parked > 0 {
+                        if let Some(journal) = self.graph_journal.as_ref() {
+                            if let Ok(graph) = journal.replay() {
+                                let done = self.done_reported.lock_ok().take_new(&report);
+                                if let Some(message) = crate::done_rows::message(
+                                    &graph,
+                                    &done,
+                                    journal.path().parent(),
+                                ) {
+                                    // The text is the children's own, so it taints exactly as a
+                                    // helper's folded report does — the subtraction is the same
+                                    // pair of steps `note_tool_output` applies for one.
+                                    let text = message_text(&message);
+                                    let brief = self.wide_brief(&messages);
+                                    self.note_tool_output(&text, &brief, &serde_json::Value::Null);
+                                    jack_provider::debug::log(&format!(
+                                        "jack-fold: #977 done-rows rows={} chars={}",
+                                        done.len(),
+                                        text.len()
+                                    ));
+                                    messages.push(message);
+                                }
+                                // The same ledger, the parked half: a row enters once, so neither
+                                // this line nor the settle behind it names the row again.
+                                let parked = self.done_reported.lock_ok().take_new_parked(&report);
+                                if let Some(message) =
+                                    crate::done_rows::parked_message(&graph, &parked)
+                                {
+                                    jack_provider::debug::log(&format!(
+                                        "jack-fold: #977 parked-rows rows={}",
+                                        parked.len()
+                                    ));
+                                    messages.push(message);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -14871,13 +14924,12 @@ impl Agent {
             // `to_events` skips rows the graph already holds, so `planned` is exactly the NEW work:
             // the set whose independence decides whether this plan is worth a graph at all.
             //
-            // The question is ROUND OVERLAP, not width. `planned_width` returns one round's length,
-            // and for a planner-decomposition batch it can only ever be 1 or 2 (every row declares a
-            // set, so every row is a reader or a shared writer, and `safe_round` admits at most one
-            // writer). One lead-in reader therefore read as "parallel, width 2" in front of a
-            // four-writer serial chain; but only READERS share a round and `run_ready` runs ONE round
-            // per call, so that plan was five rounds of waiting with the main thread frozen behind
-            // it. See `pays_to_decompose` for the rule that replaces the width test.
+            // The question is the ROUND COUNT, not the width. `planned_width` returns one round's
+            // length, and for a planner-decomposition batch it can only ever be 1 or 2 (every row
+            // declares a set, so every row is a reader or a shared writer, and `safe_round` admits at
+            // most one writer). One lead-in reader therefore read as "parallel, width 2" in front of a
+            // four-writer serial chain; but `run_ready` runs ONE round per call, so that plan was five
+            // rounds of waiting with the main thread frozen behind it. See `pays_to_decompose`.
             if !crate::graph_workers::pays_to_decompose(&batch, &planned) {
                 jack_provider::debug::log(&format!(
                     "jack-planner: decomposition of {} node(s) is a serial chain - leaving it to the \
@@ -25545,8 +25597,9 @@ mod tests {
     /// about the split being reachable.
     ///
     /// Two empty write sets is the shape that PAYS [`crate::graph_workers::pays_to_decompose`]: both
-    /// rows are readers, so `safe_round` admits them in one round. A single row would decline as a
-    /// serial chain of length one, which is a different rule and would mask the one under test.
+    /// rows are readers, so `safe_round` admits them in one wide round and nothing is left over. A
+    /// single row would decline as a serial chain of length one, which is a different rule and would
+    /// mask the one under test.
     struct RecordingDecomposer {
         calls: std::sync::atomic::AtomicUsize,
         nodes: usize,
@@ -26692,6 +26745,174 @@ mod tests {
         )
         .with_graph_journal(Some(journal))
         .with_graph_workers(execute, claims_dir)
+    }
+
+    /// #977 item 5, the load-bearing row: **a done row's report is in the lead's NEXT request.**
+    ///
+    /// Asserted on the request the provider is actually handed, not on the message this code pushes.
+    /// A report that reaches `messages` and is dropped before the wire would satisfy a push-shaped
+    /// assertion and still leave the lead blind — which is the defect exactly (#956: two rows
+    /// succeeded with 462 and 663 in their reports, and the lead's next ten requests named neither).
+    #[tokio::test]
+    async fn a_done_rows_report_reaches_the_leads_next_request() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("done-in-request");
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            |_id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
+                crate::graph_workers::SubtaskRun::done("462 lines, migration finished", 5)
+            },
+        );
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(probe_tool_round())
+                .with_script(end_turn_script("both jobs done")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, &claims_dir);
+
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "run job 1".into(),
+                    }],
+                    is_meta: false,
+                    origin: Origin::Legacy,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+
+        let requests = provider.requests();
+        assert!(
+            requests.len() >= 2,
+            "a request follows the round that ran the row, got {}",
+            requests.len()
+        );
+        // The LATER request is the one that matters: the row's report must be behind the lead's
+        // eyes when it decides what to do next, which is the round after the row finished.
+        let found = requests[1..].iter().find_map(|request| {
+            request
+                .messages
+                .iter()
+                .find(|message| message_text(message).contains("462 lines"))
+        });
+        let carried = found.unwrap_or_else(|| {
+            panic!(
+                "the done row's report never reached a later request; last request: {:?}",
+                requests.last().map(|request| request
+                    .messages
+                    .iter()
+                    .map(message_text)
+                    .collect::<Vec<_>>())
+            )
+        });
+        // Item 2: the class is `Report`, never the operator's words.
+        assert_eq!(
+            carried.origin,
+            Origin::Report,
+            "a helper's result is a report"
+        );
+        assert!(
+            message_text(carried).contains("done by a helper"),
+            "and it says who did it: {}",
+            message_text(carried)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #977 item 5: **two rounds, two reports.** A second row finishing does not replace the first —
+    /// the lead keeps both, which is what stops it re-running the first job it already has.
+    #[tokio::test]
+    async fn two_rounds_report_twice_and_keep_both() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("two-rounds");
+        // Two ready rows, so each pool round has work: the second is only reachable while the first
+        // is done, so this also covers "a later row reports after an earlier one".
+        journal
+            .append(&jack_graph::GraphEvent::Node {
+                id: "s1".into(),
+                kind: jack_graph::NodeKind::Subtask,
+                ts: 2,
+                fields: serde_json::json!({ "summary": "s1", "write_set": [] }),
+            })
+            .expect("second row");
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            |id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
+                crate::graph_workers::SubtaskRun::done(format!("{id} finished"), 1)
+            },
+        );
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(probe_tool_round())
+                .with_script(probe_tool_round())
+                .with_script(end_turn_script("done")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, &claims_dir);
+
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "run both".into(),
+                    }],
+                    is_meta: false,
+                    origin: Origin::Legacy,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+
+        let all: String = provider
+            .requests()
+            .iter()
+            .flat_map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .map(message_text)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all.contains("s0 finished"),
+            "the first row's result is kept: {all}"
+        );
+        assert!(
+            all.contains("s1 finished"),
+            "and the second row's follows it: {all}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #932: the key ENDS the round and nothing restarts it until the lead has READ a later

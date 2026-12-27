@@ -4897,6 +4897,9 @@ pub async fn run_interactive(
             // attended session still shares the one instance the question channel is bound to.
             interviewer: interviewer.clone(),
         }),
+        // #973: the plan journal, so a row a promoted child was parked on is settled at its join —
+        // by the foreground rules, never left `Paused` holding the sequence.
+        graph_journal.clone(),
     );
     // #341: `SendMessage` fronts the agent runner. A bare name reaches the teammate file inbox,
     // `to: <name>` continues the child `Agent` spawned under that name, and every other tool falls

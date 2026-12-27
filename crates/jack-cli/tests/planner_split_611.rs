@@ -404,8 +404,10 @@ fn a_branching_frontier_spends_a_planner_inference() {
 /// gateway that happened to reply in prose.
 #[test]
 fn a_decomposition_spends_its_inference_and_steers_the_next_request() {
-    // The nodes a schema-pinned planner sends: summaries plus the files each will write.
-    let reply = r#"{"nodes":[{"summary":"DECOMP-655 first node","files":["crates/a.rs"]},
+    // The nodes a schema-pinned planner sends: summaries plus the files each will write. Two READERS:
+    // since #973 a writer and a reader are two rounds, which is a serial chain and stays with the
+    // main thread, so a mixed pair would never be handed out.
+    let reply = r#"{"nodes":[{"summary":"DECOMP-655 first node","files":[]},
                               {"summary":"DECOMP-655 second node","files":[]}]}"#;
     let (rows, home) = drive_with_planner_reply(
         "decomposition",

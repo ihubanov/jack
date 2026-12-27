@@ -3431,6 +3431,7 @@ fn reclaim_dead_leases(graph_path: &Path, resume_plans: bool) {
     let journal = jack_graph::Journal::new(graph_path);
     let mut paused = 0usize;
     let mut resumed = 0usize;
+    let mut parked_bg = 0usize;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -3472,6 +3473,28 @@ fn reclaim_dead_leases(graph_path: &Path, resume_plans: bool) {
             }
             continue;
         }
+        // #973: a row PARKED by promotion — it was moved to the background and its own child was
+        // still running when the session ended. At a resume that child's process is gone, so the
+        // state's promise ("still running out of sight") is no longer true, but nothing brings the
+        // row back on its own and it HOLDS the sequence behind it. It stays `Paused` — restarting a
+        // plan behind a new brief is exactly the defect #246 is about — and it is counted so the
+        // note below names it instead of leaving the operator to wonder why nothing moves.
+        //
+        // After the `resume_plans` arm above: with `JACK_RESUME_PLAN=1` the operator has asked for
+        // the plan to continue, and the row is re-opened there like any other paused row.
+        if state == Some(jack_graph::NodeState::Paused)
+            && graph.nodes().any(|marker| {
+                marker.id.contains("#parked-")
+                    && marker
+                        .fields
+                        .get("subtask")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(node.id.as_str())
+            })
+        {
+            parked_bg += 1;
+            continue;
+        }
         if state != Some(jack_graph::NodeState::Running) {
             continue;
         }
@@ -3509,6 +3532,9 @@ fn reclaim_dead_leases(graph_path: &Path, resume_plans: bool) {
             }
         }
     }
+    if let Some(note) = parked_resume_note(parked_bg) {
+        eprintln!("{note}");
+    }
     if paused > 0 {
         eprintln!(
             "note: #246: {paused} subtask(s) were interrupted by the last restart and are PAUSED — \
@@ -3519,6 +3545,23 @@ fn reclaim_dead_leases(graph_path: &Path, resume_plans: bool) {
     if resumed > 0 {
         eprintln!("note: #246: JACK_RESUME_PLAN=1: {resumed} paused subtask(s) resumed.");
     }
+}
+
+/// The #973 line for rows a promotion parked in the background and left behind (#246: never silent).
+///
+/// Told apart from an interrupted row because the thing that is gone is the CHILD, not the row's own
+/// process — and because such a row HOLDS the sequence behind it, so the operator has to be able to
+/// see why nothing starts. `None` when there is nothing to say, so the caller writes no empty line.
+#[must_use]
+fn parked_resume_note(parked: usize) -> Option<String> {
+    (parked > 0).then(|| {
+        format!(
+            "note: #973: {parked} subtask(s) were moved to the BACKGROUND and the session ended \
+             before their child reported — the child is gone with the restart, so those rows stay \
+             PAUSED and nothing behind them starts. Set JACK_RESUME_PLAN=1 to run them, or ask for \
+             them by name."
+        )
+    })
 }
 
 /// #611 Stage 2: seed the session's root `goal` node from its task prompt.
@@ -4994,6 +5037,9 @@ async fn prepare(
         // follow — the child roots at the launch cwd, exactly as before.
         None,
         Box::new(runner),
+        // #973: the plan journal, so a row a promoted child was parked on is settled at its join.
+        // `None` on an unpersisted run, where nothing was parked.
+        graph_journal.clone(),
     );
     // #348: the deny gate is OUTERMOST, so a removed/denied `Agent`, `SendMessage`, MCP, or
     // `find_tools` call is refused before any by-name intercept can run it.
@@ -11612,5 +11658,27 @@ mod resume_plan_switch_246 {
         assert!(!resume_plans_from(|key| {
             (key == "JACK_GRAPH").then(|| "1".to_string())
         }));
+    }
+
+    /// #973 with #246: a row a promotion parked is NEVER left silently holding the sequence.
+    ///
+    /// Its child is gone with the restart, so the row stays `Paused` (restarting a plan behind a new
+    /// brief is #246's own defect) and the operator has to be told, in one line, why nothing behind
+    /// it starts. `None` when there is nothing to say — no empty `note:` in a resume that has none.
+    #[test]
+    fn a_parked_row_is_named_on_resume_and_never_silent() {
+        use super::parked_resume_note;
+        assert_eq!(parked_resume_note(0), None, "no note for no row");
+        let note = parked_resume_note(2).expect("a parked row is named");
+        assert!(note.starts_with("note: #973:"), "the note shape: {note}");
+        assert!(note.contains('2'), "it names HOW MANY: {note}");
+        assert!(
+            note.contains("PAUSED") && note.contains("JACK_RESUME_PLAN"),
+            "it says the rows wait for an operator and how to run them: {note}"
+        );
+        assert!(
+            note.contains("nothing behind them starts"),
+            "and that the sequence is held, which is why silence was wrong: {note}"
+        );
     }
 }
