@@ -6477,7 +6477,7 @@ impl HttpSageTransport {
     ) -> Result<String, SageError> {
         let mut waits = LESSON_ID_READBACK_DELAYS_MS.iter();
         loop {
-            let rows = self.list_domain_memories_full(domain)?;
+            let (rows, _complete) = self.list_domain_memories_full(domain)?;
             if let Some(row) = rows.iter().rev().find(|row| {
                 lesson_row_is_this_write(row, nonce, write_started_epoch_s, self.agent_id())
             }) {
@@ -6506,12 +6506,17 @@ impl HttpSageTransport {
     ///
     /// [`SageError::Transport`] when the node cannot be reached, [`SageError::Rejected`] on a
     /// non-200, [`SageError::Malformed`] when the body carries no `memories` array.
-    pub fn list_domain_memories(&self, domain: &str) -> Result<Vec<(String, String)>, SageError> {
-        Ok(self
-            .list_domain_memories_full(domain)?
-            .into_iter()
-            .map(|row| (row.memory_id, row.content))
-            .collect())
+    pub fn list_domain_memories(
+        &self,
+        domain: &str,
+    ) -> Result<(Vec<(String, String)>, bool), SageError> {
+        let (rows, complete) = self.list_domain_memories_full(domain)?;
+        Ok((
+            rows.into_iter()
+                .map(|row| (row.memory_id, row.content))
+                .collect(),
+            complete,
+        ))
     }
 
     /// #397: the `/v1/memory/list` rows with the fields the lesson read-back discriminates on.
@@ -6523,8 +6528,15 @@ impl HttpSageTransport {
     ///
     /// # Errors
     ///
-    /// As [`Self::list_domain_memories`].
-    fn list_domain_memories_full(&self, domain: &str) -> Result<Vec<LessonListRow>, SageError> {
+    /// As [`Self::list_domain_memories`], with whether the walk reached the domain's END.
+    ///
+    /// #968 p1: the boolean is the point of the pair. With it `false` the rows are a FRONT SLICE: the
+    /// pull may take them, but a push must not trust them as the domain's whole content. The walk
+    /// also writes no file, so the caller owns any marker and one walk can run without a disk.
+    fn list_domain_memories_full(
+        &self,
+        domain: &str,
+    ) -> Result<(Vec<LessonListRow>, bool), SageError> {
         // #957 P3: the route IS paginated. The observed capture names `offset` in the request and
         // `has_more` in the response (`conformance/fixtures/jack/sage-recall-wire.json`), so a
         // domain is read to its end by walking `offset` until the node says there is no more — one
@@ -6537,17 +6549,25 @@ impl HttpSageTransport {
         // may cap a page below `LESSON_LIST_LIMIT` (200 is the observed cap), and a nominal offset
         // would then step over the rows between the cap and the limit: 450 rows capped at 200 gave
         // 200 with a nominal walk and 450 with this one.
-        let mut offset = 0usize;
         // #964: ONE PAGE is bounded by the request timeout (60 s), but the PAGE COUNT alone does not
         // bound the walk: 50 pages at a 60 s deadline is 50 min, and this runs at session start. So
         // the pull gets its own budget. A page is only asked for while budget remains, and a pull
         // that runs out is NAMED rather than passed off as a complete set.
         let started = std::time::Instant::now();
+        // #968 p1: NO resume. The marker started every caller mid-domain, so the pull lost the
+        // NEWEST rows — and with them the read-back's own row, which is the newest — while the push
+        // compared against a list without its front and wrote sets that were already there: the old
+        // growth. Every walk starts at 0 again. What survives is the walk's own honesty: `complete`
+        // says whether it reached the end, and the caller decides what an incomplete one may be used
+        // for. The largest domain measured 202 rows, so the re-read costs one or two pages.
+        let mut offset = 0usize;
+        // Only the loop's own end conditions below set this.
+        let mut complete = false;
         for page in 0..LESSON_LIST_PAGES {
             if started.elapsed() >= LESSON_PULL_BUDGET {
                 jack_provider::debug::log(&format!(
-                    "#964: the `/v1/memory/list` walk for `{domain}` spent its {} s budget after \
-                     {page} pages ({} rows); the rest of the domain is not read this start",
+                    "#968: the `/v1/memory/list` walk for `{domain}` spent its {} s budget after \
+                     {page} pages ({} rows); the rest of the domain is not read",
                     LESSON_PULL_BUDGET.as_secs(),
                     out.len()
                 ));
@@ -6613,6 +6633,7 @@ impl HttpSageTransport {
             // `has_more: true` on an empty page would otherwise spin, because the offset (advanced by
             // the rows RECEIVED) can no longer move.
             if fetched == 0 {
+                complete = true;
                 break;
             }
             // The rows received, not the limit asked for: a capped page must not step over the rows
@@ -6624,6 +6645,7 @@ impl HttpSageTransport {
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             if !more {
+                complete = true;
                 break;
             }
             // The bound has the last word, and says so: a domain that outgrows it is NAMED rather
@@ -6636,9 +6658,109 @@ impl HttpSageTransport {
                 ));
             }
         }
-        // Newest-first pages, oldest-first for the caller (as before).
+        // Newest-first pages, oldest-first for the caller — on an incomplete walk too, so a partial
+        // read keeps the order the lesson store folds in.
         out.reverse();
-        Ok(out)
+        Ok((out, complete))
+    }
+}
+
+/// #968 p1: the walk keeps NO marker any more — the file belongs to the lesson store's health folder
+/// now, and a walk that held one here would sit under the node's own `~/.jack/sage`, past
+/// `JACK_CONFIG_DIR`, beside nothing else. Everything below is a test of the walk's own answer.
+#[cfg(test)]
+mod pull_marker_tests {
+    use super::egress_tests::{http_response, read_full_request, transport};
+    use super::*;
+
+    /// #968 p1 RED: a walk that reaches the domain's END says so.
+    ///
+    /// The flag is what the push is gated on, so a walk that reached the end must never report
+    /// `false` — that would silently stop every push in the product.
+    #[test]
+    fn a_walk_that_reaches_the_end_reports_complete() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
+        let addr = listener.local_addr().expect("stub node addr");
+        let server = std::thread::spawn(move || {
+            // Two pages, then `has_more: false` — a short domain, read out.
+            for page in 0..2 {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                let _request = read_full_request(&mut sock);
+                let body = format!(
+                    r#"{{"memories":[{{"memory_id":"m-{page}","content":"row {page}"}}],"has_more":{}}}"#,
+                    page == 0
+                );
+                let _ = sock.write_all(http_response("200 OK", &body).as_bytes());
+                let _ = sock.flush();
+            }
+        });
+        let transport = transport(&format!("http://127.0.0.1:{}", addr.port()));
+        let (rows, complete) = transport
+            .list_domain_memories("jack-lessons/jack/dev/recovery")
+            .expect("the walk runs");
+        let _ = server.join();
+        assert_eq!(rows.len(), 2, "both pages are read");
+        assert!(
+            complete,
+            "a walk that reached `has_more: false` IS complete"
+        );
+    }
+
+    /// #968 p1 RED: a walk the PAGE BOUND stops reports `incomplete`, and says so with rows still in
+    /// hand — the newest-first front slice the push must not be run against.
+    #[test]
+    fn a_walk_stopped_by_the_page_bound_reports_incomplete() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub node");
+        let addr = listener.local_addr().expect("stub node addr");
+        let server = std::thread::spawn(move || {
+            // Every page is full and always claims more, so only the bound can end the walk.
+            for page in 0..LESSON_LIST_PAGES {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    return;
+                };
+                // #968 p1: ANSWER the page before stopping. On the last page the old order accepted
+                // the walk's request and then returned without replying, so the client sat on a socket
+                // that was closed under it and the walk failed as "the node closed without answering"
+                // instead of ending on its page bound.
+                let _request = read_full_request(&mut sock);
+                let rows: Vec<String> = (0..LESSON_LIST_LIMIT)
+                    .map(|n| format!(r#"{{"memory_id":"m-{page}-{n}","content":"row"}}"#))
+                    .collect();
+                let body = format!(r#"{{"memories":[{}],"has_more":true}}"#, rows.join(","));
+                let _ = sock.write_all(http_response("200 OK", &body).as_bytes());
+                let _ = sock.flush();
+                if listen_done(page) {
+                    return;
+                }
+            }
+        });
+        let transport = transport(&format!("http://127.0.0.1:{}", addr.port()));
+        let (rows, complete) = transport
+            .list_domain_memories("jack-lessons/jack/dev/recovery")
+            .expect("the walk runs");
+        let _ = server.join();
+        assert!(
+            !rows.is_empty(),
+            "a cut walk still hands back the rows it has"
+        );
+        assert!(
+            !complete,
+            "a bound-stopped walk must NOT be passed off as complete"
+        );
+    }
+
+    /// A helper page-count check so the stub can stop before the test's `join` waits on a port
+    /// nobody asks for again.
+    fn listen_done(page: u32) -> bool {
+        page + 1 >= LESSON_LIST_PAGES
     }
 }
 
@@ -7266,7 +7388,7 @@ mod egress_tests {
         });
 
         let transport = transport(&format!("http://127.0.0.1:{}", addr.port()));
-        let rows = transport
+        let (rows, _complete) = transport
             .list_domain_memories("jack-lessons/jack/dev/recovery")
             .expect("the whole domain is readable");
         let _ = server.join();
@@ -7378,7 +7500,7 @@ mod egress_tests {
         });
 
         let transport = transport(&format!("http://127.0.0.1:{}", addr.port()));
-        let rows = transport
+        let (rows, _complete) = transport
             .list_domain_memories("jack-lessons/jack/dev/recovery")
             .expect("the whole domain is readable");
         let offsets = seen.lock().unwrap().clone();
@@ -7441,7 +7563,7 @@ mod egress_tests {
         });
 
         let transport = transport(&format!("http://127.0.0.1:{}", addr.port()));
-        let rows = transport
+        let (rows, _complete) = transport
             .list_domain_memories("jack-lessons/jack/dev/recovery")
             .expect("the domain is readable");
         let _ = server.join();
@@ -8510,7 +8632,7 @@ mod egress_tests {
     }
 
     /// The **node-embed** path (no dedicated embedder): `/v1/embed` `{text}`.
-    fn transport(endpoint: &str) -> HttpSageTransport {
+    pub(super) fn transport(endpoint: &str) -> HttpSageTransport {
         let config = HttpSageConfig {
             endpoint: endpoint.to_string(),
             embed_endpoint: endpoint.to_string(),
@@ -9448,7 +9570,7 @@ mod egress_tests {
     }
 
     /// One `HTTP/1.1` response with a JSON body.
-    fn http_response(status_line: &str, body: &str) -> String {
+    pub(super) fn http_response(status_line: &str, body: &str) -> String {
         format!(
             "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
@@ -9464,7 +9586,7 @@ mod egress_tests {
     /// single `read()` can return the head alone; closing then would leave the body unread in the
     /// socket's receive queue, and the kernel answers with an RST that the client's `read_to_end`
     /// surfaces as `Connection reset by peer` instead of the canned response.
-    fn read_full_request(sock: &mut std::net::TcpStream) -> String {
+    pub(super) fn read_full_request(sock: &mut std::net::TcpStream) -> String {
         use std::io::Read;
         let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
         let mut buf: Vec<u8> = Vec::new();
@@ -9532,7 +9654,7 @@ mod egress_tests {
     }
 
     /// The **path** of a recorded HTTP request (`POST /v1/memory/submit HTTP/1.1` -> that path).
-    fn request_path(raw: &str) -> String {
+    pub(super) fn request_path(raw: &str) -> String {
         raw.lines()
             .next()
             .and_then(|line| line.split_whitespace().nth(1))

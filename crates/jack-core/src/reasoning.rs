@@ -1495,6 +1495,11 @@ pub struct RecoveryState<'a> {
     /// this path: the class is known where the state is built, and a fifth consumer should not have
     /// to classify the text again to learn something the producer already decided.
     pub refused: bool,
+    /// #957 A: the situation KEY, `tool/class/family`, from [`crate::situation_key`].
+    ///
+    /// Carried as a fact for the same reason as [`Self::refused`]: the class is typed where the
+    /// state is built, so nothing downstream classifies prose again to learn it.
+    pub situation_key: &'a str,
 }
 
 impl RecoveryState<'_> {
@@ -1580,6 +1585,8 @@ pub fn recovery_choice(state: &RecoveryState<'_>, settings: ReasoningSettings) -
         options,
         // Recovery never completes a task: no option is exempt from AVOID (§7.4.1).
         completing: None,
+        // #957 A: the key the agent's seam stamped from the typed class, carried into the journal.
+        situation_key: Some(state.situation_key.to_string()).filter(|key| !key.is_empty()),
     })
 }
 
@@ -2369,6 +2376,8 @@ pub fn done_or_continue_choice(
         },
         options,
         completing,
+        // #957 A: done-or-continue carries no typed failure class, so it stamps no key.
+        situation_key: None,
     })
 }
 
@@ -4111,6 +4120,7 @@ mod done_or_continue_tests {
         memory: Vec<(String, String, bool)>,
     ) -> ChoiceLine {
         ChoiceLine {
+            key: String::new(),
             seq: 0,
             state: state.into(),
             options: DONE_OR_CONTINUE_KINDS
@@ -7574,8 +7584,11 @@ impl Generation {
                 .iter()
                 .map(|lesson| json!({
                     "id": lesson.id,
-                    "when": lesson.cue,
-                    "lesson": lesson.instruction,
+                    // #957 (security's look back at #964): bounded HERE at write, not only on the
+                    // read, so what lands in the store is already a note and already masked — a
+                    // later reader of the raw file sees the same text the harness would.
+                    "when": bounded_lesson_text(lesson.cue.clone()),
+                    "lesson": bounded_lesson_text(lesson.instruction.clone()),
                     "prefer": lesson.prefer,
                     "avoid": lesson.avoid,
                     "stored_rank": lesson.stored_rank,
@@ -7636,15 +7649,23 @@ pub const LESSON_TEXT_CHARS: usize = 600;
 /// reader can tell a short lesson from a truncated one.
 pub const LESSON_TEXT_CUT: &str = " […]";
 
-/// #964 M2: `text`, cut to [`LESSON_TEXT_CHARS`] with [`LESSON_TEXT_CUT`] when it was longer.
+/// #964 M2: `text`, masked and cut to [`LESSON_TEXT_CHARS`] with [`LESSON_TEXT_CUT`] when longer.
 ///
-/// On CHAR boundaries, so a multi-byte character is never split.
+/// Masking is #957 (security's look back at #964): a lesson's words are frequently copied out of a
+/// tool output, so a key or token can be sitting in the `when` clause — and a lesson is re-emitted
+/// into every rewrite block of every turn that scope serves, so it leaks for the life of the set.
+/// Same reason and same order as [`bounded_failure_text`]: mask FIRST, cut second, because
+/// `[REDACTED]` is longer than what it replaces and cutting first would let the result outgrow the
+/// cap. Both fields go through this one helper so the two can never drift.
+///
+/// The cut is on CHAR boundaries, so a multi-byte character is never split.
 #[must_use]
 pub fn bounded_lesson_text(text: String) -> String {
-    if text.chars().count() <= LESSON_TEXT_CHARS {
-        return text;
+    let masked = crate::redact::redact_secrets(&text);
+    if masked.chars().count() <= LESSON_TEXT_CHARS {
+        return masked;
     }
-    let mut cut: String = text.chars().take(LESSON_TEXT_CHARS).collect();
+    let mut cut: String = masked.chars().take(LESSON_TEXT_CHARS).collect();
     cut.push_str(LESSON_TEXT_CUT);
     cut
 }
@@ -7983,6 +8004,9 @@ pub const FAILURE_RESULT_CHARS: usize = 200;
 pub struct FailureRecord {
     /// The kind the failing step took, or `unknown`.
     pub kind: String,
+    /// #957 A: the closed situation KEY, `tool/class/family`, stamped by the loop where the class was
+    /// typed. This is what makes a record countable; `situation` below is the prose beside it.
+    pub key: String,
     /// The situation it was blocked in, matched as the consult matches one. Empty when unknown.
     pub situation: String,
     /// How the turn ended, as [`Outcome::as_str`].
@@ -8000,6 +8024,8 @@ impl FailureRecord {
         json!({
             "record": FAILURE_RECORD,
             "kind": self.kind,
+            // #957 A: the key beside the prose, so a count is a field lookup.
+            "key": self.key,
             "situation": self.situation,
             "outcome": self.outcome,
             "result": self.result,
@@ -8020,6 +8046,13 @@ impl FailureRecord {
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
+                .to_string(),
+            // #957 A: a record written before the key existed reads `""` rather than failing, so an
+            // old scope file stays readable and its keeper is upgraded on the next write.
+            key: value
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
                 .to_string(),
             situation: value
                 .get("situation")
@@ -8109,6 +8142,9 @@ pub fn failure_record(input: &RewriteInput, outcome: Outcome) -> FailureRecord {
     );
     FailureRecord {
         kind,
+        // #957 A: the key the record already carried, so the failure row is countable by field
+        // rather than by matching the prose of `situation` below.
+        key: blocker.map(|line| line.key.clone()).unwrap_or_default(),
         situation,
         outcome: outcome.as_str().to_string(),
         result,
@@ -10273,6 +10309,9 @@ fn build_record(
         generation: None,
         options: recorded_options(choice),
         completing: choice.completing.clone(),
+        // #957 A: the key the producer stamped, so the journal row and the failure record built
+        // from it name the same situation.
+        situation_key: choice.situation_key.clone().unwrap_or_default(),
         prefilter,
         matched: matched.to_vec(),
         directives: verdict.directives.clone(),
@@ -12997,6 +13036,12 @@ pub struct ChoiceLine {
     /// the input. Filling it with the goal id here would put a task name where the rewrite expects
     /// state, which is exactly the task-specific context §9.3 asks it not to learn from.
     pub state: String,
+    /// #957 A: the situation KEY that was stamped at the choice, when one was.
+    ///
+    /// Filled from the record's own `situation_key` (see [`Self::from_record`]): the record is
+    /// written where the class was typed, so the key survives into the failure record instead of
+    /// being recovered from `state`'s prose.
+    pub key: String,
     /// The options offered, with the description each was shown by (review B2).
     pub options: Vec<OptionLine>,
     /// Whether this step was **forced** (review R3), as a field the **producer** sets.
@@ -13075,6 +13120,8 @@ impl ChoiceLine {
         }
         Self {
             seq: record.seq,
+            // #957 A: the key is the record's own closed field, so it survives into a failure row.
+            key: record.situation_key.clone(),
             // The journal records the goal id, not the rendered state; the harness that holds the
             // `Choice` fills this in. See the field docs.
             state: String::new(),
@@ -14911,6 +14958,7 @@ mod tests {
     #[test]
     fn decision_latency_and_ceiling_are_journaled() {
         let record = ChoiceRecord {
+            situation_key: String::new(),
             seq: 4,
             ts: 10,
             domain: "recovery".to_string(),
@@ -15465,6 +15513,7 @@ mod tests {
     fn remaining_labels_keep_their_original_letters() {
         let all = ["A", "B", "C", "D"];
         let choice = Choice {
+            situation_key: None,
             domain: maze_domain_spec(),
             goal: ChoiceGoal {
                 id: "maze-1".to_string(),
@@ -15521,6 +15570,7 @@ mod tests {
     #[test]
     fn a_maze_frame_after_a_removal_lists_the_survivors_by_their_own_letters() {
         let choice = Choice {
+            situation_key: None,
             domain: maze_domain_spec(),
             goal: ChoiceGoal {
                 id: "maze-1".to_string(),
@@ -15596,6 +15646,7 @@ mod tests {
     #[test]
     fn a_maze_frame_with_every_option_avoided_removes_nothing_and_shows_all() {
         let choice = Choice {
+            situation_key: None,
             domain: maze_domain_spec(),
             goal: ChoiceGoal {
                 id: "maze-1".to_string(),
@@ -15677,6 +15728,7 @@ mod tests {
             })
             .collect();
         let directive_choice = Choice {
+            situation_key: None,
             domain: domain.clone(),
             goal: ChoiceGoal {
                 id: "maze-1".to_string(),
@@ -15728,6 +15780,7 @@ mod tests {
             })
             .collect();
         let decision_choice = Choice {
+            situation_key: None,
             domain,
             goal: ChoiceGoal {
                 id: "maze-2".to_string(),
@@ -17492,6 +17545,41 @@ mod tests {
         );
     }
 
+    /// #957 (security's look back at #964): a lesson's words are usually lifted out of a tool
+    /// output, so they are masked AND bounded when the lesson is **written** — a leak there is
+    /// re-emitted into every rewrite block of every turn the scope serves, not just once.
+    #[test]
+    fn a_lesson_text_is_masked_and_bounded_at_write() {
+        let mut lesson = a_lesson("l0");
+        lesson.cue = "the call failed with API_KEY=sk-live-abcdef123456".to_string();
+        lesson.instruction = format!("PREFER narrow: {}", "x".repeat(LESSON_TEXT_CHARS * 2));
+        let generation = Generation::new(1, vec![lesson], None, JACK_LESSONS_PER_SET)
+            .expect("one lesson is within the cap");
+        let stored = generation.to_value();
+        let written = &stored["lessons"][0];
+
+        let when = written["when"].as_str().expect("a when clause");
+        assert!(
+            when.contains("[REDACTED]"),
+            "the cue's key is masked at write: {when:?}"
+        );
+        assert!(
+            !when.contains("sk-live-abcdef123456"),
+            "the key itself is gone: {when:?}"
+        );
+
+        let text = written["lesson"].as_str().expect("a lesson");
+        assert!(
+            text.ends_with(LESSON_TEXT_CUT),
+            "a long instruction is marked as cut: {text:?}"
+        );
+        assert!(
+            text.chars().count() <= LESSON_TEXT_CHARS + LESSON_TEXT_CUT.chars().count(),
+            "the stored text stays at the cap plus the mark; got {} chars",
+            text.chars().count()
+        );
+    }
+
     /// §6.3: numbers are never reused — the next candidate is `max + 1`, not `len + 1`. With a
     /// rejected generation leaving a gap, `len + 1` would hand out a number already taken.
     #[test]
@@ -18831,6 +18919,7 @@ mod tests {
 
     fn choice_of(options: Vec<ChoiceOption>) -> Choice {
         Choice {
+            situation_key: None,
             domain: test_domain(),
             goal: ChoiceGoal {
                 id: "goal".into(),
@@ -21629,6 +21718,7 @@ mod tests {
     fn the_rewrite_input_keeps_the_newest_sixty_choices() {
         let lines = (0..70_u64)
             .map(|i| ChoiceLine {
+                key: String::new(),
                 seq: i,
                 state: String::new(),
                 options: vec![OptionLine {
@@ -21667,6 +21757,7 @@ mod tests {
     #[test]
     fn the_rewrite_message_shows_the_attempt_and_the_lessons_held() {
         let line = ChoiceLine {
+            key: String::new(),
             seq: 3,
             state: "step 3".into(),
             options: vec![
@@ -21741,6 +21832,7 @@ mod tests {
     #[test]
     fn a_forced_step_renders_as_its_own_line_with_its_result_and_cost() {
         let line = ChoiceLine {
+            key: String::new(),
             seq: 7,
             state: String::new(),
             options: vec![OptionLine {
@@ -21786,6 +21878,7 @@ mod tests {
     #[test]
     fn a_code_forced_step_with_several_options_names_the_taken_option() {
         let line = ChoiceLine {
+            key: String::new(),
             seq: 4,
             state: String::new(),
             options: vec![
@@ -21836,6 +21929,7 @@ mod tests {
     #[test]
     fn a_completing_option_taken_outside_the_shown_set_still_renders_its_text() {
         let line = ChoiceLine {
+            key: String::new(),
             seq: 9,
             state: String::new(),
             // Neither option is the one code took.
@@ -21886,6 +21980,7 @@ mod tests {
     #[test]
     fn an_absent_result_or_cost_is_omitted_rather_than_rendered_as_unrecorded() {
         let line = ChoiceLine {
+            key: String::new(),
             seq: 2,
             state: String::new(),
             options: vec![OptionLine {
@@ -22615,6 +22710,7 @@ mod tests {
                     })
                     .unwrap_or_default();
                 ChoiceLine {
+                    key: String::new(),
                     seq: step["n"].as_u64().unwrap_or_default(),
                     state: String::new(),
                     options,
@@ -22819,6 +22915,7 @@ mod tests {
         let map = "A.?\n..G\n\nat (0, 0); exits here: ES\n\
                    A=you .=visited *=frontier b=beacon o=one-way-tile G=goal ?=unknown";
         let choice = Choice {
+            situation_key: None,
             domain: maze_domain_spec(),
             goal: ChoiceGoal {
                 id: "maze-1".to_string(),
@@ -23880,6 +23977,8 @@ mod tests {
             round_calls: 1,
             round_failed: 1,
             refused: false,
+            // #957 A: what the agent's own seam stamps for this failure.
+            situation_key: "Bash/nonzero-exit/test-run",
         }
     }
 
@@ -25101,6 +25200,7 @@ mod outcome_grounded_752_tests {
 
     fn a_line(seq: u64, pick: &str, text: &str) -> ChoiceLine {
         ChoiceLine {
+            key: String::new(),
             seq,
             state: String::new(),
             options: vec![OptionLine {
@@ -25261,6 +25361,7 @@ mod count_fill_752_tests {
     /// One witnessed step: the option `kind` was offered on one label and that label was taken.
     fn a_step(seq: u64, kind: &str) -> ChoiceLine {
         ChoiceLine {
+            key: String::new(),
             seq,
             state: String::new(),
             options: vec![OptionLine {
@@ -26084,6 +26185,7 @@ mod exploration_tests {
     /// The recovery domain: four kinds, `stop` declared the give-up kind (line 864).
     fn a_choice(kinds: &[(&str, &str)]) -> Choice {
         Choice {
+            situation_key: None,
             domain: recovery_spec(),
             goal: ChoiceGoal {
                 id: RECOVERY_GOAL_ID.to_string(),

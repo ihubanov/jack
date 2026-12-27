@@ -769,6 +769,11 @@ pub struct Choice {
     /// the rewrite's forced line names only the option that was taken. Behaviour is therefore
     /// identical to taking it outside the six, and the record stays lossless.
     pub completing: Option<String>,
+    /// #957 A: the closed situation KEY, `tool/class/family`, when the producer knows one.
+    ///
+    /// Carried on the choice so the journal — and the failure record built from it — can count the
+    /// situation instead of reading the prose of `known`. `None` is the counted-miss case.
+    pub situation_key: Option<String>,
 }
 
 impl Choice {
@@ -1467,6 +1472,11 @@ pub struct ChoiceRecord {
     pub options: Vec<RecordedOption>,
     /// The code-proved completing option, if any (§7.4.1).
     pub completing: Option<String>,
+    /// #957 A: the situation KEY, `tool/class/family`, or `""` when the producer knew none.
+    ///
+    /// A closed field rather than prose, so a later pass counts a situation by lookup. Empty on
+    /// every record written before the key existed, which reads as unknown rather than failing.
+    pub situation_key: String,
     /// The pre-filter's decision (§7.2).
     pub prefilter: Prefilter,
     /// The lessons the matcher selected, per-option top two, de-duplicated, cut to four (§7.2).
@@ -1569,6 +1579,7 @@ impl ChoiceRecord {
             "t": "choice",
             "seq": self.seq,
             "ts": self.ts,
+            "situation_key": self.situation_key,
             "domain": self.domain,
             "goal_id": self.goal_id,
             "generation": self.generation,
@@ -1705,6 +1716,11 @@ impl ChoiceRecord {
             generation: opt_u64(v, "generation"),
             options,
             completing: opt_str(v, "completing"),
+            situation_key: v
+                .get("situation_key")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
             prefilter: match v.get("prefilter") {
                 Some(inner) => Prefilter::from_value(inner)?,
                 Option::None => Prefilter::default(),
@@ -1966,6 +1982,7 @@ mod tests {
                 alternative("C", "stop", "recovery"),
             ],
             completing: Option::None,
+            situation_key: Option::None,
         }
     }
 
@@ -1991,6 +2008,7 @@ mod tests {
                 alternative("B", "goal", "exits"),
             ],
             completing: Some("B".to_string()),
+            situation_key: Option::None,
         };
         maze.domain.bounds.choices = ChoiceBound::Unlimited;
         maze.domain.bounds.latency = LatencyBound::None;
@@ -2217,6 +2235,7 @@ mod tests {
                 match_text: "retry".to_string(),
             }],
             completing: Option::None,
+            situation_key: String::new(),
             prefilter: Prefilter::default(),
             matched: Vec::new(),
             directives: Vec::new(),
@@ -2283,6 +2302,7 @@ mod tests {
                 },
             ],
             completing: Option::None,
+            situation_key: String::new(),
             prefilter: Prefilter {
                 passed: true,
                 survivors: 2,
@@ -2346,6 +2366,7 @@ mod tests {
             generation: Option::None,
             options: Vec::new(),
             completing: Option::None,
+            situation_key: String::new(),
             prefilter: Prefilter::default(),
             matched: Vec::new(),
             directives: Vec::new(),
@@ -2380,6 +2401,7 @@ mod tests {
             generation: Option::None,
             options: Vec::new(),
             completing: Option::None,
+            situation_key: String::new(),
             prefilter: Prefilter::default(),
             matched: Vec::new(),
             directives: Vec::new(),

@@ -667,6 +667,10 @@
         },
         {
           "name": "JACK_LESSONS_DIR",
+          "path": "crates/jack-cli/src/vitals.rs"
+        },
+        {
+          "name": "JACK_LESSONS_DIR",
           "path": "crates/jack-config/src/lib.rs"
         },
         {
@@ -1136,6 +1140,10 @@
         {
           "name": "JACK_STALL_TERMINATE",
           "path": "crates/jack-core/src/stall_terminate.rs"
+        },
+        {
+          "name": "JACK_STATE_DIR",
+          "path": "crates/jack-sage/src/wire.rs"
         },
         {
           "name": "JACK_SUBTASK_STALL_SECS",

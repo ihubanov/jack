@@ -295,6 +295,9 @@ pub mod self_corrections;
 // #807: the per-reply detection cap, re-exported where the detecting call site reads it.
 pub use self_corrections::SELF_CORRECTIONS_MAX_PER_TURN;
 pub mod session;
+// #957 A: the situation KEY — the closed `tool/class/family` token that replaces prose as the thing
+// a lesson matches on. Written by code where the class is typed, never parsed out of a `when`.
+pub mod situation_key;
 // #680: the terminating stall arm — a run whose rounds stop changing anything is ENDED rather
 // than left to loop. Deliberately separate from `planner`: a stall signal is not a planning
 // decision, and treating it as one is how #606's detector came to spend more calls instead of

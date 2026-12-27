@@ -432,7 +432,7 @@ pub fn is_no_match_exit(command: &str, message: &str) -> bool {
 /// The last command in a shell line: Bash reports the exit status of the last command it runs, so
 /// that is the command whose exit semantics `Exit code <N>` carries. Quote-aware so a quoted
 /// separator is data, and redirections (`2>&1`, `&>`) are not mistaken for separators.
-fn last_command_segment(command: &str) -> Option<String> {
+pub fn last_command_segment(command: &str) -> Option<String> {
     let mut segments: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
