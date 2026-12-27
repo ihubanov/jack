@@ -1590,10 +1590,56 @@ fn parked_marker_id(subtask: &str, spawn_id: &str) -> String {
     format!("{subtask}#parked-{spawn_id}")
 }
 
+/// Whether a park marker still stands for a running child (#977).
+///
+/// A marker is a `Node`, so it carries no state of its own until something puts one on it — and the
+/// resume does exactly that: past a restart the child is gone and the promise "still running out of
+/// sight" died with it, so [`end_parked_marker`] retires the marker. `Dropped` is the state it
+/// writes: the work is not coming back (it was a background child, not this session's) and it did
+/// not finish either. A marker in any other state — including none at all — still stands.
+#[must_use]
+pub fn park_is_live(graph: &Graph, marker: &jack_graph::Node) -> bool {
+    graph.state(&marker.id) != Some(NodeState::Dropped)
+}
+
+/// Retire every live park marker of `row`, so the row stops reading as "running in the background".
+///
+/// Called from the resume path, the only place that knows the child is gone. The row keeps its own
+/// state — a `Paused` row is the operator's to decide on — and only the promise of a running child
+/// is withdrawn: [`parked_row_for`] then answers `None` for the dead spawn, so a late report settles
+/// nothing, and the report block reads the row as `paused`, waiting on a decision.
+///
+/// Answers how many markers it retired. Best-effort like the rest of the reclaim: a journal that
+/// cannot record the retirement leaves the row exactly as it was.
+pub fn end_parked_marker(journal: &Journal, graph: &Graph, row: &str, ts: u64) -> usize {
+    let mut ended = 0;
+    for marker in graph.nodes() {
+        if marker
+            .fields
+            .get("subtask")
+            .and_then(serde_json::Value::as_str)
+            == Some(row)
+            && marker.id.contains("#parked-")
+            && park_is_live(graph, marker)
+            && journal
+                .append(&GraphEvent::State {
+                    id: marker.id.clone(),
+                    state: NodeState::Dropped,
+                    ts,
+                })
+                .is_ok()
+        {
+            ended += 1;
+        }
+    }
+    ended
+}
+
 /// The row parked for `spawn_id`, if this graph holds one (#973).
 ///
 /// Answering `None` for an unknown spawn is what keeps an ordinary background child — one no plan
-/// ever dispatched — out of the settle path entirely.
+/// ever dispatched — out of the settle path entirely. A retired marker (#977) answers `None` too: the
+/// resume ended that park, so a child that reported afterwards has nothing left to settle.
 #[must_use]
 pub fn parked_row_for(graph: &Graph, spawn_id: &str) -> Option<String> {
     graph
@@ -1601,6 +1647,7 @@ pub fn parked_row_for(graph: &Graph, spawn_id: &str) -> Option<String> {
         .find(|node| {
             node.fields.get("spawn").and_then(serde_json::Value::as_str) == Some(spawn_id)
                 && node.id.contains("#parked-")
+                && park_is_live(graph, node)
         })
         .and_then(|node| {
             node.fields
@@ -1616,6 +1663,10 @@ pub fn parked_row_for(graph: &Graph, spawn_id: &str) -> Option<String> {
 /// (it knows the spawn and asks which row), while the report wants the opposite direction — this row,
 /// and is it running out of sight. One helper so the shape of the marker is spelled in one place; a
 /// `Paused` row is only "running in the background" when this answers `Some`.
+///
+/// A retired marker (#977) answers `None`: the resume ended that park because the child is gone, so
+/// the row is back to being a plain `Paused` row — the operator's to decide on, and counted as
+/// waiting in the block rather than as still running.
 #[must_use]
 pub fn parked_marker_for<'a>(graph: &'a Graph, row: &str) -> Option<&'a jack_graph::Node> {
     graph.nodes().find(|node| {
@@ -1624,6 +1675,7 @@ pub fn parked_marker_for<'a>(graph: &'a Graph, row: &str) -> Option<&'a jack_gra
             .and_then(serde_json::Value::as_str)
             == Some(row)
             && node.id.contains("#parked-")
+            && park_is_live(graph, node)
     })
 }
 

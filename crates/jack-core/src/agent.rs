@@ -814,6 +814,44 @@ fn bound_continuation_nudge(advertised: &[ToolDefinition]) -> String {
 /// inference was spent — which is what the §9 A/B counts.
 const PLANNER_STEER_PREFIX: &str = "[planner] The task graph branched. Re-plan it before continuing: use this to prioritise, prune, or spawn the open subtasks rather than repeating the last step. ";
 
+/// #981: the marker a plan goes back under when it does NOT pay to decompose it (#782).
+///
+/// The `[planner]` family is kept deliberately: the prefix's documented meaning is "exactly one
+/// planner inference was spent", and that is as true of a hint as of a re-plan — the §9 A/B count
+/// must see both. What changes is the body: nothing was journaled, so the plan is not the pool's,
+/// and the wording says so. `pays_to_decompose` refused the plan because the pool cannot OVERLAP
+/// its rows; it never said the ORDER was worthless, and the main thread is the one that will run it.
+const PLANNER_HINT_PREFIX: &str = "[planner] This plan is a serial chain — every step waits on the one before it — so no helpers were spawned. Work these steps yourself, in this order, one after the other: ";
+
+/// #981: the steps of a decomposition that is not worth journaling, as a hint for the main thread.
+///
+/// A declined plan is not dropped with the inference that bought it: the rows go back in order, with
+/// the same claim each one carries in the decomposition steer, so the worker knows which steps write
+/// and which only read. `None` for an empty plan, which the caller already filtered.
+fn serial_hint(nodes: &[crate::planner::PlannedNode]) -> Option<String> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut text = String::from(PLANNER_HINT_PREFIX);
+    for (index, node) in nodes.iter().enumerate() {
+        let claim = match node.files.as_deref() {
+            Some([]) => " (reads only)".to_string(),
+            Some(files) => format!(" (writes {})", files.join(", ")),
+            None => " (write set unknown)".to_string(),
+        };
+        text.push_str(&format!("{}. {}{claim}\n", index + 1, node.summary));
+    }
+    Some(text)
+}
+
+/// #981: put a re-plan body under [`PLANNER_STEER_PREFIX`], leaving an already-complete text alone.
+///
+/// The steer body and its marker travel together so `spend_decomposition` can hand back either
+/// wording — the re-plan's or a serial hint's — without the caller having to know which one it got.
+fn replan_steer(body: Option<String>) -> Option<String> {
+    body.map(|body| format!("{PLANNER_STEER_PREFIX}{body}"))
+}
+
 /// #611 Stage 2: the most planner inferences one run may spend. Every other retry seam in this
 /// file is bounded per run for the same reason: a graph that keeps reporting `Repeating` must not
 /// turn one stagnating run into an unbounded spend of planner turns.
@@ -14709,8 +14747,9 @@ impl Agent {
             return self.spend_decomposition(&graph, &frontier, planner.as_ref());
         }
         // Defaulted, not propagated: a planner that fails declines to re-plan, and the loop
-        // continues as it would have. A re-plan is an improvement, never a requirement.
-        planner.plan(&graph, &frontier)
+        // continues as it would have. A re-plan is an improvement, never a requirement. #981: the
+        // prefix rides here too, so every planner shape hands the caller finished text.
+        replan_steer(planner.plan(&graph, &frontier))
     }
 
     /// #932/#942: the subtasks a stop left UNDONE, as their summaries — what the harness line names
@@ -14937,7 +14976,16 @@ impl Agent {
                      main thread",
                     planned.len()
                 ));
-                return None;
+                // #981: the plan is not journaled, but it is not THROWN AWAY either. The inference
+                // was already spent, and what it bought is the ORDER — which the main thread did
+                // not have. It goes back as a hint: no graph, no pool, no child agents, and the
+                // steps named in the order they have to happen. `pays_to_decompose` says the pool
+                // could not overlap these rows; it never said the order was worthless.
+                //
+                // Nothing is charged to the graph here, so the next iteration's fingerprint is
+                // unchanged and `replan.inputs_changed` refuses to repeat the same hint: the hint
+                // rides the steer slot ONCE, on the far side of `replan.spend` in the caller.
+                return serial_hint(&decomposition.nodes);
             }
             for event in &events {
                 if journal.append(event).is_err() {
@@ -14964,7 +15012,7 @@ impl Agent {
             };
             text.push_str(&format!("{}. {}{claim}\n", index + 1, node.summary));
         }
-        Some(text)
+        replan_steer(Some(text))
     }
 
     /// Mint the `Goal` node the arriving brief needs, when the graph holds no unsatisfied one (#796).
@@ -15365,9 +15413,7 @@ impl Agent {
         if let Some(plan) = self.planner_steer(evidence, observer) {
             messages.push(Message {
                 role: Role::User,
-                content: vec![ContentBlock::Text {
-                    text: format!("{PLANNER_STEER_PREFIX}{plan}"),
-                }],
+                content: vec![ContentBlock::Text { text: plan }],
                 is_meta: true,
                 origin: Origin::HarnessContinuation,
             });
@@ -24584,7 +24630,7 @@ mod tests {
         };
 
         // Every static opener this crate writes onto an open turn.
-        let statics: [(&str, &str); 15] = [
+        let statics: [(&str, &str); 16] = [
             ("EMPTY_REPLY_RETRY", EMPTY_REPLY_RETRY),
             ("BLANK_REPLY_RETRY", BLANK_REPLY_RETRY),
             ("DEGENERATE_RETRY", DEGENERATE_RETRY),
@@ -24593,6 +24639,9 @@ mod tests {
             ("EMPTY_CAP_RETRY", EMPTY_CAP_RETRY),
             ("REPORT_BACK_NUDGE", REPORT_BACK_NUDGE),
             ("PLANNER_STEER_PREFIX", PLANNER_STEER_PREFIX),
+            // #981: rides the same `[planner]` family, and must be recognised as harness words for
+            // the same reason — otherwise a hint replays as operator prose.
+            ("PLANNER_HINT_PREFIX", PLANNER_HINT_PREFIX),
             ("DELIVER_STEER_PREFIX", DELIVER_STEER_PREFIX),
             ("COMPANION_NOTE_PREFIX", COMPANION_NOTE_PREFIX),
             ("COMPANION_STEER_PREFIX", COMPANION_STEER_PREFIX),
