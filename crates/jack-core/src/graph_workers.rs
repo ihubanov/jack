@@ -120,7 +120,9 @@ pub fn ready_subtasks(graph: &Graph) -> Vec<String> {
 ///
 /// Both callers need the same answer: [`ready_subtasks`] offers this order, and [`safe_round`] walks
 /// it to find where the sequence stops, so a row that is holding the sequence is visible there.
-fn ordered_subtasks(graph: &Graph) -> Vec<&jack_graph::Node> {
+/// `crate::done_rows` reads it too (#977): the list it shows the lead is cut at twelve, and it must
+/// cut by the plan rather than by a hash map's order.
+pub(crate) fn ordered_subtasks(graph: &Graph) -> Vec<&jack_graph::Node> {
     let mut rows: Vec<&jack_graph::Node> = graph
         .nodes()
         .filter(|node| node.kind == NodeKind::Subtask)
