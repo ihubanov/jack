@@ -36,7 +36,7 @@
 //! A file read stays the read ledger's line and an action stays the progress ledger's line: neither
 //! ledger is restated here, so the three blocks never say the same thing twice.
 
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 
 use crate::read_ledger::truncate_chars;
 
@@ -61,6 +61,7 @@ pub(crate) fn findings_message(messages: &[Message]) -> Option<Message> {
         role: Role::User,
         content: vec![ContentBlock::Text { text }],
         is_meta: true,
+        origin: Origin::Report,
     })
 }
 
@@ -209,6 +210,7 @@ mod tests {
 
     fn text(role: Role, body: &str, is_meta: bool) -> Message {
         Message {
+            origin: Origin::Legacy,
             role,
             content: vec![ContentBlock::Text {
                 text: body.to_string(),
@@ -226,6 +228,7 @@ mod tests {
                 input,
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -239,6 +242,7 @@ mod tests {
                 is_error,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }
     }
 

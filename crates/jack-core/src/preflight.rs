@@ -29,7 +29,7 @@
 //! door (spec §5). `blocking_refusal` stays unused, and this module leaves it that way.
 
 use jack_context::{estimate_text, estimate_tokens, estimate_value};
-use jack_provider::{ContentBlock, Message, ToolDefinition};
+use jack_provider::{ContentBlock, Message, Origin, ToolDefinition};
 
 /// The heading `crate::session_facts` uses to introduce the discovered-skills catalog.
 ///
@@ -337,6 +337,7 @@ pub fn narrow_memory_messages(messages: &[Message], budget: u64) -> (Vec<Message
             role: message.role,
             content: vec![ContentBlock::Text { text: narrowed }],
             is_meta: true,
+            origin: Origin::Harness,
         });
     }
     (out, cut)
@@ -428,6 +429,7 @@ mod tests {
                 text: text.to_string(),
             }],
             is_meta: true,
+            origin: Origin::Legacy,
         }
     }
 

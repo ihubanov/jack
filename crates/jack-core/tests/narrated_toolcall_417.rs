@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, TurnOutcome, TurnVerdict};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
+use jack_provider::{ContentBlock, Event, Message, Origin, Quirks, Role, StopReason};
 
 /// The recorded reply, verbatim.
 const RECORDED_REPLY: &str = "\n</ invoke>\n</calls>";
@@ -35,6 +35,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

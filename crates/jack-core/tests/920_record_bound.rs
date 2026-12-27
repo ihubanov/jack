@@ -19,7 +19,7 @@ use jack_core::session::{
     Session, SessionStore, IMAGE_RECORD_MAX_IMAGE_BYTES, IMAGE_RECORD_TOOL_BUDGET_BYTES,
     IMAGE_RECORD_TOOL_MAX_COUNT,
 };
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 use serde_json::json;
 
 /// A scratch home + cwd pair that is unique per test process.
@@ -58,6 +58,7 @@ fn tool_result(images: &[usize]) -> Message {
             is_error: false,
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -76,6 +77,7 @@ fn sampling_answer(size: usize) -> Message {
             },
         ],
         is_meta: false,
+        origin: Origin::Legacy,
     }
 }
 
@@ -379,6 +381,7 @@ fn a_malformed_tool_image_is_not_filed() {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::Operator,
         })
         .unwrap();
 

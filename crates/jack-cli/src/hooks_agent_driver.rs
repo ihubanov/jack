@@ -37,7 +37,7 @@ use jack_core::{Agent, AgentConfig};
 use jack_hooks::agent::{AgentVerdict, VerdictSlot};
 use jack_hooks::Hook;
 use jack_perm::{NoNestedJackEngine, PermissionEngine, ReadOnlyBashEngine, WorkspaceTrust};
-use jack_provider::{ContentBlock, Message, Provider, Role, ToolDefinition};
+use jack_provider::{ContentBlock, Message, Origin, Provider, Role, ToolDefinition};
 use jack_tools::{Outcome, Tool, ToolContext, ToolRuntime};
 
 use crate::turn::PermittedRunner;
@@ -199,6 +199,9 @@ impl jack_hooks::agent::AgentTransport for AgentHookDriver {
                 text: jack_hooks::agent::user_message(prompt_text, payload),
             }],
             is_meta: false,
+            // #962 M2: the prompt text a hook (or plugin) hands its sub-run is that run's TASK,
+            // like a helper's. Operator would claim the operator wrote a frame they never typed.
+            origin: Origin::Task,
         }];
 
         // The run happens on its own thread — see the module doc for why the turn's thread cannot

@@ -212,6 +212,7 @@ fn ask_reason(request: &PermissionRequest, egress: &str) -> String {
 mod tests {
     use super::*;
     use crate::RulesEngine;
+
     use serde_json::json;
     use std::path::PathBuf;
 

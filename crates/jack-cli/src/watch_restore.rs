@@ -40,7 +40,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 use jack_tools::watches_record::{
     WatchLog, WatchRecord, EXITED, KIND_BACKGROUND_SHELL, KIND_MONITOR,
 };
@@ -216,6 +216,7 @@ pub fn message(block: &str) -> Message {
             text: block.to_string(),
         }],
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     }
 }
 

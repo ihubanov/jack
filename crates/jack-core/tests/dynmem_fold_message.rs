@@ -8,7 +8,7 @@
 use jack_dynmem::{
     fold_history, last_user_text, FoldCache, FoldLimits, FoldOutcome, ThreadKey, DEFAULT_BUDGET,
 };
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 use serde_json::json;
 
 fn user_text(text: &str) -> Message {
@@ -16,6 +16,7 @@ fn user_text(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -24,6 +25,7 @@ fn assistant_text(text: &str) -> Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -36,6 +38,7 @@ fn assistant_tool_use(id: &str) -> Message {
             input: json!({}),
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -49,6 +52,7 @@ fn user_tool_result(id: &str) -> Message {
             is_error: false,
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

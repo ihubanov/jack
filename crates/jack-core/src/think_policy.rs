@@ -464,12 +464,14 @@ pub fn wants_thinking(messages: &[Message]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_provider::Origin;
 
     fn user_text(text: &str) -> Message {
         Message {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -486,6 +488,7 @@ mod tests {
                 })
                 .collect(),
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -494,6 +497,7 @@ mod tests {
             role: Role::User,
             content: blocks,
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -503,6 +507,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: true,
+            origin: Origin::Legacy,
         }
     }
 
@@ -862,6 +867,7 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text { text: "…".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         assert!(
@@ -916,6 +922,7 @@ mod tests {
                 role: Role::User,
                 content: vec![language_directive()],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
         ];
         assert!(
@@ -971,6 +978,7 @@ mod tests {
                 },
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         };
         let messages = vec![
             user_text("do the task"),
@@ -981,6 +989,7 @@ mod tests {
                 role: Role::User,
                 content: vec![language_directive()],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
         ];
         assert!(
@@ -1005,6 +1014,7 @@ mod tests {
                 },
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }));
         // The frame with no ask behind it is not a re-seat either.
         assert!(!is_reseat_frame_message(&Message {
@@ -1013,6 +1023,7 @@ mod tests {
                 text: format!("{RESEAT_FRAME_PREFIX}."),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }));
     }
 
@@ -1066,6 +1077,7 @@ mod tests {
                 role: Role::User,
                 content: vec![language_directive()],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         assert!(
@@ -1089,6 +1101,7 @@ mod tests {
                     text: "<response-language>\nChinese\n</response-language>".into(),
                 }],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
         ];
         assert!(
@@ -1108,6 +1121,7 @@ mod tests {
                 role: Role::User,
                 content: vec![language_directive()],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
         ];
         assert!(

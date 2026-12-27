@@ -2134,6 +2134,7 @@ mod resident_growth_tests {
 
     use super::*;
     use jack_dynmem::{retained_payload_bytes, ResidentLimits};
+    use jack_provider::Origin;
     use jack_provider::{ContentBlock, Role};
     use serde_json::{json, Value};
 
@@ -2156,6 +2157,7 @@ mod resident_growth_tests {
                     input: json!({ "file_path": "img.png" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -2173,6 +2175,7 @@ mod resident_growth_tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ]
     }
@@ -2184,6 +2187,7 @@ mod resident_growth_tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: "go".into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let mut per_turn = Vec::with_capacity(TURNS);
         for turn in 0..TURNS {
@@ -2270,6 +2274,7 @@ mod resident_growth_tests {
                     }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -2280,6 +2285,7 @@ mod resident_growth_tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ]
     }
@@ -2289,6 +2295,7 @@ mod resident_growth_tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: "go".into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let mut per_turn = Vec::with_capacity(TURNS);
         for turn in 0..TURNS {
@@ -2379,7 +2386,7 @@ mod resident_stats_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jack_provider::ContentBlock;
+    use jack_provider::{ContentBlock, Origin};
     use serde_json::json;
     use std::time::Duration;
 
@@ -2847,6 +2854,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }];
         // The pass never touches the last `keep_recent` messages, so a lone payload is always
         // protected however far over budget it is. Trailing traffic past that window is what puts
@@ -2861,6 +2869,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             });
         }
         let stats = release_resident_into(
@@ -3022,6 +3031,7 @@ mod tests {
             role,
             content: vec![ContentBlock::Text { text: body }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
         let mut history = vec![text(Role::User, "start the widget work".into())];
         for round in 0..40 {

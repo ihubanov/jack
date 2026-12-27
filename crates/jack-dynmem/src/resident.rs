@@ -532,7 +532,7 @@ fn value_bytes(value: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jack_provider::Role;
+    use jack_provider::{Origin, Role};
     use serde_json::json;
 
     fn limits(budget: usize, keep_recent: usize) -> ResidentLimits {
@@ -548,6 +548,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -560,6 +561,7 @@ mod tests {
                 input: json!({ "path": "x" }),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -576,6 +578,7 @@ mod tests {
                 }),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -606,6 +609,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }
     }
 
@@ -682,6 +686,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }];
         let stats = evict(&mut h, limits(1, 0));
         assert!(
@@ -704,6 +709,7 @@ mod tests {
             role: Role::Assistant,
             content: vec![block.clone()],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         evict(&mut history, limits(1, 0)).evicted_bytes
     }
@@ -772,6 +778,7 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![block.clone()],
                 is_meta: false,
+                origin: Origin::Legacy,
             }];
             let stats = evict(&mut h, limits(1, 0));
             assert_eq!(
@@ -882,6 +889,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }];
         let stats = evict_resident_payloads(&mut h, limits(1, 0), &store);
         assert!(stats.evicted_bytes > 0, "the payload shed: {stats:?}");
@@ -980,6 +988,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         });
 
         // A second pass over the same over-budget history.
@@ -1025,6 +1034,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ];
         let stats = evict_resident_payloads(&mut h, limits(1, 0), &store);

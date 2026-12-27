@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use jack_hooks::prompt::PromptTransport;
-use jack_provider::{ContentBlock, Message, Provider, Request, Role};
+use jack_provider::{ContentBlock, Message, Origin, Provider, Request, Role};
 
 /// The `max_tokens` the observed request carried (spec §2 / fixture `model_request.max_tokens`).
 /// Declared from the capture, not measured as a constraint the model needs.
@@ -85,6 +85,7 @@ impl PromptTransport for LivePromptTransport {
                     text: user_text.to_string(),
                 }],
                 is_meta: false,
+                origin: Origin::HarnessContinuation,
             }],
             // §2: NO tools. A tool-using sub-run is the `agent` kind — a different mechanism.
             tools: Vec::new(),

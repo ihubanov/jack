@@ -49,7 +49,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 
 /// How long a child may run before the wall-clock cap stops it. The compile-time **default**; the
 /// live value comes from [`caps`], which honours the operator override `JACK_CHILD_MAX_WALL_SECS`.
@@ -399,6 +399,7 @@ impl Trip {
             }],
             // Harness feedback, not the child's ask: never a cue or a pin (#228).
             is_meta: true,
+        origin: Origin::Harness,
         }
     }
 
@@ -441,6 +442,7 @@ impl Trip {
             }],
             // Harness feedback, not the child's ask: never a cue or a pin (#228).
             is_meta: true,
+            origin: Origin::Harness,
         }
     }
 }
@@ -638,6 +640,7 @@ mod tests {
                 input: serde_json::json!({}),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 

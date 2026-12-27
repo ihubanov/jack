@@ -310,6 +310,7 @@ mod tests {
         CredentialStoreEngine, DangerousPattern, Decision, LocalBuildEngine, PermissionContext,
         PermissionEngine, PermissionRequest, WorkspaceTrust, LOCAL_BUILD_DENIAL_PREFIX,
     };
+
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

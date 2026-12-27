@@ -19,7 +19,7 @@ use jack_core::{
     Agent, AgentConfig, TurnOutcome, VerificationSettings,
 };
 use jack_dynmem::{Effort, JudgeTransport, YesNoCheck};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason};
+use jack_provider::{ContentBlock, Event, Message, Origin, Quirks, Role, StopReason};
 use serde_json::Value;
 
 fn user(text: &str) -> Message {
@@ -27,6 +27,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

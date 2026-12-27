@@ -47,7 +47,7 @@
 //! [`PeerInboundGate`]: jack_core::session::PeerInboundGate
 
 use jack_core::MutexExt;
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 use std::time::{Duration, Instant};
 
 /// How long a repeat of the *same* body from the *same* peer is treated as the loop that guard
@@ -447,6 +447,7 @@ impl PeerMsg {
                 text: self.body.clone(),
             }],
             // #374: `is_meta: true`, exactly like the `[peer inbox]` block `fold_peer_inbox`
+            origin: Origin::Peer,
             // pushes (agent.rs:17575). A peer body is injected content, not the operator's ask:
             // with `false`, on a peer-wake turn it was the newest non-meta text-bearing user
             // turn, so `live_ask_index` (virtualize.rs:915) made it the live ask and `record_tier`
@@ -1243,6 +1244,7 @@ mod tests {
                     text: "rename the crate".to_string(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             carried[0].clone(),
         ];
@@ -1308,6 +1310,7 @@ mod tests {
                     text: "rename the crate".to_string(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             carried[0].clone(),
         ];
@@ -1326,6 +1329,7 @@ mod tests {
         // is what the marker addition is for.
         let replayed = Message {
             is_meta: false,
+            origin: Origin::Legacy,
             ..carried[0].clone()
         };
         assert!(

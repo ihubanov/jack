@@ -8,6 +8,7 @@
 //!
 //! Self-hosting (port 0) so it runs unattended in CI with no out-of-band server to start.
 
+use jack_provider::Origin;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -178,6 +179,7 @@ fn request(effort: Option<&'static str>) -> (Request, CallOptions) {
             role: Role::User,
             content: vec![ContentBlock::Text { text: "hi".into() }],
             is_meta: false,
+            origin: Origin::Operator,
         }],
         tools: vec![],
         max_tokens: 32,

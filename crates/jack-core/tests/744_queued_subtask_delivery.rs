@@ -42,7 +42,9 @@ use jack_core::{
     TurnOutcome,
 };
 use jack_graph::{EdgeKind, GraphEvent, Journal, NodeKind, NodeState};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::{json, Value};
 
 /// The operator's opening ask. Says nothing about subtasks or queues, so a pass cannot come from
@@ -63,6 +65,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

@@ -40,7 +40,9 @@ use jack_core::planner::{Frontier, PlannerSettings, PlannerSplit};
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, ToolOutput, ToolRunner, TurnObserver, TurnOutcome};
 use jack_graph::{EdgeKind, GraphEvent, Journal, NodeKind, NodeState};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::{json, Value};
 
 /// The operator's ask. Deliberately says nothing about planning, branching, or re-planning, so a
@@ -56,6 +58,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

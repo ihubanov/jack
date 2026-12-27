@@ -2363,6 +2363,12 @@ mod tests {
         held.record_custom_title("pptp-fix").expect("record title");
         // A turn's worth of records, so the row is not the "(empty session)" case: the title is
         // what must win, and a summary is available for it to wrongly win over.
+        // #962 v3/fs37: the row is written by the PRODUCT's own writer, `Session::record_prompt`
+        // — what `begin_turn` (turn.rs:590) calls to open a turn — so the class of the row here is
+        // the class the product really writes, not one invented for the test. `Task` was wrong: a
+        // takeover copies the source transcript and then tells the operator to `--resume` it, and
+        // every prompt that opens a turn is recorded as `Operator`. It is also written NOT meta,
+        // which `Task` was being paired with, against the classing (`Origin::Task` is non-meta).
         held.record_prompt("carry on with the queue")
             .expect("user turn");
 

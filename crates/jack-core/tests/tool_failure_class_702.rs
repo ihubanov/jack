@@ -32,7 +32,9 @@ use async_trait::async_trait;
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, ToolOutput, ToolRunner};
 use jack_provider::debug::DebugSink;
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::{json, Value};
 
 /// A plain permission denial the harness itself writes (`jack-tools/src/runtime.rs` and
@@ -125,6 +127,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

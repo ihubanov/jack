@@ -27,7 +27,9 @@ use jack_core::repeat_nudge::RepeatNudgeSettings;
 use jack_core::testing::{SharedStub, StubProvider};
 use jack_core::{Agent, AgentConfig, ToolOutput, ToolRunner, TurnOutcome};
 use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 use serde_json::json;
 
 /// What the turn establishes mid-turn; the `<findings>` record is rebuilt around it every round.
@@ -50,6 +52,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -278,6 +281,7 @@ async fn consecutive_requests_share_the_shaped_prefix_bytes() {
                 text: format!("earlier turn {i}"),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
     }
     history.push(user("read wire.rs in chunks and write the map once"));
@@ -478,6 +482,7 @@ async fn consecutive_requests_keep_the_folded_head_byte_stable() {
                 text: "an earlier answer".into(),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         },
     ];
     for i in 0..6 {
@@ -490,6 +495,7 @@ async fn consecutive_requests_keep_the_folded_head_byte_stable() {
                 input: json!({ "file_path": "/w/wire.rs" }),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         history.push(Message {
             role: Role::User,
@@ -500,6 +506,7 @@ async fn consecutive_requests_keep_the_folded_head_byte_stable() {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
     }
     history.push(user(BRIEF));
@@ -726,6 +733,7 @@ async fn consecutive_requests_keep_the_answered_ask_in_transcript_order() {
                 text: "an earlier answer".into(),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         },
     ];
     for i in 0..6 {
@@ -738,6 +746,7 @@ async fn consecutive_requests_keep_the_answered_ask_in_transcript_order() {
                 input: json!({ "file_path": "/w/wire.rs" }),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         history.push(Message {
             role: Role::User,
@@ -748,6 +757,7 @@ async fn consecutive_requests_keep_the_answered_ask_in_transcript_order() {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
     }
     history.push(user(BRIEF));
@@ -914,6 +924,7 @@ async fn consecutive_requests_keep_msg1_byte_stable_across_the_answered_flip() {
                 text: "an earlier answer".into(),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         },
     ];
     for i in 0..6 {
@@ -926,6 +937,7 @@ async fn consecutive_requests_keep_msg1_byte_stable_across_the_answered_flip() {
                 input: json!({ "file_path": "/w/wire.rs" }),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         history.push(Message {
             role: Role::User,
@@ -936,6 +948,7 @@ async fn consecutive_requests_keep_msg1_byte_stable_across_the_answered_flip() {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
     }
     history.push(user(BRIEF));
@@ -1126,6 +1139,7 @@ async fn consecutive_requests_keep_the_tail_head_byte_stable_across_a_fold_regro
                 text: "an earlier answer".into(),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         },
     ];
     for i in 0..6 {
@@ -1138,6 +1152,7 @@ async fn consecutive_requests_keep_the_tail_head_byte_stable_across_a_fold_regro
                 input: json!({ "file_path": "/w/wire.rs" }),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
         history.push(Message {
             role: Role::User,
@@ -1148,6 +1163,7 @@ async fn consecutive_requests_keep_the_tail_head_byte_stable_across_a_fold_regro
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::Operator,
         });
     }
     history.push(user(BRIEF));

@@ -733,6 +733,14 @@ pub trait HistoryItem {
 
     /// Whether this item is a user turn.
     fn is_user_turn(&self) -> bool;
+
+    /// Readable text of this item **whatever its role** (#962) — the assistant side is what tells a
+    /// turn boundary apart from the turn still running, because a `user_text` on an assistant row is
+    /// empty by contract. Defaults to [`Self::user_text`], so an adapter that has not taught it
+    /// keeps the old (boundary-blind) behaviour rather than lying.
+    fn item_text(&self) -> Cow<'_, str> {
+        self.user_text()
+    }
     /// Best-effort readable text of a user turn; empty (`Cow::Borrowed("")`) when the turn carries
     /// no text (e.g. a tool-result-only user message). A single text block is borrowed, several are
     /// joined with a space.
@@ -747,6 +755,23 @@ pub trait HistoryItem {
         false
     }
 
+    /// **Did the operator write this row?** (#962) — the one predicate the live-ask selection, the
+    /// recall cue and the pin all read.
+    ///
+    /// `is_meta` answers *"is this Jack talking"*, not *"who wrote it"*, and the gap is the defect:
+    /// a `<hook_context …>`, a system reminder, a report and a peer message are every one of them
+    /// non-meta, text-bearing and free of tool results, so each satisfied the old predicate and
+    /// could become the live ask — while the operator's own brief, older than all of them, lost the
+    /// pin and was folded out of the request. An implementation over a typed row answers from the
+    /// origin its writer recorded.
+    ///
+    /// The default is the pre-#962 rule, so an adapter that has not taught this keeps its old
+    /// behaviour, and `!is_meta()` is also what the legacy marker fallback refines for a transcript
+    /// written before the origin field existed.
+    fn is_operator_origin(&self) -> bool {
+        !self.is_meta()
+    }
+
     /// Whether this item contains a `tool_use` block.
     fn is_tool_use(&self) -> bool {
         !self.tool_use_ids().is_empty()
@@ -754,6 +779,21 @@ pub trait HistoryItem {
     /// Whether this item contains a `tool_result` block.
     fn is_tool_result(&self) -> bool {
         !self.tool_result_ids().is_empty()
+    }
+
+    /// A copy of this row with its text cut to a head and a tail and the cut marked (#962 v2
+    /// HIGH 2) — how the pin keeps an operator row that no longer fits its bound visible as one
+    /// line instead of dropping it.
+    ///
+    /// The default keeps the row unchanged and the pin then simply carries it whole, so an adapter
+    /// that has not taught this overruns the bound as it did before rather than losing text.
+    /// `head`/`tail` are for an adaptive cut; [`PIN_CUT_CHARS`] and `0` are the one-line form.
+    #[must_use]
+    fn cut_row(&self, _head: usize, _tail: usize) -> Self
+    where
+        Self: Sized + Clone,
+    {
+        self.clone()
     }
 }
 
@@ -899,6 +939,39 @@ impl<T> FoldCache<T> {
     }
 }
 
+/// Does this text open with a **marker** some harness writer prefixes? (#962, legacy only)
+///
+/// Read only for a row whose origin was not recorded. The origin field is the authority; this is
+/// how a transcript written before it existed is still read honestly. The list lives here rather
+/// than in the writer so the fold carries no dependency on jack-core, and it is deliberately the
+/// **opening frame** of a machine row rather than a word anywhere in the text — a brief that merely
+/// mentions a marker must stay the operator's.
+#[must_use]
+pub fn is_legacy_harness_text(text: &str) -> bool {
+    const OPENERS: &[&str] = &[
+        "<hook_context",
+        "<system-reminder",
+        "<peer-message",
+        "<cross-session-message",
+        "<agent-report",
+        "<task-notification",
+        "[schedule",
+        "[recovery]",
+        "[continue]",
+        "[memory]",
+        "[teams-ended]",
+        "[language]",
+    ];
+    let trimmed = text.trim_start();
+    // The list is written with real angle brackets; text that reached the fold already
+    // HTML-escaped spells them `&lt;`. Compare unescaped, so either spelling matches — a missed
+    // match would hand the very frame this exists for back to the operator (#962 L1).
+    let plain = trimmed.replace("&lt;", "<");
+    OPENERS
+        .iter()
+        .any(|opener| plain.starts_with(opener.trim_end_matches('<').trim_end()))
+}
+
 /// The index of the **live ask** — the message that opened the turn in flight: the newest user item
 /// that carries text, is not meta, and is not a tool round. Scans from the end, skipping text-less
 /// user turns (a tool-result-only user message is a user turn with no text), **meta turns**
@@ -916,14 +989,71 @@ impl<T> FoldCache<T> {
 /// #337: this is also the item [`fold_history`] re-inserts into the folded tail, so the ask whose
 /// text becomes the cue is exactly the ask the request carries verbatim — one predicate, never two
 /// that can disagree.
+///
+/// #962: the predicate is now [`HistoryItem::is_operator_origin`] — *who wrote the row* — instead
+/// of `!is_meta()` plus "no tool results". Those gave a hook frame, a system reminder, a report and
+/// a peer message the same standing as the operator's brief, and the newest of them took the seat
+/// while the brief was folded out. The tool-round skip stays: a round is not a row the operator
+/// wrote, whatever origin the round is tagged with.
+///
+/// #962 v4: **`!is_meta()` is back as a second, independent term — belt and braces, not the rule.**
+/// The origin field is the rule; `is_meta` is the older encoding of the same fact, and the two
+/// disagreeing is a row that contradicts itself. That happened for real: `peek_queued_prompts`
+/// defaulted its bucket instead of storing the prompt's own class, so a schedule went out
+/// `is_meta: true, origin: Operator` and took the operator's seat (#966 CI). A row is the ask only
+/// if BOTH agree, so neither alone can seat machinery.
 #[must_use]
 pub fn live_ask_index<T: HistoryItem>(items: &[T]) -> Option<usize> {
     items.iter().rposition(|m| {
         m.is_user_turn()
+            && m.is_operator_origin()
             && !m.is_meta()
             && m.tool_result_ids().is_empty()
             && !m.user_text().trim().is_empty()
     })
+}
+
+/// Every operator row of the **running turn**, in document order (newest last) — the set the pin
+/// carries and [`live_ask_index`] seeds.
+///
+/// #962 item 2: one turn can carry several operator messages (a brief, then a correction typed
+/// while it runs) and pinning only the newest made the brief "not part of the ask": the correction
+/// arrived, everything else about the task went with the older rows. All of them are the operator
+/// talking in the turn in flight, so all of them are carried, in order, the newest last.
+///
+/// The walk stops at the turn boundary: an assistant row with text and no `tool_use` is the lead
+/// answering to rest, so anything before it belongs to an earlier turn. Machinery rows (a hook
+/// frame, a report, a peer message) and tool rounds are stepped over, never collected.
+#[must_use]
+pub fn live_ask_run<T: HistoryItem>(items: &[T]) -> Vec<usize> {
+    let Some(newest) = live_ask_index(items) else {
+        return Vec::new();
+    };
+    let mut run = vec![newest];
+    for idx in (0..newest).rev() {
+        let item = &items[idx];
+        if item.is_user_turn() && item.is_operator_origin() {
+            if !item.user_text().trim().is_empty() {
+                run.push(idx);
+            }
+            continue;
+        }
+        if item.is_user_turn() {
+            // A tool round or machinery: stepped over, the turn continues across it.
+            continue;
+        }
+        if !item.tool_use_ids().is_empty() {
+            // The lead is still calling: mid-turn even where it also wrote something.
+            continue;
+        }
+        // Not a user turn and no call: the lead had come to rest, so the turn is over. #962 M3:
+        // *any* such row ends it, not only one carrying text — an empty or thinking-only
+        // assistant row is exactly that, and the old text-only test walked straight past it into
+        // the previous turn and pinned that turn's operator rows too.
+        break;
+    }
+    run.reverse();
+    run
 }
 
 /// The most recent user turn's text ([`live_ask_index`]), or the empty string when no user turn
@@ -1634,16 +1764,176 @@ pub fn plan_fold<T: HistoryItem>(
     compute_plan(history, limits, cache, thread, estimate)
 }
 
-/// #337/#417: put the live ask at the head of the folded tail, verbatim and once — see the long
-/// rationale in [`fold_history`]. A **results-bearing** ask is left where it is, because hoisting
-/// it would carry its `tool_result` blocks above the `tool_use` that answers them.
-fn pin_live_ask<T: HistoryItem + Clone>(history: &[T], mut tail: Vec<T>) -> Vec<T> {
-    let pinned_ask = live_ask_index(history)
-        .map(|idx| history[idx].clone())
-        .filter(|ask| ask.tool_result_ids().is_empty());
-    if let Some(ask) = pinned_ask {
-        let ask_text = ask.user_text().trim().to_string();
-        tail.retain(|m| !(m.is_user_turn() && !m.is_meta() && m.user_text().trim() == ask_text));
+/// How much of a cut operator row stays visible before the mark (#962 v2 HIGH 2).
+const PIN_CUT_CHARS: usize = 200;
+
+/// `text` cut to its first `head` and last `tail` characters, with a `… (cut, N characters)` mark
+/// between them (#962 v2 HIGH 2). A text that fits is returned whole.
+#[must_use]
+fn cut_text(text: &str, head: usize, tail: usize) -> String {
+    let chars: Vec<char> = text.trim().chars().collect();
+    if head.saturating_add(tail) >= chars.len() {
+        return chars.iter().collect();
+    }
+    let mut out: String = chars[..head].iter().collect();
+    out.push_str(&format!(
+        "… (cut, {} characters)",
+        chars.len() - head - tail
+    ));
+    if tail > 0 {
+        out.push_str(&chars[chars.len() - tail..].iter().collect::<String>());
+    }
+    out
+}
+
+/// The run of the turn's operator rows, **bounded** to half the tail cap (#962 v2 HIGH 2).
+///
+/// The whole run used to be re-inserted after the cap trim had already run, so a turn with twenty
+/// long pastes put back every row the trim had just evicted, on every request of the turn. The
+/// bound keeps the order and loses nothing silently:
+///
+/// - the **newest** row (the live instruction) and the **first** of the turn (usually the brief)
+///   are always whole, because losing either is the defect this item is about;
+/// - the rows between them are taken whole from new to old only while the whole run stays under
+///   the bound; what does not fit is kept as one line each (its first [`PIN_CUT_CHARS`] characters
+///   and the mark), so nothing vanishes without a trace;
+/// - if the two seats that must stay whole alone exceed the bound, the larger of them is cut to a
+///   head and a tail with the same mark, the newest cut last.
+fn bounded_run<T: HistoryItem + Clone>(
+    history: &[T],
+    indices: &[usize],
+    tail_token_cap: usize,
+    estimate: impl Fn(&T) -> usize,
+) -> Vec<T> {
+    let n = indices.len();
+    // #962 fs37 point 3: `n <= 2` used to return here, so a turn with TWO operator rows — a brief
+    // and one correction, the shape item 2 exists for — went entirely unbounded. Both go through
+    // the same bound below now; only an empty or unbounded run is returned as it stands.
+    if tail_token_cap == 0 || n == 0 {
+        return indices.iter().map(|&i| history[i].clone()).collect();
+    }
+    let bound = (tail_token_cap / 2).max(1);
+    // Start every row as its cut line, which is where anything not promoted stays.
+    let mut out: Vec<T> = indices
+        .iter()
+        .map(|&i| history[i].cut_row(PIN_CUT_CHARS, 0))
+        .collect();
+    let mut spent: usize = out.iter().map(&estimate).sum();
+    // Newest first, so the live instruction is never the row that ends up cut.
+    for p in [n - 1, 0] {
+        spent = spent
+            .saturating_sub(estimate(&out[p]))
+            .saturating_add(estimate(&history[indices[p]]));
+        out[p] = history[indices[p]].clone();
+    }
+    for p in (1..n - 1).rev() {
+        let cost = estimate(&history[indices[p]]);
+        if spent.saturating_add(cost) <= bound {
+            spent = spent.saturating_sub(estimate(&out[p])).saturating_add(cost);
+            out[p] = history[indices[p]].clone();
+        }
+    }
+    // Still over the bound with both seats whole: give the excess back out of the larger of them,
+    // the newest last, so the seat that survives longest is the live instruction.
+    if spent > bound {
+        for p in if estimate(&history[indices[n - 1]]) >= estimate(&history[indices[0]]) {
+            [n - 1, 0]
+        } else {
+            [0, n - 1]
+        } {
+            if spent <= bound {
+                break;
+            }
+            let chars = history[indices[p]].user_text().trim().chars().count();
+            // #962 fs37 point 3: the excess is a count of TOKENS, so the row is cut until its own
+            // estimate has fallen by that much — cutting CHARACTERS by the token excess removed
+            // about a quarter of what was needed, and the `PIN_CUT_CHARS` floor could stand above
+            // the row's own length. The halves are on the character length only because `cut_row`
+            // takes characters; every step is re-measured with `estimate`, so the loop stops the
+            // moment the excess is covered and never goes below the floor.
+            let target = estimate(&history[indices[p]]).saturating_sub(spent - bound);
+            let floor = PIN_CUT_CHARS.min(chars);
+            let mut keep = chars;
+            let mut row = history[indices[p]].clone();
+            while estimate(&row) > target && keep > floor {
+                keep = (keep / 2).max(floor);
+                row = history[indices[p]].cut_row(keep / 2, keep - keep / 2);
+            }
+            spent = spent
+                .saturating_sub(estimate(&out[p]))
+                .saturating_add(estimate(&row));
+            out[p] = row;
+        }
+    }
+    out
+}
+
+/// #337/#417: put a released live ask back at the head of the folded tail, verbatim and once — see
+/// the long rationale in [`fold_history`].
+///
+/// #962 fs38: **the pin inserts only what is MISSING.** A run row the fold still carries stays
+/// exactly where it is — no retain, no hoist — so the request keeps the transcript's order and an
+/// answered ask keeps its seat with the answer directly under it (#431, #458; older rounds between
+/// the two are what made the model answer again). Only a row the trim RELEASED is put back, in
+/// order, at the head of the tail: that is #962 (the ask survives a fold) without #431 turning the
+/// pin into a move. Nothing is removed, so a results-bearing round can never be dropped from under
+/// its `tool_use` (#417) — its text simply counts as the ask being present.
+fn pin_live_ask<T: HistoryItem + Clone>(
+    history: &[T],
+    mut tail: Vec<T>,
+    tail_token_cap: usize,
+    estimate: impl Fn(&T) -> usize,
+) -> Vec<T> {
+    // #962 item 2: the WHOLE run of the turn's operator rows, not only the newest. A brief followed
+    // by a mid-turn correction is one turn; pinning only the correction made the brief "not part of
+    // the ask" and the task it named went out with the trimmed rows.
+    let indices: Vec<usize> = live_ask_run(history)
+        .into_iter()
+        .filter(|&idx| history[idx].tool_result_ids().is_empty())
+        .collect();
+    if indices.is_empty() {
+        return tail;
+    }
+    // Presence is decided by the row's TEXT under the pin's own predicate — `!is_meta()` alone
+    // would let an older, non-operator copy of the same text pass as the ask. A results-bearing
+    // round carrying that text counts too: its text is in the request, so the ask is.
+    //
+    // It is a MULTISET count, not a "seen this text" flag: a turn may hold the same words twice
+    // ("continue", or two pasted blocks under one text), and a flag would let one copy in the tail
+    // stand for both and lose the other. Newest first, so of several identical rows the one still
+    // in the tail is the one counted present.
+    let mut carried: Vec<(String, usize)> = Vec::new();
+    for row in &tail {
+        if row.is_user_turn() && row.is_operator_origin() {
+            let text = row.user_text().trim().to_string();
+            match carried.iter_mut().find(|(t, _)| *t == text) {
+                Some((_, count)) => *count += 1,
+                None => carried.push((text, 1)),
+            }
+        }
+    }
+    let mut missing: Vec<usize> = Vec::new();
+    for &idx in indices.iter().rev() {
+        let row_text = history[idx].user_text();
+        let text = row_text.trim();
+        if let Some((_, count)) = carried.iter_mut().find(|(t, _)| t == text) {
+            if *count > 0 {
+                *count -= 1;
+                continue;
+            }
+        }
+        missing.push(idx);
+    }
+    if missing.is_empty() {
+        return tail;
+    }
+    missing.reverse();
+    // Newest LAST: each insert puts one at the head, so the run ends on the live instruction. The
+    // bound covers the rows being put in.
+    for ask in bounded_run(history, &missing, tail_token_cap, estimate)
+        .into_iter()
+        .rev()
+    {
         tail.insert(0, ask);
     }
     tail
@@ -1778,7 +2068,7 @@ pub fn fold_history<T: HistoryItem + Clone>(
             },
         );
         head.extend(tail);
-        let tail = pin_live_ask(history, head);
+        let tail = pin_live_ask(history, head, limits.tail_token_cap, &estimate);
         return FoldOutcome::Continued {
             prefix: chosen,
             tail,
@@ -1826,8 +2116,14 @@ pub fn fold_history<T: HistoryItem + Clone>(
     // the window overflows. Re-inserting keeps the fold's cut untouched and puts the ask back at the
     // head of the folded tail — so the request carries it above the recalled block that replaced
     // `older`, exactly once (a copy the cut left in the tail is removed first), and below the cap's
-    // reach (`trim_tail_to_cap` has already run). The tail may therefore exceed `tail_token_cap` by
-    // this one message; that is the contract, not an overtake to trim.
+    // reach (`trim_tail_to_cap` has already run).
+    //
+    // #962 v2 HIGH 2: what exceeds the cap is therefore the **run**, not one message, and the
+    // expansion is real — the journal holds the expanded paste, not the `[Pasted text #N]` label
+    // (#846). `bounded_run` bounds it to half the tail cap: the newest row and the turn's first stay
+    // whole, the rows between them are taken whole only while that fits, and the rest stays as one
+    // line each with a `… (cut, N characters)` mark. So the tail exceeds `tail_token_cap` by at most
+    // half of it, on any length of turn — the contract is a cap over the run, not one free message.
     //
     // #417: a **results-bearing** ask is not movable. The queued-prompt seam
     // (`peek_queued_prompts`) appends the operator's new prompt to the newest user message, which
@@ -1837,7 +2133,7 @@ pub fn fold_history<T: HistoryItem + Clone>(
     // `tool_result` above the call that answers it: the request reads as an answer to a call the
     // model never made. The message is the tail's final item and keeps its text, so leaving it in
     // place keeps the ask visible with the pair whole.
-    let tail = pin_live_ask(history, tail);
+    let tail = pin_live_ask(history, tail, limits.tail_token_cap, &estimate);
     // #434: anchor the boundary this fold established at its **post-trim** position (`older.len()`
     // after `split_at_safe`'s corrections, plus the items the cap released), mapped back through the
     // deduped ranges (#483) so the anchor is a history index when dedup fired too: `older.len()` is
@@ -1907,8 +2203,65 @@ impl HistoryItem for jack_provider::Message {
         self.role == jack_provider::Role::User
     }
 
+    /// #962: role-neutral text, so an assistant row can show it has spoken (the turn boundary).
+    /// `user_text` stays user-only by contract.
+    fn item_text(&self) -> Cow<'_, str> {
+        let mut texts = self.content.iter().filter_map(|b| match b {
+            jack_provider::ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        match (texts.next(), texts.next()) {
+            (None, _) => Cow::Borrowed(""),
+            (Some(one), None) => Cow::Borrowed(one),
+            (Some(first), Some(second)) => {
+                let mut s = String::from(first);
+                for t in std::iter::once(second).chain(texts) {
+                    s.push(' ');
+                    s.push_str(t);
+                }
+                Cow::Owned(s)
+            }
+        }
+    }
+
     fn is_meta(&self) -> bool {
         self.is_meta
+    }
+
+    /// #962 v2 HIGH 2: the row with its text cut and the cut marked. Only the `Text` blocks are
+    /// touched, so an image-only row keeps its images beside the shortened label.
+    fn cut_row(&self, head: usize, tail: usize) -> Self {
+        let content = self
+            .content
+            .iter()
+            .map(|b| match b {
+                jack_provider::ContentBlock::Text { text } => jack_provider::ContentBlock::Text {
+                    text: cut_text(text, head, tail),
+                },
+                other => other.clone(),
+            })
+            .collect();
+        Self {
+            content,
+            ..self.clone()
+        }
+    }
+
+    /// #962: answered from the origin the writer recorded, never from the text.
+    ///
+    /// `Legacy` means nobody wrote it down (a transcript older than the field), so the row falls
+    /// back to the marker inference — and, like every non-operator origin, `!is_meta()` alone is
+    /// not enough: it is exactly the rule that let a hook frame take the operator's seat.
+    fn is_operator_origin(&self) -> bool {
+        match self.origin {
+            // #962 M2: a helper's or a hook's own run has no operator; the task it was started
+            // with is its ask, so both classes seat there.
+            jack_provider::Origin::Operator | jack_provider::Origin::Task => true,
+            jack_provider::Origin::Legacy => {
+                !self.is_meta && !is_legacy_harness_text(&self.user_text())
+            }
+            _ => false,
+        }
     }
 
     fn user_text(&self) -> Cow<'_, str> {
@@ -2362,6 +2715,21 @@ mod tests {
         /// must dedup), and a re-read carries the **same id with a changed payload** (which must
         /// survive, or the dedup hides a real result from the model).
         ToolResult(&'static str, &'static str),
+        /// A harness steer (a `hook_context` frame): user row, non-meta, text, no tool result —
+        /// and machinery, so never the live ask.
+        Harness(&'static str),
+        /// A peer message from another session.
+        Peer(&'static str),
+        /// A folded background report.
+        Report(&'static str),
+        /// A due schedule firing its stored prompt.
+        Schedule(&'static str),
+        /// `(result id, text)`: the row the queued seam appends the operator's mid-turn message to,
+        /// which in a tool loop is a **results-bearing** round (#962 v3 HIGH 1).
+        RoundWithText(&'static str, &'static str),
+        /// A row that **contradicts itself**: `is_meta: true` while its origin claims `Operator`.
+        /// The two encodings of one fact disagreeing — the ask must refuse it (#962 v4 item 3).
+        ContradictoryUserText(&'static str),
     }
 
     impl HistoryItem for TItem {
@@ -2373,7 +2741,7 @@ mod tests {
         }
         fn tool_result_ids(&self) -> Vec<&str> {
             match self {
-                TItem::ToolResult(id, _) => vec![*id],
+                TItem::ToolResult(id, _) | TItem::RoundWithText(id, _) => vec![*id],
                 _ => vec![],
             }
         }
@@ -2389,17 +2757,80 @@ mod tests {
         fn is_user_turn(&self) -> bool {
             matches!(
                 self,
-                TItem::UserText(_) | TItem::MetaUserText(_) | TItem::ToolResult(_, _)
+                TItem::UserText(_)
+                    | TItem::MetaUserText(_)
+                    | TItem::ToolResult(_, _)
+                    | TItem::Harness(_)
+                    | TItem::Peer(_)
+                    | TItem::Report(_)
+                    | TItem::Schedule(_)
+                    | TItem::RoundWithText(_, _)
+                    | TItem::ContradictoryUserText(_)
             )
         }
         fn user_text(&self) -> Cow<'_, str> {
             match self {
-                TItem::UserText(t) | TItem::MetaUserText(t) => Cow::Borrowed(*t),
+                TItem::UserText(t)
+                | TItem::MetaUserText(t)
+                | TItem::Harness(t)
+                | TItem::Peer(t)
+                | TItem::Report(t)
+                | TItem::Schedule(t)
+                | TItem::ContradictoryUserText(t)
+                | TItem::RoundWithText(_, t) => Cow::Borrowed(*t),
+                _ => Cow::Borrowed(""),
+            }
+        }
+
+        fn item_text(&self) -> Cow<'_, str> {
+            match self {
+                TItem::UserText(t)
+                | TItem::MetaUserText(t)
+                | TItem::AssistantText(t)
+                | TItem::Harness(t)
+                | TItem::Peer(t)
+                | TItem::Report(t)
+                | TItem::Schedule(t)
+                | TItem::ContradictoryUserText(t)
+                | TItem::RoundWithText(_, t) => Cow::Borrowed(*t),
                 _ => Cow::Borrowed(""),
             }
         }
         fn is_meta(&self) -> bool {
-            matches!(self, TItem::MetaUserText(_))
+            matches!(
+                self,
+                TItem::MetaUserText(_) | TItem::ContradictoryUserText(_)
+            )
+        }
+
+        /// #962: the whole point — a `hook_context`, a peer message, a report and a schedule are
+        /// all non-meta, text-bearing and result-free, and **none** of them is the operator.
+        ///
+        /// `ContradictoryUserText` claims the operator HERE while reporting `is_meta: true` in
+        /// [`Self::is_meta`] — the disagreement the ask's second term exists to catch.
+        fn is_operator_origin(&self) -> bool {
+            matches!(
+                self,
+                TItem::UserText(_) | TItem::RoundWithText(_, _) | TItem::ContradictoryUserText(_)
+            )
+        }
+
+        /// #962 v2 HIGH 2: the shorthand borrows `&'static str`, so the cut text is leaked. The
+        /// test process is short-lived and the cut rows are a few hundred bytes each.
+        fn cut_row(&self, head: usize, tail: usize) -> Self {
+            let cut = |t: &'static str| -> &'static str {
+                Box::leak(cut_text(t, head, tail).into_boxed_str())
+            };
+            match self {
+                TItem::UserText(t) => TItem::UserText(cut(t)),
+                TItem::RoundWithText(id, t) => TItem::RoundWithText(id, cut(t)),
+                TItem::MetaUserText(t) => TItem::MetaUserText(cut(t)),
+                TItem::Harness(t) => TItem::Harness(cut(t)),
+                TItem::Peer(t) => TItem::Peer(cut(t)),
+                TItem::Report(t) => TItem::Report(cut(t)),
+                TItem::Schedule(t) => TItem::Schedule(cut(t)),
+                other => other.clone(),
+            }
         }
     }
 
@@ -3511,6 +3942,392 @@ mod tests {
     /// turn back at the head of the tail, verbatim and exactly once. Before #337 the ask left with
     /// the settled rounds and the request carried only recalled copies of older prompts — which is
     /// the reported defect.
+    /// The folded tail, whichever fold arm produced it — a fresh cache folds outright, so
+    /// `Continued` here is the belt to that brace, not a case under test.
+    fn expect_folded(outcome: FoldOutcome<TItem>) -> Vec<TItem> {
+        match outcome {
+            FoldOutcome::Folded { tail, .. } | FoldOutcome::Continued { tail, .. } => tail,
+            FoldOutcome::Unchanged(_) => panic!("the fixture must fold"),
+        }
+    }
+
+    /// #962 RED: the operator's words are the ask, and machinery behind them is not.
+    ///
+    /// A `hook_context` frame is user-row, non-meta, text-bearing and result-free — every clause of
+    /// the old predicate — so it took the seat from the brief and the brief folded away. With the
+    /// origin recorded, twenty of them behind the brief change nothing: the brief is pinned.
+    #[test]
+    fn twenty_hook_frames_after_the_brief_do_not_take_the_ask() {
+        let mut history = vec![TItem::UserText("the brief")];
+        for _ in 0..20 {
+            history.push(TItem::Harness(
+                "<hook_context source=\"hooks\">reminder</hook_context>",
+            ));
+        }
+        for id in ["r0", "r1", "r2", "r3", "r4", "r5"] {
+            history.push(TItem::ToolUse(id));
+            history.push(TItem::ToolResult(id, id));
+        }
+        assert_eq!(
+            live_ask_index(&history),
+            Some(0),
+            "the brief, not the newest hook frame, is the live ask"
+        );
+        let mut cache = FoldCache::default();
+        let tail = expect_folded(fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            FoldLimits {
+                budget: 1,
+                tail_count: 4,
+                tail_token_cap: 5,
+            },
+            unit_estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ));
+        assert_eq!(
+            tail.first(),
+            Some(&TItem::UserText("the brief")),
+            "the brief must lead the folded tail, above the recalled block"
+        );
+        assert_eq!(
+            tail.iter()
+                .filter(|m| **m == TItem::UserText("the brief"))
+                .count(),
+            1,
+            "exactly one copy"
+        );
+        assert!(
+            !tail.contains(&TItem::Harness(
+                "<hook_context source=\"hooks\">reminder</hook_context>"
+            )),
+            "a hook frame is machinery and is not carried as the ask"
+        );
+    }
+
+    /// The same, with the other three machinery writers behind the brief: a peer message, a folded
+    /// report and a schedule. Each one used to be able to win the seat.
+    #[test]
+    fn peer_report_and_schedule_behind_the_brief_do_not_take_the_ask() {
+        let history = vec![
+            TItem::UserText("the brief"),
+            TItem::Peer("<peer-message from=s1>ping</peer-message>"),
+            TItem::Report("<agent-report>done</agent-report>"),
+            TItem::Schedule("<schedule>tick</schedule>"),
+            TItem::ToolUse("r0"),
+            TItem::ToolResult("r0", "r0"),
+        ];
+        assert_eq!(
+            live_ask_index(&history),
+            Some(0),
+            "none of the three machinery writers is the operator"
+        );
+        assert_eq!(live_ask_run(&history), vec![0], "only the brief is carried");
+    }
+
+    /// #962 v4 item 3, the belt and braces: a row whose two encodings of one fact **disagree** —
+    /// `is_meta: true` while its origin claims `Operator` — is refused even though the origin alone
+    /// says it is the ask.
+    ///
+    /// This is not hypothetical: `peek_queued_prompts` defaulted its bucket tuple instead of storing
+    /// the prompt's own class, so a due schedule went out exactly this way and took the seat from
+    /// the brief (#966 CI, `a_400_schedule_prompt_is_meta_and_never_the_live_ask`). The fix is in the
+    /// writer, and this is the second, independent term that means neither encoding can seat
+    /// machinery alone.
+    #[test]
+    fn a_row_that_claims_the_operator_but_is_meta_is_refused() {
+        let history = vec![
+            TItem::UserText("the brief"),
+            TItem::ContradictoryUserText("[schedule every 420m] refactor the parser"),
+        ];
+        assert_eq!(
+            live_ask_index(&history),
+            Some(0),
+            "`is_meta: true` refutes the claimed `Operator` origin, so the brief keeps the seat"
+        );
+        assert_eq!(live_ask_run(&history), vec![0], "only the brief is carried");
+
+        // Neither term alone is the rule: drop the contradiction and it IS the ask.
+        let coherent = vec![
+            TItem::UserText("the brief"),
+            TItem::UserText("[schedule every 420m] refactor the parser"),
+        ];
+        assert_eq!(
+            live_ask_index(&coherent),
+            Some(1),
+            "a non-meta operator row still wins on its own"
+        );
+    }
+
+    /// Item 2: several operator messages in ONE running turn are all carried, newest last — a
+    /// brief, then a correction. Pinning only the newest is what lost the task the brief named.
+    #[test]
+    fn a_brief_and_a_correction_in_one_turn_are_both_carried_newest_last() {
+        let history = vec![
+            TItem::UserText("the brief"),
+            TItem::ToolUse("r0"),
+            TItem::ToolResult("r0", "r0"),
+            TItem::UserText("the correction"),
+            TItem::ToolUse("r1"),
+            TItem::ToolResult("r1", "r1"),
+        ];
+        assert_eq!(
+            live_ask_run(&history),
+            vec![0, 3],
+            "both operator rows of the turn, in document order"
+        );
+        let mut cache = FoldCache::default();
+        let tail = expect_folded(fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            FoldLimits {
+                budget: 1,
+                tail_count: 2,
+                tail_token_cap: 3,
+            },
+            unit_estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ));
+        let firsts: Vec<&TItem> = tail.iter().take(2).collect();
+        assert_eq!(
+            firsts,
+            vec![
+                &TItem::UserText("the brief"),
+                &TItem::UserText("the correction")
+            ],
+            "both are pinned, the brief first and the newest last"
+        );
+        assert_eq!(
+            tail.last(),
+            Some(&TItem::ToolResult("r1", "r1")),
+            "the round in flight still closes the tail"
+        );
+    }
+
+    /// #962 v3 HIGH 1: the dedup must keep the pin's own predicate, results included.
+    ///
+    /// The queued seam appends the operator's mid-turn message to the **newest user row**, which in
+    /// a tool loop is a results-bearing round. Re-issuing the same word ("continue", "go on") then
+    /// matched that round and the unpredicated `retain` deleted it — results and all — leaving the
+    /// `tool_use` above unanswered, the very #417 pair the pin exists to protect. A results-bearing
+    /// row is never re-inserted (it stays where it is), so it must not be removed either.
+    #[test]
+    fn a_results_bearing_row_with_the_same_text_survives_the_dedup() {
+        let history = vec![
+            TItem::UserText("continue"),
+            TItem::ToolUse("r0"),
+            TItem::RoundWithText("r0", "continue"),
+            TItem::ToolUse("r1"),
+            TItem::ToolResult("r1", "r1"),
+        ];
+        let mut cache = FoldCache::default();
+        let tail = expect_folded(fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            FoldLimits {
+                budget: 1,
+                tail_count: 2,
+                tail_token_cap: 3,
+            },
+            unit_estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ));
+        assert!(
+            tail.iter()
+                .any(|m| matches!(m, TItem::RoundWithText(_, t) if *t == "continue")),
+            "the results-bearing round was deleted by the dedup: {tail:?}"
+        );
+        for id in tail.iter().flat_map(TItem::tool_use_ids) {
+            assert!(
+                tail.iter().any(|m| m.tool_result_ids().contains(&id)),
+                "`{id}` is left dangling: {tail:?}"
+            );
+        }
+    }
+
+    /// #962 v3 HIGH 2: the pin is **bounded** to the run, not the whole of it at full length.
+    ///
+    /// The run is re-inserted after `trim_tail_to_cap` has already run, so re-inserting every row
+    /// whole put back exactly what the trim had evicted, on every request of the turn — twenty
+    /// pasted messages were a second fold budget per round. The bound: the first and newest rows are
+    /// always whole, and every row that cannot be promoted stays as **one line** (its first
+    /// [`PIN_CUT_CHARS`] characters and the mark). Nothing vanishes, nothing is carried whole
+    /// twice.
+    #[test]
+    fn the_pinned_run_is_bounded_to_one_line_per_row() {
+        let long: &'static str = Box::leak("x".repeat(1_000).into_boxed_str());
+        let history: Vec<TItem> = (0..8)
+            .flat_map(|_| {
+                [
+                    TItem::UserText(long),
+                    TItem::ToolUse("r"),
+                    TItem::ToolResult("r", "r"),
+                ]
+            })
+            .collect();
+        // Measured in CHARACTERS, not items: the bound is a size bound, and `unit_estimate` would
+        // let eight 1000-char rows count as eight tokens and never trigger a cut.
+        let chars_of = |m: &TItem| m.user_text().chars().count();
+        let mut cache = FoldCache::default();
+        let tail = expect_folded(fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            FoldLimits {
+                budget: 1,
+                tail_count: 4,
+                tail_token_cap: 2_000,
+            },
+            chars_of,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ));
+        let pinned: Vec<&TItem> = tail
+            .iter()
+            .filter(|m| matches!(m, TItem::UserText(_)))
+            .collect();
+        assert_eq!(pinned.len(), 8, "no row of the run vanishes: {tail:?}");
+        // fs38: the bound covers the rows the pin PUTS IN. A row the transcript still carries is
+        // left exactly as it is and is not charged to the bound — that is the point of the rule, the
+        // request must not grow again by what it already held. So the rows still in the tail (whole,
+        // 1 000 characters) are told from the ones the pin had to put back (one line, with the mark)
+        // by their own length.
+        for row in &pinned {
+            let chars = row.user_text().chars().count();
+            assert!(
+                chars == 1_000
+                    || (chars <= PIN_CUT_CHARS + 40 && row.user_text().contains("… (cut,")),
+                "a row the pin puts in is one line, a row already carried is left alone: \
+                 {chars} chars, {row:?}"
+            );
+        }
+        // The END of the run is the live instruction and is never the row that ends up cut.
+        let live = pinned.last().expect("eight rows");
+        assert_eq!(
+            live.user_text().chars().count(),
+            1_000,
+            "the live row is carried whole: {live:?}"
+        );
+    }
+
+    /// #962 fs37 point 3: the bound is in TOKENS, and it holds even when both seats that must stay
+    /// whole are far larger than it.
+    ///
+    /// The first and the newest row are each 40 000 tokens against a bound of 4 000 (half of an
+    /// 8 000 cap). The old code cut the EXCESS — a token count — off the character LENGTH, about
+    /// four times too little, and its `PIN_CUT_CHARS` floor could stand above the row's own length.
+    /// Each seat is now cut until its own ESTIMATE has fallen by the excess, and the run ends
+    /// within the bound.
+    #[test]
+    fn a_run_of_huge_rows_is_cut_until_it_fits_the_bound_in_tokens() {
+        // 160 000 characters at 4 characters a token is the 40 000-token row the order names.
+        let huge: &'static str = Box::leak("y".repeat(160_000).into_boxed_str());
+        // Only a tool round between the two operator rows: a resting `AssistantText` would be the
+        // turn boundary and the first row would belong to an earlier turn (one seat, not two).
+        let history = vec![
+            TItem::UserText(huge),
+            TItem::ToolUse("r"),
+            TItem::ToolResult("r", "r"),
+            TItem::UserText(huge),
+        ];
+        let tokens = |m: &TItem| m.user_text().chars().count() / 4;
+        let mut cache = FoldCache::default();
+        let tail = expect_folded(fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            FoldLimits {
+                budget: 1,
+                tail_count: 2,
+                tail_token_cap: 8_000,
+            },
+            tokens,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ));
+        let pinned: Vec<&TItem> = tail
+            .iter()
+            .filter(|m| matches!(m, TItem::UserText(_)))
+            .collect();
+        assert_eq!(
+            pinned.len(),
+            2,
+            "both operator rows are still carried: {tail:?}"
+        );
+        // fs38: the NEWEST row is still in the tail, so it keeps whatever length it had and is no
+        // longer charged to the bound. The FIRST row was released by the cut, so it is the pin's own
+        // charge and must come back within half the cap — that is what `bounded_run` bounds now.
+        let live = pinned.last().expect("two rows");
+        assert_eq!(
+            live.user_text().chars().count(),
+            160_000,
+            "the live row is carried whole"
+        );
+        let released = pinned[0];
+        let spent = tokens(released);
+        assert!(
+            spent <= 4_000,
+            "a row the pin puts back must be within half the cap, got {spent} tokens: {tail:?}"
+        );
+        // …and the floor kept it a readable line rather than nothing at all.
+        assert!(
+            released.user_text().chars().count() >= PIN_CUT_CHARS,
+            "a cut seat keeps at least the floor: {} chars",
+            released.user_text().chars().count()
+        );
+    }
+
+    /// Item 3 control: a FINISHED turn's ask is not the running turn's, and is not pinned again.
+    /// The lead came to rest (`AssistantText`, no tool call), so the walk stops there.
+    #[test]
+    fn an_ask_of_a_finished_turn_is_not_pinned_again() {
+        let history = vec![
+            TItem::UserText("the finished ask"),
+            TItem::AssistantText("the finished answer"),
+            TItem::UserText("the new ask"),
+            TItem::ToolUse("r0"),
+            TItem::ToolResult("r0", "r0"),
+        ];
+        assert_eq!(live_ask_index(&history), Some(2), "the newest ask");
+        assert_eq!(
+            live_ask_run(&history),
+            vec![2],
+            "the boundary is the assistant row: the finished ask stays out"
+        );
+        let mut cache = FoldCache::default();
+        let tail = expect_folded(fold_history(
+            &main_thread(),
+            &history,
+            1_000_000,
+            FoldLimits {
+                budget: 1,
+                tail_count: 2,
+                tail_token_cap: 3,
+            },
+            unit_estimate,
+            Some(TItem::AssistantText("recall")),
+            &mut cache,
+        ));
+        assert_eq!(
+            tail.first(),
+            Some(&TItem::UserText("the new ask")),
+            "only the running turn's ask leads"
+        );
+        assert_eq!(
+            tail.iter()
+                .filter(|m| **m == TItem::UserText("the finished ask"))
+                .count(),
+            0,
+            "the finished ask is not re-seated"
+        );
+    }
+
     #[test]
     fn fold_reinserts_the_live_ask_when_the_cut_folds_it() {
         const READS: [&str; 12] = [
@@ -4138,13 +4955,14 @@ mod tests {
     #[cfg(feature = "provider-msg")]
     mod provider_msg {
         use super::*;
-        use jack_provider::{ContentBlock, Message, Role};
+        use jack_provider::{ContentBlock, Message, Origin, Role};
 
         fn user_text(text: &str) -> Message {
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: text.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }
         }
         fn assistant_tool_use(id: &str) -> Message {
@@ -4156,6 +4974,7 @@ mod tests {
                     input: serde_json::json!({}),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }
         }
         fn user_tool_result(id: &str) -> Message {
@@ -4168,6 +4987,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             }
         }
 
@@ -4206,6 +5026,226 @@ mod tests {
             for r in tail.iter().flat_map(|m| m.tool_result_ids()) {
                 assert!(tail_uses.contains(&r), "orphaned tool_result {r}");
             }
+        }
+
+        // ---- #962: the operator's own words are the ask, whatever the machinery around them ----
+
+        fn row(text: &str, origin: Origin) -> Message {
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                is_meta: false,
+                origin,
+            }
+        }
+        fn lead_said(text: &str) -> Message {
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: text.into() }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            }
+        }
+        /// #962 M3: an assistant row carrying neither text nor a call — the lead had come to rest,
+        /// yet there is nothing to read on the row itself.
+        fn row_empty_assistant() -> Message {
+            Message {
+                role: Role::Assistant,
+                content: vec![],
+                is_meta: false,
+                origin: Origin::Legacy,
+            }
+        }
+        fn est(_: &Message) -> usize {
+            1
+        }
+        /// One turn of the shape #962 measured: the brief, then a wall of machinery, then traffic —
+        /// folded hard enough that the cut really moves. A prefix is supplied: without one
+        /// `fold_history` hits INVARIANT 3 and hands back the history unchanged.
+        fn fold_with(h: &[Message], budget: usize) -> FoldOutcome<Message> {
+            let mut cache: FoldCache<Message> = FoldCache::default();
+            fold_history(
+                &main_thread(),
+                h,
+                budget * 100,
+                limits(budget, 2),
+                est,
+                Some(row("[memory] recalled", Origin::Legacy)),
+                &mut cache,
+            )
+        }
+        fn tail_of(out: FoldOutcome<Message>) -> Vec<Message> {
+            match out {
+                FoldOutcome::Folded { tail, .. } => tail,
+                other => panic!("expected a fold, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_hook_frame_never_takes_the_operators_seat() {
+            let mut h = vec![
+                row("THE BRIEF", Origin::Operator),
+                assistant_tool_use("t0"),
+                user_tool_result("t0"),
+            ];
+            for i in 0..20 {
+                h.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            h.push(assistant_tool_use("t1"));
+            h.push(user_tool_result("t1"));
+            assert_eq!(
+                live_ask_index(&h),
+                Some(0),
+                "the brief, not the newest hook row"
+            );
+            let tail = tail_of(fold_with(&h, 6));
+            assert!(
+                tail.iter().any(|m| m.user_text() == "THE BRIEF"),
+                "the brief survives"
+            );
+            assert_eq!(
+                tail[0].user_text(),
+                "THE BRIEF",
+                "and is pinned, not evicted"
+            );
+        }
+
+        #[test]
+        fn peer_report_and_schedule_behind_the_brief_do_not_take_it_either() {
+            let mut h = vec![
+                row("THE BRIEF", Origin::Operator),
+                assistant_tool_use("t0"),
+                user_tool_result("t0"),
+            ];
+            h.push(row(
+                "<peer-message from=a>hello</peer-message>",
+                Origin::Peer,
+            ));
+            h.push(row("[report] the graph subtask ended", Origin::Report));
+            h.push(row("[schedule] due: weekly sweep", Origin::Schedule));
+            h.push(assistant_tool_use("t1"));
+            h.push(user_tool_result("t1"));
+            assert_eq!(live_ask_index(&h), Some(0));
+            let tail = tail_of(fold_with(&h, 4));
+            assert_eq!(tail[0].user_text(), "THE BRIEF");
+        }
+
+        #[test]
+        fn a_correction_in_the_same_turn_keeps_the_brief_and_puts_the_correction_last() {
+            let mut h = vec![
+                row("THE BRIEF", Origin::Operator),
+                row("CORRECTION: do it on the other branch", Origin::Operator),
+                assistant_tool_use("t0"),
+                user_tool_result("t0"),
+            ];
+            for i in 0..12 {
+                h.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            h.push(assistant_tool_use("t1"));
+            h.push(user_tool_result("t1"));
+            assert_eq!(
+                live_ask_run(&h),
+                vec![0, 1],
+                "both operator rows, oldest first"
+            );
+            let tail = tail_of(fold_with(&h, 5));
+            assert_eq!(
+                tail[0].user_text(),
+                "THE BRIEF",
+                "the brief travels with the turn"
+            );
+            assert_eq!(
+                tail[1].user_text(),
+                "CORRECTION: do it on the other branch",
+                "newest last"
+            );
+        }
+
+        #[test]
+        fn a_finished_turn_is_not_pinned_again_by_a_new_message() {
+            let mut h = vec![
+                row("THE OLD TASK", Origin::Operator),
+                lead_said("that is done"),
+                row("THE NEW TASK", Origin::Operator),
+            ];
+            for i in 0..12 {
+                h.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            h.push(assistant_tool_use("t1"));
+            h.push(user_tool_result("t1"));
+            assert_eq!(
+                live_ask_run(&h),
+                vec![2],
+                "the rest ends the turn; the old ask stays out"
+            );
+            let tail = tail_of(fold_with(&h, 5));
+            assert!(
+                !tail.iter().any(|m| m.user_text() == "THE OLD TASK"),
+                "not pinned again"
+            );
+            assert_eq!(tail[0].user_text(), "THE NEW TASK");
+        }
+
+        /// #962 M3: an assistant row that carries NEITHER text NOR a call is the end of a turn.
+        ///
+        /// The turn-boundary test used to be "the lead wrote something and called nothing", so a
+        /// thinking-only or empty assistant row read as mid-turn and the walk went straight past it
+        /// into the previous turn — pinning that turn's operator rows as well. What actually ended
+        /// the turn was the row itself, so any such row ends it now. Both halves are asserted: the
+        /// run stops at the boundary, and the old task stays out of the folded tail.
+        #[test]
+        fn an_assistant_row_with_nothing_on_it_still_ends_the_turn() {
+            let mut h = vec![
+                row("THE OLD TASK", Origin::Operator),
+                row_empty_assistant(),
+                row("THE NEW TASK", Origin::Operator),
+            ];
+            for i in 0..12 {
+                h.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            h.push(assistant_tool_use("t1"));
+            h.push(user_tool_result("t1"));
+            assert_eq!(
+                live_ask_run(&h),
+                vec![2],
+                "the empty assistant row ends the turn; the old ask stays out"
+            );
+            let tail = tail_of(fold_with(&h, 5));
+            assert!(
+                !tail.iter().any(|m| m.user_text() == "THE OLD TASK"),
+                "an empty assistant row is a boundary, not mid-turn"
+            );
+            assert_eq!(tail[0].user_text(), "THE NEW TASK");
+        }
+
+        #[test]
+        fn a_legacy_row_is_read_by_its_marker_and_an_operator_row_by_its_origin() {
+            // No origin recorded (an old transcript): the marker still has to decide.
+            let mut h = vec![
+                row("THE BRIEF", Origin::Legacy),
+                row("<hook_context>reminder</hook_context>", Origin::Legacy),
+                row("<peer-message from=a>hi</peer-message>", Origin::Legacy),
+                row("<agent-report>done</agent-report>", Origin::Legacy),
+            ];
+            h.push(assistant_tool_use("t1"));
+            h.push(user_tool_result("t1"));
+            assert_eq!(
+                live_ask_index(&h),
+                Some(0),
+                "the marker keeps the old transcript honest"
+            );
         }
     }
 }

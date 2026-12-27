@@ -1818,6 +1818,7 @@ pub(crate) fn run_graph_workers_with_cancel(
 mod tests {
     use super::*;
     use jack_graph::{EdgeKind, GraphEvent, NodeState};
+
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};

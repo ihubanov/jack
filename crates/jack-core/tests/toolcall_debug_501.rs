@@ -68,7 +68,9 @@ use jack_core::{
     SubagentRunner, SubagentSpec,
 };
 use jack_provider::debug::DebugSink;
-use jack_provider::{ContentBlock, Event, Message, Quirks, Role, StopReason, ToolDefinition};
+use jack_provider::{
+    ContentBlock, Event, Message, Origin, Quirks, Role, StopReason, ToolDefinition,
+};
 
 /// The child's id, so the `subagent-end` line can be asserted against a KNOWN value. The real
 /// factory mints one the same way (`subagents.rs`, `config.agent_id = Some(..)`), so a test id is
@@ -148,6 +150,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

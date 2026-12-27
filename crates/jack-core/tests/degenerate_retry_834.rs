@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 
 use jack_core::{Agent, AgentConfig, TurnOutcome};
 use jack_provider::{
-    CallOptions, ContentBlock, Event, EventStream, Message, Provider, ProviderError, Quirks,
-    Request, Role, StopReason,
+    CallOptions, ContentBlock, Event, EventStream, Message, Origin, Provider, ProviderError,
+    Quirks, Request, Role, StopReason,
 };
 use serde_json::Value;
 
@@ -42,6 +42,7 @@ fn user(text: &str) -> Message {
         role: Role::User,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -50,6 +51,7 @@ fn assistant(text: &str) -> Message {
         role: Role::Assistant,
         content: vec![ContentBlock::Text { text: text.into() }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -62,6 +64,7 @@ fn assistant_tool_use(id: &str) -> Message {
             input: serde_json::json!({ "file_path": "src/huge.rs" }),
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 
@@ -75,6 +78,7 @@ fn tool_result(id: &str, payload: &str) -> Message {
             is_error: false,
         }],
         is_meta: false,
+        origin: Origin::Operator,
     }
 }
 

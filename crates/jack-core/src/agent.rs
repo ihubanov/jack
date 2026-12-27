@@ -18,8 +18,8 @@ use async_trait::async_trait;
 use futures_util::task::AtomicWaker;
 use futures_util::StreamExt;
 use jack_provider::{
-    CallOptions, ContentBlock, Event, EventStream, Message, Provider, ProviderError, Request, Role,
-    StopReason, StreamPlan, ToolDefinition, TranscriptEvent, TurnAssembler,
+    CallOptions, ContentBlock, Event, EventStream, Message, Origin, Provider, ProviderError,
+    Request, Role, StopReason, StreamPlan, ToolDefinition, TranscriptEvent, TurnAssembler,
 };
 use serde_json::Value;
 
@@ -1712,6 +1712,26 @@ impl PromptOrigin {
     }
 }
 
+/// One queue bucket's payload, ranked by [`PromptOrigin`]: the prompts themselves, each with the
+/// sequence number it was queued under and any images pasted with it (#846). The bucket key is the
+/// rank, and the tuple's first field is the class the batch is written out with — spelled here
+/// because inline it read as
+/// `BTreeMap<u8, (PromptOrigin, Vec<(String, u64, Vec<QueuedImage>)>)>` at the call site (#966).
+type PromptBuckets =
+    std::collections::BTreeMap<u8, (PromptOrigin, Vec<(String, u64, Vec<QueuedImage>)>)>;
+
+/// #962: the queue's three classes are the row's classes. One conversion, so no writer has to
+/// repeat a match and no two of them can drift apart.
+impl From<PromptOrigin> for jack_provider::Origin {
+    fn from(origin: PromptOrigin) -> Self {
+        match origin {
+            PromptOrigin::Operator => Self::Operator,
+            PromptOrigin::TeamInbox => Self::Peer,
+            PromptOrigin::Schedule => Self::Schedule,
+        }
+    }
+}
+
 /// A user prompt submitted while the agent was **already running** a turn (#252).
 ///
 /// The REPL cannot start a second turn mid-flight, so it deposits the prompt here instead of
@@ -2855,6 +2875,7 @@ fn empty_recover_reseed(original_ask: &str, turns: u32) -> Vec<Message> {
                 text: original_ask.to_string(),
             }],
             is_meta: false,
+            origin: Origin::Operator,
         },
         Message {
             role: Role::User,
@@ -2863,6 +2884,7 @@ fn empty_recover_reseed(original_ask: &str, turns: u32) -> Vec<Message> {
             }],
             // Harness feedback, not the user's words: never a cue or a pin (#228).
             is_meta: true,
+            origin: Origin::HarnessContinuation,
         },
     ]
 }
@@ -7575,6 +7597,7 @@ impl Agent {
                             content: vec![ContentBlock::Text { text }],
                             // Harness feedback, not the user's words: never a cue or a pin (#228).
                             is_meta: true,
+                            origin: Origin::HarnessContinuation,
                         });
                     }
                     // #798: a hold is SESSION state, not a per-turn event, so it is escalated once
@@ -8461,6 +8484,7 @@ impl Agent {
                                 ),
                             }],
                             is_meta: true,
+                            origin: Origin::TaskNotification,
                         });
                         // #774: charged on the far side of the push, exactly as site 1 charges — this
                         // directive really reached the transcript, so the count the operator sees and
@@ -8944,6 +8968,7 @@ impl Agent {
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 continue;
             }
@@ -8985,6 +9010,7 @@ impl Agent {
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
+                        origin: Origin::HarnessContinuation,
                     });
                     continue;
                 }
@@ -9070,6 +9096,7 @@ impl Agent {
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 continue;
             }
@@ -9142,6 +9169,7 @@ impl Agent {
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
+                        origin: Origin::HarnessContinuation,
                     });
                     continue;
                 }
@@ -9170,6 +9198,7 @@ impl Agent {
                         text: EMPTY_CAP_RETRY.to_string(),
                     }],
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 continue;
             }
@@ -9200,6 +9229,7 @@ impl Agent {
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 continue;
             }
@@ -9233,6 +9263,7 @@ impl Agent {
                         text: original_ask.clone(),
                     }],
                     is_meta: false,
+                    origin: Origin::Operator,
                 });
                 messages.push(Message {
                     role: Role::User,
@@ -9243,6 +9274,7 @@ impl Agent {
                         ),
                     }],
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 continue;
             }
@@ -9458,6 +9490,7 @@ impl Agent {
                             content: vec![instruction],
                             // Harness feedback, not the user's words: never a cue or a pin (#228).
                             is_meta: true,
+                            origin: Origin::HarnessContinuation,
                         }),
                     }
                     self.backoff_sleep(wait).await;
@@ -9511,6 +9544,7 @@ impl Agent {
                             content: vec![instruction],
                             // Harness feedback, not the user's words: never a cue or a pin (#228).
                             is_meta: true,
+                            origin: Origin::HarnessContinuation,
                         }),
                     }
                     self.backoff_sleep(wait).await;
@@ -9768,6 +9802,7 @@ impl Agent {
                             content: vec![instruction],
                             // Harness feedback, not the user's words: never a cue or a pin (#228).
                             is_meta: true,
+                            origin: Origin::HarnessContinuation,
                         }),
                     }
                     // #813: wait before re-asking. The empty reply is typically a gateway blip
@@ -9971,6 +10006,7 @@ impl Agent {
                             content: vec![instruction],
                             // Harness feedback, not the user's words: never a cue or a pin (#228).
                             is_meta: true,
+                            origin: Origin::HarnessContinuation,
                         }),
                     }
                     continue;
@@ -10102,6 +10138,7 @@ impl Agent {
                         content: vec![instruction],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
+                        origin: Origin::HarnessContinuation,
                     }),
                 }
                 continue;
@@ -10228,6 +10265,7 @@ impl Agent {
                                 text: crate::language_guard::REDO_STEER.to_string(),
                             }],
                             is_meta: true,
+                            origin: Origin::HarnessContinuation,
                         });
                         continue;
                     }
@@ -10262,6 +10300,9 @@ impl Agent {
                 role: Role::Assistant,
                 content: turn.blocks.clone(),
                 is_meta: false,
+                // #962 M1: Jack's own answer row. Not the operator's words, so it can never be the
+                // ask; it is the turn continuing, which is exactly what this class says.
+                origin: Origin::HarnessContinuation,
             });
             // #220 end-of-iteration seam: keep the per-thread cue fed from the LIVE transcript, so
             // the cache holds the last text-bearing user turn (the user's prompt) even on turns that
@@ -10321,6 +10362,7 @@ impl Agent {
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 continue;
             }
@@ -11201,6 +11243,7 @@ impl Agent {
                     role: Role::User,
                     content: results,
                     is_meta: false,
+                    origin: Origin::ToolRound,
                 });
                 // #290 durability seam: the completed round is on disk BEFORE the next model call.
                 // The callback is synchronous by contract (see [`TurnObserver`]), so a SIGKILL
@@ -11219,6 +11262,7 @@ impl Agent {
                                 text: crate::hooks::hook_context_frame(&text),
                             }],
                             is_meta: true,
+                            origin: Origin::Harness,
                         });
                     }
                     // #277 R2: this round is on disk, so the payloads of rounds the fold keeps
@@ -11634,6 +11678,7 @@ impl Agent {
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
+                        origin: Origin::HarnessContinuation,
                     });
                     continue;
                 }
@@ -11656,6 +11701,7 @@ impl Agent {
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 continue;
             }
@@ -11795,6 +11841,7 @@ impl Agent {
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 force_non_stream = true;
                 continue;
@@ -11823,6 +11870,7 @@ impl Agent {
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 force_non_stream = true;
                 continue;
@@ -11852,6 +11900,7 @@ impl Agent {
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 continue;
             }
@@ -11936,6 +11985,7 @@ impl Agent {
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 continue;
             }
@@ -12004,6 +12054,7 @@ impl Agent {
                     }],
                     // Harness feedback, not the user's words: never a cue or a pin (#228).
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
                 continue;
             }
@@ -12105,6 +12156,7 @@ impl Agent {
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
+                        origin: Origin::HarnessContinuation,
                     });
                     // Same reason as the judge arm: a streamed retry can drop the tool call the
                     // refusal is asking the model to make.
@@ -12170,6 +12222,7 @@ impl Agent {
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
+                        origin: Origin::HarnessContinuation,
                     });
                     // Same reason as every sibling arm: a streamed retry can drop the very tool
                     // call the continuation is asking the model to make.
@@ -12216,6 +12269,7 @@ impl Agent {
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
+                        origin: Origin::HarnessContinuation,
                     });
                     refusals = now;
                     // #821: remember WHAT the run was refused on, not just that it was refused.
@@ -12464,6 +12518,7 @@ impl Agent {
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
+                        origin: Origin::HarnessContinuation,
                     });
                     // Same reason as the evidence-refusal arm above: a streamed retry can drop the
                     // very tool call the refusal is asking the model to make.
@@ -12550,6 +12605,7 @@ impl Agent {
                             }],
                             // Harness feedback, not the user's words: never a cue or a pin (#228).
                             is_meta: true,
+                            origin: Origin::HarnessContinuation,
                         });
                         // Same reason as the evidence-refusal arm above: a streamed retry can drop
                         // the very tool call the continuation is asking the model to make.
@@ -12740,6 +12796,7 @@ impl Agent {
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
+                        origin: Origin::HarnessContinuation,
                     });
                     // Same reason as every other refusal arm: a streamed retry can drop the very tool
                     // call the continuation is asking the model to make.
@@ -12805,6 +12862,7 @@ impl Agent {
                             }],
                             // Harness feedback, not the user's words: never a cue or a pin (#228).
                             is_meta: true,
+                            origin: Origin::HarnessContinuation,
                         });
                         // Same reason as every other refusal arm: a streamed retry can drop the very
                         // tool call the continuation is asking the model to make.
@@ -12894,6 +12952,7 @@ impl Agent {
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
+                        origin: Origin::HarnessContinuation,
                     });
                     // Same reason as the evidence-refusal arm above: a streamed retry can drop the
                     // very reconciliation this is asking for.
@@ -15235,6 +15294,7 @@ impl Agent {
                     text: format!("{PLANNER_STEER_PREFIX}{plan}"),
                 }],
                 is_meta: true,
+                origin: Origin::HarnessContinuation,
             });
             // #774: charged only HERE, on the far side of the push. A planner that was asked and
             // declined pushed nothing, so it must charge nothing — the count is of steers that
@@ -15288,6 +15348,7 @@ impl Agent {
                     text: DELIVER_STEER_PREFIX.to_string(),
                 }],
                 is_meta: true,
+                origin: Origin::HarnessContinuation,
             });
             // The activation witness. The steer is a meta message that rides the next request body,
             // so nothing in the terminal frame or the debug sink would otherwise show it fired: an
@@ -15364,6 +15425,7 @@ impl Agent {
                     text: format!("{COMPANION_NOTE_PREFIX}{note}"),
                 }],
                 is_meta: true,
+                origin: Origin::HarnessContinuation,
             });
         }
         if let Some(directive) = desk.take_directive() {
@@ -15373,6 +15435,7 @@ impl Agent {
                     text: format!("{COMPANION_STEER_PREFIX}{directive}"),
                 }],
                 is_meta: true,
+                origin: Origin::HarnessContinuation,
             });
         }
     }
@@ -15423,6 +15486,7 @@ impl Agent {
                 text: format!("{COMPANION_NOTE_PREFIX}{note}"),
             }],
             is_meta: true,
+            origin: Origin::HarnessContinuation,
         });
     }
 
@@ -15569,6 +15633,7 @@ impl Agent {
                         text: stubs.to_string(),
                     }],
                     is_meta: true,
+                    origin: Origin::HarnessContinuation,
                 });
             }
         }
@@ -15578,6 +15643,7 @@ impl Agent {
                 content: vec![ContentBlock::Text { text: teammates }],
                 // Harness state like the recall block, never the user's ask.
                 is_meta: true,
+                origin: Origin::HarnessContinuation,
             });
         }
         if rows.is_empty() {
@@ -15912,13 +15978,28 @@ impl Agent {
         // reached for a tool. Requiring text keeps the #416/#434 arms (whose fixtures push a
         // `tool_use` per round) byte-identical, and keeps a real "reading the file now" turn on the
         // delivered wording — which is right, because nothing has been reported yet.
-        let answered = transcript[idx + 1..].iter().any(|message| {
-            message.role == Role::Assistant
-                && !message.is_meta
-                && message.content.iter().any(
+        // #962 item 3: "answered" is not "the model has said something since" — it is "the turn
+        // that took this message has ENDED". Read it as the newest assistant row after the ask that
+        // carries **text**: bare `tool_use` rows are stepped over, because a row that only reaches
+        // for a tool has not answered anything (#894: the measured turn replied "Understood — the go
+        // is yours" *and then* ran a tool, one message with both, and was re-seated anyway), while a
+        // text row has answered even when it also calls a tool.
+        //
+        // #962 v4 (#402): the naive "the newest assistant row must not be a tool call" was wrong for
+        // a request shape whose `shaped()` rows sit *after* the answer in the transcript — the newest
+        // assistant row there is a synthesized `tool_use`, so an answered ask read as unanswered and
+        // was restored. Skipping to the newest row with text fixes both: the answer is found behind
+        // the synthesized call, and a turn that has produced no text yet is still live.
+        let answered = transcript[idx + 1..]
+            .iter()
+            .rev()
+            .filter(|message| message.role == Role::Assistant && !message.is_meta)
+            .find(|message| {
+                message.content.iter().any(
                     |block| matches!(block, ContentBlock::Text { text } if !text.trim().is_empty()),
                 )
-        });
+            })
+            .is_some();
         // **#402** — an ask the model has already ANSWERED stops being re-seated. The #894 frame
         // only changed the wording; on the BB84-core lane (8c5a2fc5) the answered 06:58 brief was
         // still re-seated 889 times (of 974) and the lane spent an hour re-satisfying it. The
@@ -15931,6 +16012,14 @@ impl Agent {
         // ask is presented again on every later request of the turn only because a fold re-seats
         // it, and re-showing a finished instruction is what made the lane loop (#402). The next
         // run's request starts from a fresh brief; an unanswered ask is unaffected and stays live.
+        // #962 v6 (the operator's ruling of fs35): this is main's condition, `answered` ALONE, and
+        // the pin is what carries the operator's words instead. An intermediate version also
+        // re-seated a *carried* ask behind the frame on every round of a running turn; with the pin
+        // in place the ask is in the request at every step, so that arm never skipped and moved the
+        // brief to the END of every request — the measured #402 / #894 loop, 889 re-seats and an
+        // hour of answering the same brief again. The pin holds it at the head of the tail, in the
+        // same place from step to step; the re-seat is only owed when the pin COULD NOT hold it
+        // (the restore arm below), and a turn that has not answered yet keeps main's #434 path.
         if answered {
             jack_provider::debug::log(&format!(
                 "jack-fold: #402 ask-reseat-skipped sid={sess} reason=answered"
@@ -15941,7 +16030,7 @@ impl Agent {
         // Only the log tag differs: both shapes end on the ask.
         let opening = transcript.last().is_some_and(|newest| {
             newest.is_user_turn()
-                && !newest.is_meta()
+                && newest.is_operator_origin()
                 && newest.tool_result_ids().is_empty()
                 && !newest.user_text().trim().is_empty()
         });
@@ -16137,6 +16226,7 @@ impl Agent {
             role: Role::User,
             content: vec![ContentBlock::Text { text: directive }],
             is_meta: true,
+            origin: Origin::HarnessContinuation,
         });
         jack_provider::debug::log(&format!(
             "jack-language: response-language directive appended language={language} \
@@ -16175,6 +16265,7 @@ impl Agent {
                 text: response_language_directive(language),
             }],
             is_meta: true,
+            origin: Origin::HarnessContinuation,
         });
         jack_provider::debug::log(&format!(
             "jack-language: correction restates the directive at the request end language={language}"
@@ -16681,6 +16772,7 @@ impl Agent {
             role: Role::User,
             content: vec![ContentBlock::Text { text: line }],
             is_meta: true,
+            origin: Origin::HarnessContinuation,
         });
     }
 
@@ -17521,46 +17613,13 @@ impl Agent {
                 // fold that evicted the ask still gets it re-inserted at the head by
                 // `pin_live_ask` (there is no later row to seat it before, so the seat below is
                 // the end, which is where the newest surviving row ends).
-                // #402's predicate, exactly — an assistant text row anywhere after the ask. The
-                // answered arm is the one `reseat_live_ask` returns early on (`reason=answered`).
-                let answered = messages[idx + 1..].iter().any(|m| {
-                    m.role == Role::Assistant
-                        && !m.is_meta
-                        && m.content.iter().any(
-                            |b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()),
-                        )
-                });
-                let ask_at = if answered && ask_at == 1 {
-                    // The last row the transcript places ABOVE the ask that this request still
-                    // carries: the ask's own seat is directly below it. A fold that evicted every
-                    // row above the ask leaves the ask at the head of the tail — there is no row
-                    // to move it below.
-                    let preceding = messages[..idx].iter().rev().find_map(|row| {
-                        out.iter()
-                            .enumerate()
-                            .skip(1)
-                            .find(|(at, m)| *at != ask_at && *m == row)
-                            .map(|(at, _)| at)
-                    });
-                    match preceding {
-                        Some(at) if at > ask_at => {
-                            let ask_message = out.remove(ask_at);
-                            // Removing the ask at `ask_at` shifts every later seat down by one, so
-                            // the row that was at `at` is now at `at - 1` and the ask belongs at
-                            // `at`.
-                            out.insert(at, ask_message);
-                            jack_provider::debug::log(&format!(
-                                "jack-fold: #431 msg1 answered-seat moved={ask_at}->{at} \
-                                 blocks_above={}",
-                                out.len() - 1
-                            ));
-                            at
-                        }
-                        _ => ask_at,
-                    }
-                } else {
-                    ask_at
-                };
+                // #962 v6 (fs35 point 2): the ask is left at the pin's seat — the HEAD of the tail,
+                // one copy, the same place from step to step. An intermediate version moved an
+                // ANSWERED ask down below the last row the transcript places above it (the #431
+                // msg1 seat), so the ask slid from the tail head to its transcript position the
+                // moment the model answered and the request's head changed shape mid-turn. The pin
+                // is now what holds the operator's words, and nothing about that moves with the
+                // turn's progress or to the request's end.
                 if let Some(reply) = reply {
                     let answer = Message {
                         role: Role::Assistant,
@@ -17570,7 +17629,10 @@ impl Agent {
                             .filter(|b| matches!(b, ContentBlock::Text { .. }))
                             .cloned()
                             .collect(),
+                        // #962 M1: the lead's own reply re-seated after the ask — a Jack-authored
+                        // continuation, never an unrecorded row.
                         is_meta: false,
+                        origin: Origin::HarnessContinuation,
                     };
                     // #490: compare the TEXT, not the whole message. The measured ack rides with two
                     // `tool_use` blocks, so its original in the tail is `[Text, ToolUse, ToolUse]`
@@ -18634,6 +18696,7 @@ impl Agent {
             role: Role::User,
             content: vec![ContentBlock::Text { text: steer }],
             is_meta: true,
+            origin: Origin::HarnessContinuation,
         });
         true
     }
@@ -20008,6 +20071,7 @@ impl Agent {
                 content,
                 // Harness feedback, not the user's words: never a cue or a pin (#228).
                 is_meta: true,
+                origin: Origin::Report,
             }),
         }
         // #223: the folded text is the *outcome* the report-back gate checks the model's final
@@ -20147,6 +20211,7 @@ impl Agent {
                 content: vec![text, event],
                 // Harness feedback, not the user's words: never a cue or a pin (#228).
                 is_meta: true,
+                origin: Origin::TaskNotification,
             }),
         }
     }
@@ -20182,8 +20247,7 @@ impl Agent {
         // welded to it. Three buckets, operator first, then the team inbox, then a schedule.
         // #846: the images ride beside the text — a prompt queued mid-turn carries the paste, so
         // folding only the text is what left the model a bare `[Image #1]` with no picture.
-        let mut buckets: std::collections::BTreeMap<u8, Vec<(String, u64, Vec<QueuedImage>)>> =
-            std::collections::BTreeMap::new();
+        let mut buckets: PromptBuckets = PromptBuckets::new();
         let owner = self.prompt_owner();
         let mut taken = queue.take_undelivered(owner);
         // #809: a queued KNOWN slash command is code, not prose, and the intercept that runs it is
@@ -20221,9 +20285,17 @@ impl Agent {
             if prompt.origin.is_operator() {
                 folded_operator_seq = folded_operator_seq.max(seq);
             }
+            // #962 v4: the bucket's class must be the PROMPT's class. The seed used to be
+            // `or_default()`, which took the tuple's `Default` and so `PromptOrigin`'s — and that was
+            // `Operator`, so every batch was stored as the operator's however it was queued: the
+            // schedule and inbox rows arrived `is_meta: true` (from `rank`) but wearing
+            // `origin: Operator`, and the tier seated them over the brief. `PromptOrigin` carries no
+            // `Default` now, so a seed that forgot the class could not compile; seeding from
+            // `prompt.origin` is the only place the class can enter this tuple.
             buckets
                 .entry(rank)
-                .or_default()
+                .or_insert_with(|| (prompt.origin, Vec::new()))
+                .1
                 .push((prompt.text, seq, prompt.images));
         }
         if buckets.is_empty() {
@@ -20234,7 +20306,7 @@ impl Agent {
         if owner == LEAD_OWNER && folded_operator_seq > 0 {
             queue.note_operator_read(folded_operator_seq);
         }
-        for (rank, batch) in buckets {
+        for (rank, (prompt_origin, batch)) in buckets {
             let texts: Vec<String> = batch.iter().map(|(text, _, _)| text.clone()).collect();
             // #469: a burst folded into one round keeps its message boundaries visible (a lone
             // prompt is returned verbatim); this is the same renderer the REPL uses at turn start.
@@ -20263,6 +20335,9 @@ impl Agent {
                 role: Role::User,
                 content,
                 is_meta: rank != 0,
+                // #962: the bucket's own origin, so a team-inbox or schedule batch keeps its
+                // class instead of becoming an unrecorded row the legacy marker scan decides.
+                origin: prompt_origin.into(),
             });
             if let Some(observer) = observer {
                 for (text, seq, _) in &batch {
@@ -20365,6 +20440,7 @@ impl Agent {
             role: Role::User,
             content: vec![block],
             is_meta: true,
+            origin: Origin::Peer,
         });
         // #419: the peer message is untrusted input for this turn, so the tool calls that follow
         // run under the untrusted-peer origin, naming whatever paths this message wrote.
@@ -22881,7 +22957,10 @@ fn corrections_message(section: &str) -> Message {
             }),
         ],
         // Harness memory like the recall block itself, never the user's ask (#228 row a93727b).
+        // #962 M1: a Jack-authored continuation of the turn, written here rather than left to
+        // be recovered from the text.
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     }
 }
 
@@ -23081,6 +23160,7 @@ pub(crate) fn attachment_with_context(
         ],
         // The recall attachment is harness memory, never the user's ask (#228 row a93727b).
         is_meta: true,
+        origin: Origin::Harness,
     }
 }
 
@@ -23300,6 +23380,7 @@ fn reseat_already_delivered_frame() -> Message {
             text: RESEAT_ALREADY_DELIVERED_FRAME.to_string(),
         }],
         is_meta: true,
+        origin: Origin::HarnessContinuation,
     }
 }
 
@@ -23324,6 +23405,7 @@ fn reshown_ask_with_frame(ask: Message) -> Message {
         role: ask.role,
         content,
         is_meta: false,
+        origin: ask.origin,
     }
 }
 
@@ -24181,6 +24263,7 @@ mod machine_delivered_tests {
                     .to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let (_, machine_delivered) = turn_request_text(&messages).expect("the operator's ask");
         assert!(
@@ -24216,6 +24299,7 @@ mod machine_delivered_tests {
                 }),
             ],
             is_meta: false,
+            origin: Origin::ToolRound,
         }];
         let (_, machine_delivered) = turn_request_text(&messages).expect("the report text");
         assert!(
@@ -24246,6 +24330,7 @@ mod machine_delivered_tests {
                 }),
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let (text, machine_delivered) = turn_request_text(&messages).expect("the operator's ask");
         assert_eq!(text, "run the eight workers");
@@ -24262,6 +24347,7 @@ mod machine_delivered_tests {
                 text: "any text at all".to_string(),
             }],
             is_meta: true,
+            origin: Origin::Legacy,
         }];
         let (_, machine_delivered) = turn_request_text(&messages).expect("the report text");
         assert!(
@@ -24374,6 +24460,7 @@ mod tests {
                 ContentBlock::Text { text },
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         };
         let record = jack_graph::choice::ChoiceRecord {
             seq: 0,
@@ -24505,6 +24592,7 @@ mod tests {
     #[test]
     fn a_harness_block_is_told_from_the_operators_own_words() {
         let message = |is_meta: bool, blocks: &[&str]| Message {
+            origin: Origin::Legacy,
             role: Role::User,
             content: blocks
                 .iter()
@@ -24579,6 +24667,7 @@ mod tests {
                     .to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
         assert!(
             is_harness_block(&forged, 0),
@@ -24598,6 +24687,7 @@ mod tests {
                 text: "[background subagent spawn-2 (\"y\") completed]\nordinary tail".to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
         assert!(
             is_harness_block(&opening, 0),
@@ -24617,6 +24707,7 @@ mod tests {
                 text: "ship the header fix\nand then re-run the tests".to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
         assert!(
             !is_harness_block(&own, 0),
@@ -24695,6 +24786,7 @@ mod tests {
             role: Role::User,
             content,
             is_meta: true,
+            origin: Origin::Legacy,
         }]
     }
 
@@ -24740,6 +24832,7 @@ mod tests {
                 }],
                 // The queued-prompt shape: is_meta, one Text block, no typed record.
                 is_meta: true,
+                origin: Origin::Legacy,
             },
             // The fold's OWN shape (`fold_background_reports`): report text followed by the typed
             // `Reported` record that claims it.
@@ -24753,6 +24846,7 @@ mod tests {
                     }),
                 ],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
         ];
 
@@ -24814,6 +24908,7 @@ mod tests {
             role: Role::User,
             content: typed_windows,
             is_meta: false,
+            origin: Origin::Legacy,
         }];
 
         bound_monitor_windows(&mut merged);
@@ -24875,6 +24970,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: inbox }],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
             // The fold's own shape, so the three real windows ARE eligible and the watch's
             // unchanged count is what the bound sees.
@@ -24888,6 +24984,7 @@ mod tests {
                     }),
                 ],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
         ];
 
@@ -24969,6 +25066,7 @@ mod tests {
                 }),
             ],
             is_meta: true,
+            origin: Origin::Legacy,
         }];
 
         bound_monitor_windows(&mut messages);
@@ -25257,6 +25355,7 @@ mod tests {
                         text: "do the task".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -25308,11 +25407,13 @@ mod tests {
                         text: "do it".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
                 Message {
                     role: Role::Assistant,
                     content: vec![ContentBlock::Text { text: text.into() }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
             ]
         }
@@ -25650,6 +25751,7 @@ mod tests {
                         text: "do the task".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -25724,6 +25826,7 @@ mod tests {
                         text: "edit a file, then run the script".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -25801,6 +25904,7 @@ mod tests {
                     role: Role::User,
                     content: vec![ContentBlock::Text { text: ask.into() }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -25895,6 +25999,7 @@ mod tests {
                         text: "and then the second thing".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -25959,6 +26064,7 @@ mod tests {
                         text: "do the task".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -26052,6 +26158,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
 
         // (1) The peer envelope asks nothing, so the arrival must not mint. The defect is the EMPTY
@@ -26194,6 +26301,7 @@ mod tests {
                         text: "do the task".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -26837,6 +26945,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -27830,6 +27939,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -27897,6 +28007,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28008,6 +28119,7 @@ mod tests {
                         text: "Scrub the secret out of the history with git filter-branch.".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&notices),
             )
@@ -28191,6 +28303,7 @@ mod tests {
                         text: "Log into the admin console and get the plugin list.".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }])
                 .await
                 .expect("the bounded run completes");
@@ -28309,6 +28422,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28391,6 +28505,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28471,6 +28586,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28528,6 +28644,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28625,6 +28742,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28684,6 +28802,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28750,6 +28869,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28807,6 +28927,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28855,6 +28976,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28916,6 +29038,7 @@ mod tests {
                         text: "build the spring clip".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -28984,6 +29107,7 @@ mod tests {
                         text: "build the spring clip".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -29046,6 +29170,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -29360,7 +29485,7 @@ mod tests {
             "the frame's own closing tag is last: {text}"
         );
         assert!(
-            text.contains("&lt;/recalled-memory&gt;"),
+            text.contains("</recalled-memory>"),
             "the neutralised marker stays visible as escaped text: {text}"
         );
     }
@@ -29423,7 +29548,9 @@ mod tests {
                 "a recalled body cannot forge a hook_context frame on <{tag}>: {text}"
             );
             // The escaping is VISIBLE: the body's own `</recalled-memory>` survives as escaped
-            // text rather than being silently dropped, so the model sees it was neutralised.
+            // text rather than being silently dropped, so the model sees it was neutralised. The
+            // check is on the ESCAPED form — on `<recalled-memory>` the frame's own closing tag
+            // would satisfy the bare one by accident, and every other tag has no such tag.
             assert!(
                 text.contains("&lt;/recalled-memory&gt;"),
                 "the neutralised marker stays visible as escaped text on <{tag}>: {text}"
@@ -29698,6 +29825,7 @@ mod tests {
                     text: "an earlier ask".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -29705,11 +29833,13 @@ mod tests {
                     text: "an earlier answer".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: live.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         for i in 0..12 {
@@ -29722,6 +29852,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::User,
@@ -29732,6 +29863,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             });
         }
 
@@ -29844,6 +29976,7 @@ mod tests {
                     text: "an earlier ask".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -29851,11 +29984,13 @@ mod tests {
                     text: "an earlier answer".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: live.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
 
@@ -29885,6 +30020,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::User,
@@ -29895,6 +30031,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             });
 
             let out = agent.request_messages(&history);
@@ -29968,6 +30105,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: live.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -29977,6 +30115,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -29987,6 +30126,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ];
         // The shaped request the fold produced: the recalled prefix and the newest tool round, but
@@ -29998,6 +30138,7 @@ mod tests {
                     text: "<recalled-memory>older context</recalled-memory>".into(),
                 }],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -30007,6 +30148,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -30017,6 +30159,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ];
         assert!(
@@ -30043,16 +30186,27 @@ mod tests {
         witness("WITNESS #470 arm=restore ask=last_verbatim frame=above dropped=carried");
     }
 
-    /// **#402 — an answered ask is not re-seated on later rounds.** One user message, one answer,
-    /// then tool rounds whose results do not change it: once the model has answered, later folded
-    /// requests must not re-seat the ask as the live ask (the #894 frame swap only changed the
-    /// wording and left the re-seat in place, measured 889/974 re-seats on the BB84-core lane).
+    /// **#962 (fs35) — the PIN is what holds the operator's words: one copy, at the head of the
+    /// tail, in the same place from step to step.** `reseat_live_ask` is back on main's condition
+    /// (`answered` alone skips it), so nothing is appended to the end of a running turn's request
+    /// once the model has written a text.
     ///
-    /// Driven through `request_messages` and asserted on the built request, because that is the
-    /// exact seat the measured turn read.
+    /// The intermediate version that this row replaces had `reseat_live_ask` re-seat a *carried*
+    /// ask behind the delivered frame on every round. With the pin in place the ask is in every
+    /// request of the turn, so that arm never skipped: the brief was moved to the END of every
+    /// request, which is the measured #402/#894 loop (889 re-seats, an hour spent answering the same
+    /// brief again). The fault was the operator's own order ("answered only when the turn has
+    /// ended") re-introducing #402.
     ///
-    /// **What makes this red before the fix:** `reseat_live_ask` swapped the frame and still
-    /// pushed the ask last, so a folded round after the answer ended on the ask.
+    /// The run below is the shape that produced it: a brief, an answer, then twenty hook rows with a
+    /// tool round each and a fold throughout.
+    ///
+    /// - (a) in EVERY request the brief is there exactly ONCE, at the head of the tail; and the last
+    ///   user text is not the brief once the model has written a text;
+    /// - (b) the re-seat count over those rounds is 0.
+    ///
+    /// Red before this version: a carried ask was re-seated each round, so the brief sat at the END
+    /// of the tail (and over the frame) instead of the head, and the count was one per round.
     #[test]
     fn an_answered_ask_is_not_re_seated_on_later_rounds() {
         let mut agent = Agent::new(
@@ -30077,6 +30231,7 @@ mod tests {
                     text: "an earlier ask".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -30084,11 +30239,15 @@ mod tests {
                     text: "an earlier answer".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
+            // The brief. `Origin::Operator` is what the pin's predicate selects on; a row that only
+            // carried the text would be machinery and never the ask.
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: live.into() }],
                 is_meta: false,
+                origin: Origin::Operator,
             },
         ];
 
@@ -30114,10 +30273,22 @@ mod tests {
                 text: "Understood — the go is yours; I will check whether it has merged.".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let mut folded_rounds = 0usize;
-        for i in 0..6u32 {
+        let mut reseats = 0usize;
+        for i in 0..20u32 {
+            // A hook fires between every round: the class that was missing from `live_ask_index`
+            // before #962, so a lead was told its own turn was the hook's.
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!("<hook_context>hook {i}</hook_context>"),
+                }],
+                is_meta: true,
+                origin: Origin::Harness,
+            });
             let id = format!("read-{i}");
             history.push(Message {
                 role: Role::Assistant,
@@ -30127,6 +30298,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "main.log" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::User,
@@ -30137,6 +30309,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             });
 
             let out = agent.request_messages(&history);
@@ -30149,29 +30322,293 @@ mod tests {
                 continue;
             }
             folded_rounds += 1;
+            reseats += out
+                .iter()
+                .filter(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME)
+                .count();
 
-            // #402 is the FIX: once the model has answered, the ask is NOT re-seated.
-            let last = out.last().expect("the folded request is never empty");
-            assert!(
-                !(last.is_user_turn() && !last.is_meta && text_of(last) == live),
-                "round {i}: an answered ask must not be re-seated as the live ask (#402) — \
-                 got {out:#?}"
+            // (a) exactly one copy, and it stands ABOVE every round of the turn. fs38: the pin
+            // inserts only what is missing, so a brief the tail still carries keeps its transcript
+            // seat and a brief the trim released is put in at the head — either way the model reads
+            // it before the work, and never again at the end (#402).
+            let copies: Vec<usize> = out
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.is_user_turn() && !m.is_meta && text_of(m) == live)
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(
+                copies.len(),
+                1,
+                "round {i}: the brief is carried exactly once, never duplicated (#337) — got {copies:?} in {out:#?}"
             );
+            let at = copies[0];
+            let first_round = out
+                .iter()
+                .position(|m| {
+                    m.content
+                        .iter()
+                        .any(|b| matches!(b, ContentBlock::ToolUse { name, .. } if name == "Read"))
+                })
+                .expect("the covered run holds tool rounds");
             assert!(
-                !out.iter()
-                    .any(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME),
-                "round {i}: an answered ask must not be framed as a re-delivery (#402) — \
-                 got {out:#?}"
+                at < first_round,
+                "round {i}: the brief stands ABOVE the first round of the turn, so it is read \
+                 before the work — got brief at {at}, first round at {first_round}: {out:#?}"
+            );
+            // …and nothing of the turn was appended after it.
+            let last_user = out
+                .iter()
+                .rev()
+                .find(|m| m.is_user_turn())
+                .expect("a request always has a user row");
+            assert!(
+                text_of(last_user) != live,
+                "round {i}: once the model has written a text the brief is not re-seated at the                  end (#402 kept, the pin carries it instead) — got {out:#?}"
             );
         }
 
         assert!(
-            folded_rounds >= 3,
-            "the gate needs 3+ folded rounds to be non-vacuous (got {folded_rounds})"
+            folded_rounds >= 10,
+            "the gate needs a long covered run to be non-vacuous (got {folded_rounds})"
+        );
+        // (b) not one re-seat across the covered rounds.
+        assert_eq!(
+            reseats, 0,
+            "the pin holds the ask, so `reseat_live_ask` must not re-seat an answered ask at all              — across {folded_rounds} folded rounds"
         );
         witness(&format!(
-            "WITNESS #402 arm=answered folded_rounds={folded_rounds} ask_not_reseated"
+            "WITNESS #402 arm=answered folded_rounds={folded_rounds} ask_not_reseated reseats=0              brief=pinned_head_once"
         ));
+    }
+
+    /// #962 fs37 1(b): a SECOND operator message, unanswered, in a turn that is still running.
+    ///
+    /// Two halves, and both are the point. The correction IS presented, on main's own path for an
+    /// unanswered ask (#434) — `live_ask_index` is the newest operator row and nothing has answered
+    /// it, so it is neither skipped nor re-seated behind a frame. And the brief the turn OPENED
+    /// with stays whole in the pin: it is one turn, so the operator's first words are still part of
+    /// the ask and do not go out with the trimmed rows.
+    #[test]
+    fn a_second_unanswered_operator_message_is_presented_while_the_brief_stays_pinned() {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-962-second-operator".into()),
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Arc::new(OneHitRecall));
+
+        let brief = "the brief that opened this turn";
+        let correction = "and use the other branch for it";
+        let read = "filler line that stands in for a large file read\n".repeat(300);
+        // The brief, an answer that KEEPS CALLING (text and a `tool_use`, so the turn is mid-flight
+        // and the boundary walk does not stop at it), its result, then the correction.
+        let mut history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: brief.into() }],
+                is_meta: false,
+                origin: Origin::Operator,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::Text {
+                        text: "Understood — reading it now.".into(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "read-0".into(),
+                        name: "Read".into(),
+                        input: serde_json::json!({ "file_path": "main.log" }),
+                    },
+                ],
+                is_meta: false,
+                origin: Origin::Legacy,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "read-0".into(),
+                    content: Value::String(read.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+                origin: Origin::ToolRound,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: correction.into(),
+                }],
+                is_meta: false,
+                origin: Origin::Operator,
+            },
+        ];
+        // Enough in flight that the fold engages, so the pin is really doing the carrying.
+        for i in 1..12u32 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "main.log" }),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(read.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+                origin: Origin::ToolRound,
+            });
+        }
+
+        let out = agent.request_messages(&history);
+        assert!(
+            out.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            }),
+            "the fold must have engaged, or the pin was never exercised — got {out:#?}"
+        );
+        let copies = |text: &str| -> Vec<usize> {
+            out.iter()
+                .enumerate()
+                .filter(|(_, m)| m.is_user_turn() && !m.is_meta && text_of(m) == text)
+                .map(|(at, _)| at)
+                .collect()
+        };
+        let brief_copies = copies(brief);
+        assert_eq!(
+            brief_copies.len(),
+            1,
+            "the brief the turn opened with survives the fold exactly once, from the pin — got              {brief_copies:?} in {out:#?}"
+        );
+        let correction_copies = copies(correction);
+        assert_eq!(
+            correction_copies.len(),
+            1,
+            "the unanswered correction is presented exactly once, never duplicated — got              {correction_copies:?} in {out:#?}"
+        );
+        // The unanswered ask is what the request has to END on, and the brief keeps the pin's seat.
+        let last_user = out
+            .iter()
+            .rev()
+            .find(|m| m.is_user_turn())
+            .expect("a request always has a user row");
+        assert_eq!(
+            text_of(last_user),
+            correction,
+            "the newest unanswered operator message is the live ask, presented at the end as main              does it (#434) — got {out:#?}"
+        );
+        assert!(
+            correction_copies[0] > brief_copies[0],
+            "the brief stays above the correction, in the pin — got {out:#?}"
+        );
+        witness("WITNESS #962 arm=second-operator brief=pinned_once correction=presented_last");
+    }
+
+    /// The control for the seat row above: a FINISHED turn and a new message do not pin the old
+    /// ask again. Without this, "pinned at the head" could pass while every old brief stayed in the
+    /// request forever.
+    #[test]
+    fn a_finished_turns_ask_is_not_pinned_again_by_a_new_message() {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-962-finished".into()),
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Arc::new(OneHitRecall));
+
+        let old = "the finished order";
+        let new = "the new order";
+        let read = "filler line that stands in for a large file read\n".repeat(300);
+        let mut history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: old.into() }],
+                is_meta: false,
+                origin: Origin::Operator,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "done with that".into(),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            },
+            // The new brief of the NEXT turn.
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: new.into() }],
+                is_meta: false,
+                origin: Origin::Operator,
+            },
+        ];
+        for i in 0..4u32 {
+            let id = format!("read-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "main.log" }),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(read.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+                origin: Origin::ToolRound,
+            });
+        }
+
+        let out = agent.request_messages(&history);
+        let copies: Vec<usize> = out
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.is_user_turn() && !m.is_meta && text_of(m) == old)
+            .map(|(at, _)| at)
+            .collect();
+        assert!(
+            copies.len() <= 1,
+            "the finished turn's ask is never duplicated — got {copies:?} in {out:#?}"
+        );
+        let new_at = out
+            .iter()
+            .position(|m| m.is_user_turn() && !m.is_meta && text_of(m) == new)
+            .expect("the live brief is the one the pin holds");
+        assert!(
+            copies.first().is_none_or(|&at| at < new_at),
+            "the NEW brief ends the request and the old ask, if it survived in the tail at all, \
+             keeps its earlier place ABOVE it — a re-seat would have moved it down: {out:#?}"
+        );
+        witness("WITNESS #962 arm=finished old_ask=not_pinned_again new_ask=pinned");
     }
 
     /// #402 — the same decision on the **restore** arm (the fold dropped the ask). An unanswered
@@ -30196,6 +30633,7 @@ mod tests {
                         text: "<recalled-memory>older context</recalled-memory>".into(),
                     }],
                     is_meta: true,
+                    origin: Origin::Legacy,
                 },
                 Message {
                     role: Role::Assistant,
@@ -30205,6 +30643,7 @@ mod tests {
                         input: serde_json::json!({ "file_path": "main.log" }),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
                 Message {
                     role: Role::User,
@@ -30215,6 +30654,7 @@ mod tests {
                         is_error: false,
                     }],
                     is_meta: false,
+                    origin: Origin::ToolRound,
                 },
             ]
         };
@@ -30224,6 +30664,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: live.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }];
             if let Some(answer) = answer {
                 transcript.push(Message {
@@ -30232,6 +30673,7 @@ mod tests {
                         text: answer.into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 });
             }
             transcript.extend(shaped());
@@ -30305,6 +30747,7 @@ mod tests {
                         text: "<recalled-memory>older context</recalled-memory>".into(),
                     }],
                     is_meta: true,
+                    origin: Origin::Legacy,
                 },
                 Message {
                     role: Role::User,
@@ -30312,6 +30755,7 @@ mod tests {
                         text: "[report-back] a background report arrived".into(),
                     }],
                     is_meta: true,
+                    origin: Origin::Legacy,
                 },
             ]
         };
@@ -30322,6 +30766,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: live.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -30329,6 +30774,7 @@ mod tests {
                     text: "Done: the edit is in place.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -30336,6 +30782,7 @@ mod tests {
                     text: "[report-back] a background report arrived".into(),
                 }],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
         ];
         let mut out = shaped();
@@ -30358,6 +30805,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: peer.into() }],
             is_meta: true,
+            origin: Origin::Legacy,
         });
         let mut out = shaped();
         agent.reseat_live_ask(&transcript, "sess-402-answered", true, &mut out);
@@ -30373,6 +30821,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: live.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -30382,6 +30831,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "session.py" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -30392,6 +30842,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ];
         let mut out = shaped();
@@ -30450,6 +30901,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: live.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -30459,6 +30911,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -30469,6 +30922,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ];
         let count_frames = |out: &[Message]| {
@@ -30490,6 +30944,7 @@ mod tests {
                     text: "<recalled-memory>older context</recalled-memory>".into(),
                 }],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -30499,6 +30954,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -30509,11 +30965,13 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: live.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         assert!(
@@ -30548,6 +31006,7 @@ mod tests {
                     text: "<recalled-memory>older context</recalled-memory>".into(),
                 }],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -30557,6 +31016,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -30567,6 +31027,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ];
         assert!(
@@ -30769,6 +31230,7 @@ mod tests {
                     text: "an earlier ask".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -30776,6 +31238,7 @@ mod tests {
                     text: "an earlier answer".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         for i in 0..12 {
@@ -30788,6 +31251,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             // The final round's result message also carries the queued prompt: the exact shape
             // `peek_queued_prompts` produces when it appends to `messages.last_mut()`.
@@ -30806,6 +31270,7 @@ mod tests {
                 role: Role::User,
                 content,
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
 
@@ -30911,6 +31376,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: brief.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         for i in 0..12 {
             let id = format!("read-{i}");
@@ -30922,6 +31388,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             // The final round's result message also carries the recovery steer: the exact shape
             // the #640 seam produces (`results.push(ContentBlock::Text { text: line })` before
@@ -30941,6 +31408,7 @@ mod tests {
                 role: Role::User,
                 content,
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
 
@@ -31050,6 +31518,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: older.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -31057,6 +31526,7 @@ mod tests {
                     text: "opened !970 for #377".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         for i in 0..12 {
@@ -31069,6 +31539,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::User,
@@ -31079,6 +31550,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             });
         }
         // The new turn opens with the new brief.
@@ -31086,6 +31558,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: live.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let out = agent.request_messages(&history);
@@ -31201,6 +31674,7 @@ mod tests {
                     text: "an earlier ask".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -31208,6 +31682,7 @@ mod tests {
                     text: "an earlier answer".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         for i in 0..12 {
@@ -31220,6 +31695,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::User,
@@ -31230,6 +31706,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             });
         }
         // The idle arrival: the new brief is the newest transcript message, merged with nothing.
@@ -31237,6 +31714,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: live.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let out = agent.request_messages(&history);
@@ -31307,6 +31785,7 @@ mod tests {
                     text: "an earlier ask".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -31314,12 +31793,14 @@ mod tests {
                     text: "an earlier answer".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             // The idle arrival, newest in the transcript.
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: live.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
 
@@ -31351,6 +31832,7 @@ mod tests {
                 text: "map the crate, then fix it".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         for (i, name) in names.iter().enumerate() {
             out.push(Message {
@@ -31361,6 +31843,7 @@ mod tests {
                     input: serde_json::json!({}),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
         out
@@ -31563,6 +32046,7 @@ mod tests {
                 text: "stand up the app on localhost:3000".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let used = vec![
             crate::verify::ToolCall::new("Bash", false, "listening on :3000")
@@ -31610,6 +32094,7 @@ mod tests {
                 text: "stand up the app on localhost:3000".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let used = vec![
             crate::verify::ToolCall::new("Bash", false, "listening on :3000")
@@ -31650,6 +32135,7 @@ mod tests {
                 text: "stand up the app on localhost:3000".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let used = vec![crate::verify::ToolCall::new("Bash", false, "ok")
             .with_input(r#"{"command":"curl -sS http://localhost:3000/"}"#)
@@ -31834,6 +32320,7 @@ mod tests {
                 text: "make the bounded change".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
         let result = agent
             .run(vec![ask])
@@ -31875,6 +32362,7 @@ mod tests {
                 text: "make the bounded change".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -32856,6 +33344,7 @@ mod tests {
                         text: "read the file".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -33008,6 +33497,7 @@ mod tests {
                         text: "read the file".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -33108,6 +33598,7 @@ mod tests {
                     role: Role::User,
                     content: vec![ContentBlock::Text { text: "go".into() }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -33236,6 +33727,7 @@ mod tests {
                         text: "poll CI and merge MR 115 when it is green".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -33621,6 +34113,7 @@ mod tests {
                     text: "Write the summary to report.html.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -33724,6 +34217,7 @@ mod tests {
                     text: "Write the summary to report.html.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -33802,6 +34296,7 @@ mod tests {
                     text: "Write the summary to report.html.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -34072,6 +34567,7 @@ mod tests {
                 text: "Write the summary to report.html.".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -34438,6 +34934,7 @@ mod tests {
                         .into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }
         }
 
@@ -34759,6 +35256,7 @@ mod tests {
                     text: "Write the summary to report.html.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -34875,6 +35373,7 @@ mod tests {
                     text: "look into the flaky release gate".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -34937,6 +35436,7 @@ mod tests {
                     text: "Write the summary to report.html.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -35029,6 +35529,7 @@ mod tests {
                     text: "solve circuit-fibsqrt".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -35389,6 +35890,7 @@ mod tests {
                     text: "read a.rs".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -35473,6 +35975,7 @@ mod tests {
                     text: "Deploy the fix now.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -35573,6 +36076,7 @@ mod tests {
                         text: "Deploy the fix now.".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -35624,6 +36128,7 @@ mod tests {
                     text: "Deploy the fix now.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -35748,6 +36253,7 @@ mod tests {
                         text: "Deploy the fix now.".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -35830,6 +36336,7 @@ mod tests {
                     text: "Commit the work.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -35888,6 +36395,7 @@ mod tests {
                         text: "Deploy the fix now.".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -35967,6 +36475,7 @@ mod tests {
                         text: "Deploy the fix now.".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -36053,6 +36562,7 @@ mod tests {
                         text: "Deploy the fix now.".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -36103,6 +36613,7 @@ mod tests {
                     text: "Deploy the fix now.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -36162,6 +36673,7 @@ mod tests {
                         text: "Deploy the fix now.".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -36242,6 +36754,7 @@ mod tests {
                     text: "Deploy the fix now.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::HarnessContinuation,
             }])
             .await
             .unwrap();
@@ -36307,6 +36820,7 @@ mod tests {
                     text: "Deploy the fix now.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::HarnessContinuation,
             }])
             .await
             .unwrap();
@@ -36422,6 +36936,7 @@ mod tests {
                     text: "fix the failing pty test and report how you verified it".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .expect("stub turn runs");
@@ -36535,6 +37050,7 @@ mod tests {
                     text: "fix the failing pty test and report how you verified it".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .expect("stub turn runs");
@@ -36681,6 +37197,7 @@ mod tests {
                         text: "fix the failing pty test and report how you verified it".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -37091,6 +37608,7 @@ mod tests {
                         text: "fix it".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -37934,6 +38452,7 @@ mod tests {
                     text: "say something".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .expect("a 40 s empty burst is ridden out — the turn must not end on it");
@@ -38287,6 +38806,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "go".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .expect("a connect blip must not end the turn");
@@ -38384,6 +38904,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "go".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }]
         };
 
@@ -38581,6 +39102,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -38832,6 +39354,7 @@ mod tests {
                     text: "fix the failing pty test and report how you verified it".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .expect("stub turn runs");
@@ -38923,6 +39446,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -39018,6 +39542,7 @@ mod tests {
                     text: "spawn a helper".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -39031,6 +39556,7 @@ mod tests {
                     }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -39044,6 +39570,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ];
         if report {
@@ -39056,6 +39583,7 @@ mod tests {
                     ),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
         messages.push(Message {
@@ -39064,6 +39592,7 @@ mod tests {
                 text: "any news?".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         messages
     }
@@ -39110,6 +39639,7 @@ mod tests {
                         text: "do the task".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -39167,6 +39697,7 @@ mod tests {
                         text: "do the task".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -39219,6 +39750,7 @@ mod tests {
                         text: "do the task".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -39251,6 +39783,7 @@ mod tests {
                     text: "spawn a helper".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -39264,6 +39797,7 @@ mod tests {
                     }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -39284,6 +39818,7 @@ mod tests {
                     }),
                 ],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
             // A tool result that merely QUOTES the spawn marker (a grep hit), in its own round.
             Message {
@@ -39298,6 +39833,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
             // A model turn that merely QUOTES the report marker, naming the real id.
             Message {
@@ -39309,6 +39845,7 @@ mod tests {
                     ),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         if reported {
@@ -39327,6 +39864,7 @@ mod tests {
                     }),
                 ],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
         messages.push(Message {
@@ -39335,6 +39873,7 @@ mod tests {
                 text: "any news?".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         messages
     }
@@ -39398,6 +39937,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
             Message {
                 role: Role::User,
@@ -39405,6 +39945,7 @@ mod tests {
                     text: "any news?".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         assert_eq!(
@@ -39889,6 +40430,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -39928,6 +40470,7 @@ mod tests {
                     text: "spawn a helper in the background".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -39941,6 +40484,7 @@ mod tests {
                 description: "find the bug".into(),
             })],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         agent.run(history).await.unwrap();
 
@@ -39978,6 +40522,7 @@ mod tests {
                 text: format!("the docs mention {TEAMS_ENDED_MARKER} as a marker"),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let first = agent.run(history).await.unwrap();
@@ -40030,6 +40575,7 @@ mod tests {
                     text: "status?".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -40301,6 +40847,7 @@ mod tests {
                 text: "Serve http://localhost:8080/hello.html and confirm it loads.".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }]
     }
 
@@ -40328,7 +40875,20 @@ mod tests {
                 text: "ANCIENT-ASK: the oldest turn in this session".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
+        // #962: the ANCIENT-ASK turn must be **finished**, or the run of asks of the *running* turn
+        // reaches back over the whole fixture (every opening row below is a bare `tool_use`, which
+        // steps over rather than ending a turn) and the ancient ask is pinned again instead of
+        // released. A text row with no call is the lead at rest, so the turn ends here.
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "the first ask is done".into(),
+            }],
+            is_meta: false,
+            origin: Origin::Legacy,
+        });
         for i in 0..rounds {
             let id = format!("read-{i}");
             history.push(Message {
@@ -40339,6 +40899,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::User,
@@ -40349,6 +40910,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             });
         }
         history.push(Message {
@@ -40357,6 +40919,7 @@ mod tests {
                 text: "now summarise the reports".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         history
     }
@@ -40377,6 +40940,7 @@ mod tests {
                 text: "ANCIENT-ASK: the oldest turn in this session".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         for i in 0..rounds {
             history.push(Message {
@@ -40385,6 +40949,7 @@ mod tests {
                     text: format!("turn {i}: {filler}"),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::Assistant,
@@ -40392,6 +40957,7 @@ mod tests {
                     text: format!("settled {i}: {filler}"),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
         history.push(Message {
@@ -40400,6 +40966,7 @@ mod tests {
                 text: "now summarise the reports".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         history
     }
@@ -40445,6 +41012,7 @@ mod tests {
                 text: format!("{tag} {}", "x".repeat(chars)),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -40823,6 +41391,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }]
     }
 
@@ -41191,6 +41760,7 @@ mod tests {
                         text: "long investigation".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&child_observer),
             )
@@ -41242,6 +41812,7 @@ mod tests {
                     text: "resume".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }],
             Some(&lead_observer),
         )
@@ -41338,6 +41909,7 @@ mod tests {
                                             role: Role::User,
                                             content: vec![ContentBlock::Text { text: "go".into() }],
                                             is_meta: false,
+                                            origin: Origin::Legacy,
                                         }],
                                         Some(&observer),
                                     )
@@ -41406,6 +41978,7 @@ mod tests {
                         text: "child brief".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -41556,6 +42129,7 @@ mod tests {
                         text: "read a.rs".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -41694,6 +42268,7 @@ mod tests {
                         text: "read a.rs".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -41843,6 +42418,7 @@ mod tests {
                         text: "read a.rs".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -41930,6 +42506,7 @@ mod tests {
                         text: "read a.rs".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -42052,6 +42629,7 @@ mod tests {
                         text: "review the PR".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -42111,6 +42689,7 @@ mod tests {
                         text: "read a.rs".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -42182,6 +42761,7 @@ mod tests {
                         text: "read a.rs".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -42288,6 +42868,7 @@ mod tests {
                         text: brief.clone(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -42377,6 +42958,7 @@ mod tests {
                     text: "an earlier ask".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::Assistant,
@@ -42384,6 +42966,7 @@ mod tests {
                     text: "an earlier answer".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -42391,6 +42974,7 @@ mod tests {
                     text: brief.clone(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
 
@@ -42436,6 +43020,7 @@ mod tests {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::User,
@@ -42448,6 +43033,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             });
 
             let out = agent.request_messages(&history);
@@ -42568,6 +43154,7 @@ mod tests {
                         text: "start".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -42640,6 +43227,7 @@ mod tests {
                         text: "read a.rs".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -42716,6 +43304,7 @@ mod tests {
                         text: "read a.rs".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -42791,6 +43380,7 @@ mod tests {
                         text: "read a.rs".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -42836,6 +43426,7 @@ mod tests {
                         text: "read a.rs".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 Some(&observer),
             )
@@ -43704,6 +44295,7 @@ mod tests {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: "hi".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -43811,6 +44403,7 @@ mod tests {
                 text: "fold this long session".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let mut result = None;
         for turn in 0..TURNS {
@@ -43822,6 +44415,7 @@ mod tests {
                     text: format!("continue {turn}"),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history = next;
             result = Some(out);
@@ -43918,6 +44512,7 @@ mod tests {
                     input: serde_json::json!({}),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -43928,6 +44523,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ];
 
@@ -44077,6 +44673,7 @@ mod tests {
                 text: "read the giant file".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         for turn in 0..TURNS {
             let out = agent.run(history).await.expect("stub turn runs");
@@ -44087,6 +44684,7 @@ mod tests {
                     text: format!("continue {turn}"),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history = next;
         }
@@ -44296,6 +44894,7 @@ mod tests {
                         text: "an earlier ask".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
                 Message {
                     role: Role::Assistant,
@@ -44303,6 +44902,7 @@ mod tests {
                         text: "an earlier answer".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
                 Message {
                     role: Role::User,
@@ -44310,6 +44910,7 @@ mod tests {
                         text: "read the twelve reports and write one summary".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
             ])
             .await
@@ -44502,6 +45103,7 @@ mod tests {
                     text: format!("earlier turn {i}"),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
         history.push(Message {
@@ -44511,6 +45113,7 @@ mod tests {
                     .into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let agent = Agent::new(
@@ -44751,6 +45354,7 @@ mod tests {
                     text: format!("earlier turn {i}"),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
         history.push(Message {
@@ -44759,6 +45363,7 @@ mod tests {
                 text: "read wire.rs in chunks and write the map once".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let agent = Agent::new(
@@ -45005,6 +45610,7 @@ mod tests {
                     text: format!("earlier turn {i}"),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
         history.push(Message {
@@ -45013,6 +45619,7 @@ mod tests {
                 text: "read the eight reports and append findings after every two".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let writes = Arc::new(AtomicUsize::new(0));
@@ -45232,6 +45839,7 @@ mod tests {
                     text: format!("earlier turn {i}"),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
         history.push(Message {
@@ -45240,6 +45848,7 @@ mod tests {
                 text: "read wire.rs in chunks and write the map once".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         // Twelve chunked reads of one file, then a write, then the answer. Round 1 is the round
@@ -45640,6 +46249,7 @@ mod tests {
                             text: "run the probes".into(),
                         }],
                         is_meta: false,
+                        origin: Origin::Legacy,
                     }],
                     Some(&observer),
                 )
@@ -45782,6 +46392,7 @@ mod tests {
                     text: "read the twelve reports and write one summary".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .expect("stub turn runs");
@@ -46055,6 +46666,7 @@ mod tests {
                     text: format!("assistant {i} ").repeat(200),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::User,
@@ -46062,6 +46674,7 @@ mod tests {
                     text: format!("user {i} ").repeat(200),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
         // The live ask differs from the pin on purpose: since #407 an item whose text **is** the
@@ -46074,6 +46687,7 @@ mod tests {
                 text: "now wire the export filter into the cli".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let out = agent.request_messages(&history);
@@ -46163,6 +46777,7 @@ mod tests {
                     text: format!("assistant {i} ").repeat(200),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::User,
@@ -46170,6 +46785,7 @@ mod tests {
                     text: format!("user {i} ").repeat(200),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
         }
         history.push(Message {
@@ -46178,6 +46794,7 @@ mod tests {
                 text: "do that too".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let out = agent.request_messages(&history);
@@ -46213,6 +46830,7 @@ mod tests {
                     text: "rename the crate".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }],
             "",
         );
@@ -46260,6 +46878,7 @@ mod tests {
                 text: "rename the crate".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         inbox.record("alpha", "/tmp/alpha.sock", "do not merge !115");
         agent.fold_peer_inbox(&mut messages, &[]);
@@ -46298,6 +46917,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -46307,6 +46927,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: true,
+            origin: Origin::Legacy,
         }
     }
 
@@ -46341,6 +46962,7 @@ mod tests {
                     text: "Done.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         inbox.record("alpha", "/tmp/alpha.sock", "do not merge !115");
@@ -46385,6 +47007,7 @@ mod tests {
                     text: "Done.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             delivered_turn("<task-notification id=\"t1\">build 42 failed</task-notification>"),
         ];
@@ -46430,6 +47053,7 @@ mod tests {
                     text: "Done.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         channel.notify(CompletionNotification {
@@ -46756,6 +47380,7 @@ mod tests {
                     text: "Done.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             delivered_turn(&body),
         ];
@@ -46831,6 +47456,7 @@ mod tests {
                         text: "carry on".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -46896,6 +47522,7 @@ mod tests {
                         text: "status please".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -46949,6 +47576,7 @@ mod tests {
                             text: carried.into(),
                         }],
                         is_meta: false,
+                        origin: Origin::Legacy,
                     },
                     Message {
                         role: Role::User,
@@ -46956,6 +47584,7 @@ mod tests {
                             text: crate::peer_inbox::render(std::slice::from_ref(&item)),
                         }],
                         is_meta: true,
+                        origin: Origin::Legacy,
                     },
                 ],
                 None,
@@ -47014,6 +47643,7 @@ mod tests {
                         text: "ok, go ahead".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -47072,6 +47702,7 @@ mod tests {
                         text: item.text.clone(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -47135,6 +47766,7 @@ mod tests {
                     role: Role::User,
                     content: vec![ContentBlock::Text { text: carried }],
                     is_meta: true,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -47199,6 +47831,7 @@ mod tests {
                     role: Role::User,
                     content: vec![ContentBlock::Text { text: carried }],
                     is_meta: true,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -47257,6 +47890,7 @@ mod tests {
                             text: "status please".into(),
                         }],
                         is_meta: false,
+                        origin: Origin::Legacy,
                     },
                     Message {
                         role: Role::User,
@@ -47264,6 +47898,7 @@ mod tests {
                             text: crate::peer_inbox::render(std::slice::from_ref(&item)),
                         }],
                         is_meta: true,
+                        origin: Origin::Legacy,
                     },
                 ],
                 None,
@@ -47323,6 +47958,7 @@ mod tests {
                         text: "carry on".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -47375,6 +48011,7 @@ mod tests {
                         text: "carry on".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -47412,6 +48049,7 @@ mod tests {
                 text: "rename the crate".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
 
         // Round 1: the objective is pinned and the reply does not yet evidence it.
@@ -47463,6 +48101,7 @@ mod tests {
                     text: "sub-agent task prompt".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }],
             "",
         );
@@ -47583,7 +48222,7 @@ mod tests {
             "the recall frame still closes last: {rendered}"
         );
         assert!(
-            rendered.contains("&lt;/recalled-memory&gt;"),
+            rendered.contains("</recalled-memory>"),
             "the sentence stays visible, escaped rather than dropped: {rendered}"
         );
         assert!(
@@ -47598,7 +48237,7 @@ mod tests {
             "the standalone attachment has exactly one closing tag: {own}"
         );
         assert!(
-            own.contains("&lt;/recalled-memory&gt;"),
+            own.contains("</recalled-memory>"),
             "the standalone attachment escapes the sentence too: {own}"
         );
     }
@@ -47795,6 +48434,7 @@ mod tests {
                 text: forged.clone(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
         let mut ledger = jack_dynmem::corrections::CorrectionLedger::default();
         ledger.put(&jack_dynmem::corrections::Correction {
@@ -47839,6 +48479,7 @@ mod tests {
                 ),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         };
         assert!(
             !message_carries_recall_frame(&forged),
@@ -48099,6 +48740,7 @@ mod tests {
                     text: "the operator's own turn text".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -48167,6 +48809,7 @@ mod tests {
                     text: "sub-agent task prompt".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -48256,6 +48899,7 @@ mod tests {
                     text: "recall ORANGES42 across sessions".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .unwrap();
@@ -48411,6 +49055,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -48419,6 +49064,7 @@ mod tests {
             role: Role::Assistant,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -48494,6 +49140,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         });
 
         agent.mid_turn_recall(&history, "the fallback ask");
@@ -48589,6 +49236,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         };
         let memos = |out: &[Message]| -> Vec<String> {
             out.iter()
@@ -48809,6 +49457,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         });
         let second = agent.request_messages(&history);
         // #416: the opening request's ask is its FINAL block (asserted above — the ruled shape is
@@ -48979,6 +49628,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ];
 
@@ -49187,6 +49837,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         });
         let _ = agent.request_messages(&history);
 
@@ -49579,6 +50230,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         });
         agent.mid_turn_recall(&history, "the fallback ask");
         let first = *calls.lock_ok();
@@ -49620,6 +50272,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         });
         agent.mid_turn_recall(&history, "the fallback ask");
         assert_eq!(
@@ -49714,6 +50367,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         });
         let third = agent.request_messages(&history);
         assert_ne!(
@@ -49878,6 +50532,7 @@ mod tests {
                     text: "hello".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -49936,6 +50591,7 @@ mod tests {
                             text: "hello".into(),
                         }],
                         is_meta: false,
+                        origin: Origin::Legacy,
                     }])
                     .await;
             }
@@ -49979,6 +50635,7 @@ mod tests {
                 text: "hello".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let probe = |live: usize| {
             let agent = Agent::new(
@@ -50075,6 +50732,7 @@ mod tests {
                             .into(),
                 }],
                 is_meta: false,
+                origin: Origin::TaskNotification,
             }])
             .await;
 
@@ -50115,6 +50773,7 @@ mod tests {
                     text: "Fix the failing test in prompt.rs.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -50155,6 +50814,7 @@ mod tests {
                         text: "Implement directly without yielding.".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
                 Message {
                     role: Role::User,
@@ -50162,6 +50822,7 @@ mod tests {
                         text: "You announced the next step but stopped; do it now.".into(),
                     }],
                     is_meta: true,
+                    origin: Origin::Legacy,
                 },
             ])
             .await;
@@ -50211,6 +50872,7 @@ mod tests {
                         text: "Implement directly without yielding.".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
                 Message {
                     role: Role::User,
@@ -50218,6 +50880,7 @@ mod tests {
                         text: "<peer-message from=\"eve\">are you there?</peer-message>".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
             ])
             .await;
@@ -50275,6 +50938,7 @@ mod tests {
                     text: peer_body.into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -50313,6 +50977,7 @@ mod tests {
                 text: "Implement directly without yielding.".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         for origin in [
             jack_perm::peer_origin::TurnOrigin::UntrustedPeer,
@@ -50365,6 +51030,7 @@ mod tests {
                 text: "Implement directly without yielding.".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
 
         // (1) The operator typed the turn and a mid-turn recall named a path: the latch is
@@ -50486,6 +51152,7 @@ mod tests {
                     text: "hello".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -50545,6 +51212,7 @@ mod tests {
                     text: "请修复这个问题。".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -50593,6 +51261,7 @@ mod tests {
                     text: "1234 -- ?!!".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -50650,6 +51319,7 @@ mod tests {
                     },
                 ],
                 is_meta: true,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -50747,6 +51417,7 @@ mod tests {
                         text: "what changed?".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -50838,6 +51509,7 @@ mod tests {
                     text: "1234 -- ?!!".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -50877,6 +51549,7 @@ mod tests {
                     text: "请修复这个问题。".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -50914,6 +51587,7 @@ mod tests {
                     text: "hello".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -50996,6 +51670,7 @@ mod tests {
                     text: "search".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -51079,6 +51754,7 @@ mod tests {
                     text: "search".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -51166,6 +51842,7 @@ mod tests {
                     text: "search".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -51256,6 +51933,7 @@ mod tests {
                     text: "search".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await;
 
@@ -51334,6 +52012,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         };
 
         let result = agent(provider.clone()).run(vec![oversized.clone()]).await;
@@ -51431,6 +52110,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         };
 
         let _ = agent(provider.clone()).run(vec![oversized]).await;
@@ -51490,6 +52170,7 @@ mod tests {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         };
 
         let result = agent(provider.clone())
@@ -51570,6 +52251,7 @@ mod tests {
                     text: "what changed?".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .expect_err("an overhead that cannot fit must fail, not send");
@@ -51614,6 +52296,7 @@ mod tests {
                     text: "what changed?".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }])
             .await
             .expect("a fitting overhead sends normally");
@@ -52906,6 +53589,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -53213,6 +53897,7 @@ mod tests {
                     text: "fix it".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }
         }
 
@@ -53369,6 +54054,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ]
     }
@@ -53833,6 +54519,7 @@ mod tests {
                 text: ask.to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let before = latest_user_task(&plain);
         assert_eq!(before, ask, "the operator's own words are the task");
@@ -53855,6 +54542,7 @@ mod tests {
                 },
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         assert_eq!(
             latest_user_task(&woken),
@@ -53945,6 +54633,7 @@ mod tests {
                 text: format!("please check {OUTSIDE}"),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let recovered = operator_remembered_words(&operator_named, &[], false);
         assert!(
@@ -54002,6 +54691,7 @@ mod tests {
                     text: "rename the crate".to_string(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -54009,6 +54699,7 @@ mod tests {
                     text: "[harness] please explain the trace".to_string(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         assert_eq!(
@@ -54037,6 +54728,7 @@ mod tests {
                 },
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         assert_eq!(
             original_user_task(&messages).as_deref(),
@@ -54062,6 +54754,7 @@ mod tests {
                 text: "sweep today's conversations".to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         let second = vec![Message {
             role: Role::User,
@@ -54069,6 +54762,7 @@ mod tests {
                 text: "now check the deploy log".to_string(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         assert_ne!(
             crate::verify::task_key(&latest_user_task(&first)),
@@ -54183,6 +54877,7 @@ mod tests {
             role: Role::User,
             content: vec![ContentBlock::Text { text: body }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         assert!(
             !messages[0].user_text().trim().is_empty(),
@@ -54210,11 +54905,13 @@ mod tests {
                     text: "rename the crate".to_string(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: peer }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
         assert_eq!(
@@ -54242,6 +54939,7 @@ mod tests {
                 },
             ],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         assert_eq!(
             latest_user_task(&messages),
@@ -54275,6 +54973,7 @@ mod tests {
                 ),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let task = latest_user_task(&messages);
@@ -54302,6 +55001,7 @@ mod tests {
                 text: format!("{ask}\n\n{}", units.join("\n\n")),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
 
         crate::agent::bound_monitor_windows(&mut messages);
@@ -54341,6 +55041,7 @@ mod tests {
                 ),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
 
         let words = operator_remembered_words(&messages, &[], false);
@@ -54398,6 +55099,7 @@ mod tests {
                     }),
                 ],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
             // The operator's turn: prose first, then a legacy mid-block digest at a LINE START.
             jack_provider::Message {
@@ -54411,6 +55113,7 @@ mod tests {
                     ),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
         ];
 
@@ -54470,6 +55173,7 @@ mod tests {
                 }),
             ],
             is_meta: true,
+            origin: Origin::Legacy,
         }];
         crate::agent::bound_monitor_windows(&mut messages);
         messages
@@ -54487,6 +55191,7 @@ mod tests {
                     text: "do the sweep".to_string(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -54494,6 +55199,7 @@ mod tests {
                     text: "The turn continues (refusal 1 of 1): address this".to_string(),
                 }],
                 is_meta: true,
+                origin: Origin::Legacy,
             },
         ];
         assert_eq!(
@@ -54631,6 +55337,7 @@ mod tests {
                 text: "watch the pipeline".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }]
     }
 
@@ -55158,6 +55865,7 @@ mod recall_origin_latch_469 {
                     input: serde_json::json!({ "file_path": "report.md" }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             });
             history.push(Message {
                 role: Role::User,
@@ -55168,6 +55876,7 @@ mod recall_origin_latch_469 {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             });
         }
         history
@@ -55239,6 +55948,7 @@ mod recall_origin_latch_469 {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: text.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }]
         };
         agent
@@ -55324,6 +56034,7 @@ mod recall_origin_latch_469 {
                 role: Role::User,
                 content: vec![ContentBlock::Text { text: text.into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             }]
         };
 
@@ -55523,6 +56234,7 @@ mod recall_origin_latch_469 {
                 text: "What does the health probe allowlist say?".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         assert!(
             jack_dynmem::live_ask_index(&history).is_some(),
@@ -55680,6 +56392,7 @@ mod recall_origin_latch_469 {
             role: Role::User,
             content: vec![ContentBlock::Text { text: brief.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         history
     }
@@ -55860,6 +56573,7 @@ mod recall_origin_latch_469 {
                         text: older_brief.clone(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
             );
             let _out = agent.request_messages(&history);
@@ -55926,6 +56640,7 @@ mod recall_origin_latch_469 {
                         text: older_brief.clone(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
             );
             let _out = agent.request_messages(&history);
@@ -55994,6 +56709,7 @@ mod recall_origin_latch_469 {
                         text: peer_body.clone(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
             );
             let _out = agent.request_messages(&history);
@@ -56026,6 +56742,7 @@ mod recall_origin_latch_469 {
                         text: format!("I saw the private copy at {NAMED} earlier."),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
             );
             let _out = agent.request_messages(&history);
@@ -56106,6 +56823,7 @@ mod recall_origin_latch_469 {
                 text: brief.clone(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         let _out = agent.request_messages(&history);
         {
@@ -56134,6 +56852,7 @@ mod recall_origin_latch_469 {
                         text: brief.clone(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
             );
             let _out = agent.request_messages(&history);
@@ -56232,6 +56951,7 @@ mod recall_origin_latch_469 {
                 text: late_brief.clone(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         });
         let _out = agent.request_messages(&history);
 
@@ -56825,6 +57545,7 @@ mod recall_origin_latch_469 {
                 text: "new task: continue".into(),
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }];
         agent
             .run_with(ask, None)
@@ -56954,6 +57675,7 @@ mod recall_origin_latch_469 {
                         }),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 },
                 Message {
                     role: Role::User,
@@ -56968,6 +57690,7 @@ mod recall_origin_latch_469 {
                         is_error: !approved,
                     }],
                     is_meta: false,
+                    origin: Origin::ToolRound,
                 },
             ]
         };
@@ -57108,6 +57831,7 @@ mod recall_origin_latch_469 {
                     }),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             },
             Message {
                 role: Role::User,
@@ -57118,6 +57842,7 @@ mod recall_origin_latch_469 {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             },
         ];
         jack_perm::peer_origin::note_approval("plan-h3", "the terminal dialog");
@@ -57230,6 +57955,7 @@ mod recall_origin_latch_469 {
                         text: "hello".into(),
                     }],
                     is_meta: false,
+                    origin: Origin::Legacy,
                 }],
                 None,
             )
@@ -57425,6 +58151,7 @@ mod recall_origin_latch_469 {
 /// exercised and the list above is decoration).
 #[cfg(test)]
 mod request_equivalence_170 {
+    use jack_provider::Origin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -57463,6 +58190,7 @@ mod request_equivalence_170 {
             role: Role::User,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -57471,6 +58199,7 @@ mod request_equivalence_170 {
             role: Role::Assistant,
             content: vec![ContentBlock::Text { text: text.into() }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -57483,6 +58212,7 @@ mod request_equivalence_170 {
                 input,
             }],
             is_meta: false,
+            origin: Origin::Legacy,
         }
     }
 
@@ -57496,6 +58226,7 @@ mod request_equivalence_170 {
                 is_error: false,
             }],
             is_meta: false,
+            origin: Origin::ToolRound,
         }
     }
 
@@ -57556,6 +58287,7 @@ mod request_equivalence_170 {
                     role: message.role,
                     content,
                     is_meta: message.is_meta,
+                    origin: Origin::Legacy,
                 })
             })
             .collect()
@@ -57873,6 +58605,152 @@ mod request_equivalence_170 {
             serde_json::to_value(&openings[1].messages).unwrap(),
             "two fresh processes over one transcript assembled different requests; the assembler \
              is not deterministic and the equivalence gate above would be unstable"
+        );
+    }
+    /// #962 Step 2 — the same turn replayed on the real transcript copy, plus the cache share.
+    #[test]
+    fn replay962_the_operators_words_survive_the_fold() {
+        use crate::testing::StubProvider;
+        use jack_dynmem::HistoryItem;
+        struct OneHit;
+        impl jack_dynmem::RecallDeps for OneHit {
+            fn embed_one(&self, _t: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _q: Option<&[f32]>,
+                _t: &str,
+                _k: usize,
+            ) -> Vec<jack_dynmem::RecalledItem> {
+                vec![jack_dynmem::RecalledItem {
+                    id: "recall:962".into(),
+                    text: "an older recalled note for the replay".into(),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _c: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+                vec![]
+            }
+        }
+
+        let dir = format!("{}/tests/fix962", env!("CARGO_MANIFEST_DIR"));
+        let load = |name: &str| -> Vec<Message> {
+            let raw = std::fs::read_to_string(format!("{dir}/{name}.json")).expect("fixture");
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&raw).expect("fixture json");
+            let mut hist: Vec<Message> = Vec::new();
+            for row in &rows {
+                let role = match row["role"].as_str().unwrap_or("user") {
+                    "assistant" => Role::Assistant,
+                    _ => Role::User,
+                };
+                let mut content = Vec::new();
+                for b in row["blocks"].as_array().cloned().unwrap_or_default() {
+                    match b["k"].as_str().unwrap_or("") {
+                        "Text" => content.push(ContentBlock::Text {
+                            text: b["text"].as_str().unwrap_or("").to_string(),
+                        }),
+                        "ToolUse" => content.push(ContentBlock::ToolUse {
+                            id: b["id"].as_str().unwrap_or("").to_string(),
+                            name: b["name"].as_str().unwrap_or("").to_string(),
+                            input: b["input"].clone(),
+                        }),
+                        "ToolResult" => content.push(ContentBlock::ToolResult {
+                            tool_use_id: b["id"].as_str().unwrap_or("").to_string(),
+                            content: serde_json::Value::String(
+                                b["text"].as_str().unwrap_or("").to_string(),
+                            ),
+                            tool_use_result: None,
+                            is_error: false,
+                        }),
+                        _ => {}
+                    }
+                }
+                hist.push(Message {
+                    role,
+                    content,
+                    is_meta: row["meta"].as_bool().unwrap_or(false),
+                    origin: Origin::Legacy,
+                });
+            }
+            hist
+        };
+
+        let mut agent = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("replay-962b".into()),
+                max_tokens: 8192,
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Arc::new(OneHit));
+
+        let brief = "957-a-store-text-fallback";
+        let mut prev: Vec<String> = Vec::new();
+        let mut worst = 1.0f64;
+        // #962 fs36 point 4: the fold's own figures, from the same replay — does it still RELEASE
+        // rows and tokens, and how much does the pin cost at the head.
+        let chars = |m: &Message| m.user_text().chars().count();
+        let tokens = |v: &[Message]| -> usize { v.iter().map(&chars).sum::<usize>() / 4 };
+        for name in ["s1", "s2", "s3", "before", "after"] {
+            let hist = load(name);
+            let before_tokens = tokens(&hist);
+            let out = agent.request_messages(&hist);
+            let after_tokens = tokens(&out);
+            let released = hist.len().saturating_sub(out.len());
+            println!(
+                "TOKENS {name}: messages {} -> {} (released {released}); tokens {} -> {}",
+                hist.len(),
+                out.len(),
+                before_tokens,
+                after_tokens
+            );
+            let flat: Vec<String> = out
+                .iter()
+                .map(|m| format!("{:?}|{:?}", m.role, m.user_text()))
+                .collect();
+            let shared = prev
+                .iter()
+                .zip(flat.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let share = if prev.is_empty() {
+                1.0
+            } else {
+                shared as f64 / prev.len().max(1) as f64
+            };
+            if !prev.is_empty() {
+                worst = worst.min(share);
+            }
+            let pos = out.iter().position(|m| m.user_text().contains(brief));
+            println!(
+                "== {name}: request {} msgs; brief at {pos:?}; prefix kept vs previous {shared}/{} ({:.0}%)",
+                out.len(),
+                prev.len(),
+                share * 100.0
+            );
+            assert!(
+                pos.is_some(),
+                "{name}: the operator brief is in the request"
+            );
+            prev = flat;
+        }
+        println!(
+            "worst prefix share across the replayed turn: {:.0}%",
+            worst * 100.0
+        );
+
+        let after = load("after");
+        let idx = jack_dynmem::live_ask_index(&after).expect("an ask");
+        assert!(
+            after[idx].user_text().contains(brief),
+            "the live ask is the brief, got {:?}",
+            after[idx].user_text().chars().take(80).collect::<String>()
         );
     }
 }

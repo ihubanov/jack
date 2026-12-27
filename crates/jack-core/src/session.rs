@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use jack_provider::{ContentBlock, Message, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 use serde_json::{json, Value};
 
 /// Directory name under the config home that holds per-project session data (spec §1).
@@ -45,6 +45,7 @@ enum Record {
         /// The record's own `uuid` (for the parent chain).
         uuid: Option<String>,
     },
+    /// The `queue-operation` bookkeeping pair Jack writes around every prompt (#178). It carries
     /// The `queue-operation` bookkeeping pair Jack writes around every prompt (#178). It carries
     /// no conversation, so it never replays — but it is named, because a reader that only knew
     /// `user`/`assistant` would drop it by falling through, and `herdr-web`'s transcript reader
@@ -1581,7 +1582,7 @@ impl Session {
         text: &str,
         images: &[ContentBlock],
     ) -> io::Result<()> {
-        self.record_prompt_with_images_meta(text, images, false)
+        self.record_prompt_with_images_origin(text, images, false, Origin::Operator)
     }
 
     /// #850 (LOW 5): as [`Session::record_prompt_with_images`], but the row carries `is_meta`.
@@ -1591,6 +1592,11 @@ impl Session {
     /// `UserTurn` under the operator's attribution — quoting words they never typed — and
     /// `live_ask_index`, which skips meta rows, could resolve to it.
     ///
+    /// #962 M1: the class is derived from `is_meta` rather than left `Legacy`, because a writer
+    /// here knows something the reader of an old transcript never can. A meta prompt is a team-inbox
+    /// drain or a due schedule, both harness-fed; a plain one is the operator's. A caller that knows
+    /// better calls [`Session::record_prompt_with_images_origin`] directly.
+    ///
     /// # Errors
     ///
     /// [`io::Error`] if the record cannot be durably written.
@@ -1599,6 +1605,28 @@ impl Session {
         text: &str,
         images: &[ContentBlock],
         is_meta: bool,
+    ) -> io::Result<()> {
+        let origin = if is_meta {
+            Origin::Harness
+        } else {
+            Origin::Operator
+        };
+        self.record_prompt_with_images_origin(text, images, is_meta, origin)
+    }
+
+    /// #962: as [`Session::record_prompt_with_images_meta`], and the row states **who wrote it**,
+    /// so a replayed turn keeps the operator's brief apart from an inbox or schedule body instead of
+    /// re-deriving it from the opening text.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] if the record cannot be durably written.
+    pub fn record_prompt_with_images_origin(
+        &mut self,
+        text: &str,
+        images: &[ContentBlock],
+        is_meta: bool,
+        origin: Origin,
     ) -> io::Result<()> {
         let now = now_rfc3339_millis();
         self.write_line(&json!({
@@ -1650,6 +1678,7 @@ impl Session {
             role: Role::User,
             content,
             is_meta,
+            origin,
         };
         let mut record = self.envelope("user", &message);
         record["permissionMode"] = json!(self.permission_mode);
@@ -2352,12 +2381,22 @@ fn message_to_wire(message: &Message) -> Value {
             if message.is_meta {
                 obj["is_meta"] = json!(true);
             }
+            // #962: who wrote the row is persisted too. Without it a `--resume` replays every
+            // machine row as an unrecorded one and the marker scan decides again — the very
+            // inference the field exists to replace. `legacy` is left out, so a transcript
+            // written by a site that records nothing keeps its exact old bytes.
+            if message.origin != Origin::Legacy {
+                obj["origin"] = json!(message.origin);
+            }
             return obj;
         }
     }
     let mut obj = json!({ "role": role_str(message.role), "content": blocks });
     if message.is_meta {
         obj["is_meta"] = json!(true);
+    }
+    if message.origin != Origin::Legacy {
+        obj["origin"] = json!(message.origin);
     }
     obj
 }
@@ -2378,10 +2417,16 @@ fn message_from_wire(value: &Value) -> Option<Message> {
         .get("is_meta")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // #962: absent means the row predates the field — `Legacy`, never a guess.
+    let origin = value
+        .get("origin")
+        .and_then(|o| serde_json::from_value(o.clone()).ok())
+        .unwrap_or(Origin::Legacy);
     Some(Message {
         role,
         content,
         is_meta,
+        origin,
     })
 }
 
@@ -2902,6 +2947,7 @@ mod tests {
                     text: "meta continuation".into(),
                 }],
                 is_meta: true,
+                origin: Origin::Legacy,
             })
             .unwrap();
         session
@@ -2909,6 +2955,7 @@ mod tests {
                 role: Role::Assistant,
                 content: Vec::new(),
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .unwrap();
 
@@ -2947,6 +2994,7 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text { text: "ok".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .unwrap();
 
@@ -2969,6 +3017,7 @@ mod tests {
                     input: json!({"command": "ls"}),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .unwrap();
         let assistants = assistant_message_objects(session.path());
@@ -3016,6 +3065,7 @@ mod tests {
                     text: "next".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .unwrap();
         assert_eq!(
@@ -3050,6 +3100,7 @@ mod tests {
                     text: "Got it.".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .unwrap();
         session
@@ -3062,6 +3113,7 @@ mod tests {
                     is_error: false,
                 }],
                 is_meta: false,
+                origin: Origin::ToolRound,
             })
             .unwrap();
         session
@@ -3111,6 +3163,7 @@ mod tests {
                     }),
                 ],
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .unwrap();
 
@@ -3235,6 +3288,7 @@ mod tests {
                     text: "report: folded 3 turns".into(),
                 }],
                 is_meta: true,
+                origin: Origin::Legacy,
             })
             .unwrap();
 
@@ -3307,6 +3361,7 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text { text: "one".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .unwrap();
         }
@@ -3331,6 +3386,7 @@ mod tests {
                 role: Role::Assistant,
                 content: vec![ContentBlock::Text { text: "two".into() }],
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .unwrap();
         }
@@ -3374,6 +3430,7 @@ mod tests {
                     text: "parent".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .unwrap();
         }
@@ -3397,6 +3454,7 @@ mod tests {
                     text: "fork".into(),
                 }],
                 is_meta: false,
+                origin: Origin::Legacy,
             })
             .unwrap();
 
@@ -3616,6 +3674,105 @@ mod tests {
             let at = t0 + step * i;
             assert!(gate.admit(at), "spaced messages are admitted (index {i})");
         }
+    }
+
+    /// A user row of the given class, for the round-trip below.
+    fn classed(origin: Origin) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("{origin:?}"),
+            }],
+            is_meta: !matches!(origin, Origin::Operator | Origin::Task),
+            origin,
+        }
+    }
+
+    /// #962 H2: the origin survives the journal, for EVERY class.
+    ///
+    /// `message_to_wire` wrote `is_meta` but not `origin`, so after a `--resume` the field was gone
+    /// and the tier inferred the writer from the text again — the very guess #962 replaced.
+    #[test]
+    fn every_origin_class_survives_a_reload() {
+        let base = scratch("origin-round-trip");
+        let store = SessionStore::new(base.join("cfg"), base.join("cwd"));
+        let id = new_session_id();
+        let mut session = store.create(&id).unwrap();
+        let classes = [
+            Origin::Operator,
+            Origin::Task,
+            Origin::Harness,
+            Origin::Report,
+            Origin::Peer,
+            Origin::Schedule,
+            Origin::TaskNotification,
+            Origin::ToolRound,
+            Origin::HarnessContinuation,
+        ];
+        for origin in classes {
+            session.record_message(&classed(origin)).unwrap();
+        }
+        let back = session.history().unwrap();
+        let got: Vec<Origin> = back.iter().map(|m| m.origin).collect();
+        assert_eq!(got, classes, "every class comes back as written");
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// A row recorded with `Origin::Legacy` carries no `origin` key at all, so the journal keeps
+    /// its old bytes and a reader that does not know the field still reads it.
+    #[test]
+    fn a_legacy_row_is_written_without_the_field() {
+        let base = scratch("origin-legacy-absent");
+        let store = SessionStore::new(base.join("cfg"), base.join("cwd"));
+        let id = new_session_id();
+        let mut session = store.create(&id).unwrap();
+        session.record_message(&classed(Origin::Legacy)).unwrap();
+        let raw = std::fs::read_to_string(session.path()).unwrap();
+        assert!(
+            !raw.contains("\"origin\""),
+            "a legacy row must not carry the key: {raw}"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// H2's other half: a transcript written BEFORE the field existed still loads, and reads as
+    /// `Legacy` so the tier falls back to the marker instead of trusting a default it never wrote.
+    #[test]
+    fn a_transcript_without_the_field_still_loads() {
+        use jack_dynmem::HistoryItem as _;
+        let base = scratch("origin-legacy-load");
+        let store = SessionStore::new(base.join("cfg"), base.join("cwd"));
+        let id = new_session_id();
+        let mut session = store.create(&id).unwrap();
+        session.record_prompt("the old brief").unwrap();
+        let line = json!({
+            "parentUuid": null,
+            "isSidechain": false,
+            "type": "user",
+            "message": { "role": "user", "content": "an old extra line" },
+            "timestamp": now_rfc3339_millis(),
+            "userType": "external",
+            "entrypoint": "cli",
+            "cwd": store.cwd.to_string_lossy(),
+            "sessionId": id,
+            "version": "0.0.0",
+        });
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(session.path())
+                .unwrap();
+            writeln!(f, "{line}").unwrap();
+        }
+        let back = session.history().unwrap();
+        let last = back.last().expect("the old line decodes");
+        assert_eq!(last.user_text(), "an old extra line");
+        assert_eq!(
+            last.origin,
+            Origin::Legacy,
+            "an absent field is unrecorded, never the operator"
+        );
+        std::fs::remove_dir_all(&base).ok();
     }
 }
 
