@@ -711,6 +711,11 @@ mod debug_capture;
 mod deferred;
 pub mod description;
 mod edit;
+// #929 layer B: the check by EFFECT — the protected files are looked at before and after a shell
+// call and a change is reported as having happened "while" it ran, because no lexical scan can
+// decide every route (a script written then run, a path assembled in node, an archive member).
+#[cfg(unix)]
+pub mod effect_check;
 mod enter_plan;
 mod exit_plan;
 mod file_history;
