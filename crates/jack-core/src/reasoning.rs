@@ -4164,6 +4164,7 @@ mod done_or_continue_tests {
         let call = |failed| ToolCall {
             name: "bash".into(),
             failed,
+            refused: false,
             excerpt: String::new(),
             input: "curl -s http://localhost:8080/".into(),
             id: 0,

@@ -5249,6 +5249,10 @@ pub struct Agent {
     /// #378: the once-per-window report request. Set when the loop asks the child to report; a
     /// write clears it so a later budget exhaustion can ask again.
     read_budget_report_asked: AtomicBool,
+    /// **#956 (e)**: the output artifacts already REFUSED in this run, so the same refusal for the
+    /// same file is handed back at most once. A settings file the run may never satisfy used to cost
+    /// ten refusals; after the first, this lets the criterion go with a line in the debug log only.
+    artifact_refused: std::sync::Mutex<crate::verify::ArtifactRefusals>,
     /// #390: the verification child's tool budget latches. `verification_exhausted` is set the
     /// moment a call is refused because the budget is spent; `verification_report_asked` marks the
     /// single report request the loop makes before it terminates the run `BudgetExhausted`.
@@ -5804,6 +5808,7 @@ impl Agent {
             armed_nudge_rode_request: AtomicBool::new(false),
             read_budget_refusals: AtomicUsize::new(0),
             read_budget_report_asked: AtomicBool::new(false),
+            artifact_refused: std::sync::Mutex::new(crate::verify::ArtifactRefusals::default()),
             verification_exhausted: AtomicBool::new(false),
             verification_report_asked: AtomicBool::new(false),
             verification_window_left: AtomicUsize::new(crate::read_budget::VERIFICATION_BUDGET),
@@ -10691,10 +10696,17 @@ impl Agent {
                         stall_round_had_long_call = true;
                     }
                     let changed_state = call_changed_state(&name, &input);
+                    // #956 (d): a REFUSAL class means the harness stopped the call before it ran —
+                    // the read budget, a guard, a hook. Nobody asked the file for anything and it did
+                    // not answer, so the failure is no error of the work and must not read as one.
+                    let refused = failure_class
+                        .as_ref()
+                        .is_some_and(|class| crate::reasoning::is_refusal_tag(&class.tag()));
                     used.push(
                         crate::verify::ToolCall::new(name.clone(), call_failed, &out.content)
                             .with_input(&input.to_string())
-                            .with_effect(position, changed_state),
+                            .with_effect(position, changed_state)
+                            .with_refusal(refused),
                     );
                     // #886 ask 2: a shell call is the one thing that grows a scratch tree, so this is
                     // where the size is looked at. `check_session` carries its own throttle (a minute)
@@ -19802,6 +19814,28 @@ impl Agent {
         // end-state the task named. That is precisely the #600 failure.
         if derived.is_none() {
             if let Some(verdict) = crate::verify::unexercised_end_state(&task, used) {
+                // #956 (e): the same refusal for the same file, at most ONCE per run. A settings file
+                // the run may never satisfy was refused ten times. After the first, the criterion is
+                // let go — with a line in the debug log, so the letting-go is visible and countable,
+                // and the file's own name is what keys it.
+                //
+                // (1) fa48: the latch holds only for a file that EXISTS. A deliverable the task
+                // ordered and that was never written keeps the run's WHOLE refusal budget (#509) —
+                // it is the file the run still has turns to write, and dropping it to a single
+                // refusal would spend the budget that exists to give it those turns. "Not on disk"
+                // is the same refusal every turn on purpose; only the refused-and-on-disk case is
+                // the noise this latch is for.
+                let file = crate::verify::ArtifactRefusals::file(&verdict.reason);
+                let on_disk = file.is_some_and(|name| std::path::Path::new(name).exists());
+                let first_time =
+                    !on_disk || file.is_none_or(|name| self.artifact_refused.lock_ok().first(name));
+                if !first_time {
+                    jack_provider::debug::log(&format!(
+                        "jack-end-state: {} already refused this run, letting go",
+                        file.unwrap_or("-")
+                    ));
+                    return None;
+                }
                 emit(verdict.axis, "block", Some(verdict.score), &verdict.reason);
                 return Some(StopDecision {
                     axis: verdict.axis,

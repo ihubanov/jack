@@ -568,6 +568,11 @@ pub struct ToolCall {
     /// before the last such call is stale, because the work that came after it may have invalidated
     /// what the evidence showed. Set at the call site, because only the runner knows.
     pub wrote: bool,
+    /// **#956**: the HARNESS refused this call before it ran (the read budget, a guard), so the
+    /// failure says nothing about the work: nobody asked the file for anything and it did not answer.
+    /// Rule (d) — such a refusal is no error of the work — needs the distinction, and it can only be
+    /// made where the class is known: the call site.
+    pub refused: bool,
 }
 
 /// The per-excerpt character cap. Small on purpose: three axes need the *shape* of the evidence,
@@ -594,6 +599,7 @@ impl ToolCall {
             input: String::new(),
             id: 0,
             wrote: false,
+            refused: false,
         }
     }
 
@@ -602,6 +608,14 @@ impl ToolCall {
     #[must_use]
     pub fn with_input(mut self, input: &str) -> Self {
         self.input = input.chars().take(TOOL_INPUT_CHARS).collect();
+        self
+    }
+
+    /// #956 (d): mark the call as refused by the HARNESS before it ran, so its error is no error of
+    /// the work.
+    #[must_use]
+    pub fn with_refusal(mut self, refused: bool) -> Self {
+        self.refused = refused;
         self
     }
 
@@ -715,17 +729,25 @@ pub enum Exercise {
 /// `tools` is the **whole run's** calls, not the last turn's, because the work that satisfies the
 /// task may have happened many turns before the final message. `Unattempted` and `AttemptedFailed`
 /// both block: the task named this end-state and the run cannot show it working.
+///
+/// **#956**: a SUCCESS anywhere in the run settles it, even when an earlier call naming the same
+/// file failed. The first-hit-only read used to latch the failure: the file was named by a call that
+/// errored, so the criterion was `AttemptedFailed` for the rest of the run and a later, successful
+/// `Read` of the very same file could not rescue it. That is the "94 files already read and still
+/// refused" group — the reads were there, behind one failed mention.
 #[must_use]
 pub fn exercise(task: &TaskStatement, tools: &[ToolCall]) -> Vec<(Criterion, Exercise)> {
     task.criteria
         .iter()
         .map(|criterion| {
-            let hit = tools.iter().find(|call| targets(criterion, call));
-            let exercise = match hit {
-                None => Exercise::Unattempted,
-                Some(call) if call.failed => Exercise::AttemptedFailed,
-                Some(_) => Exercise::Exercised,
-            };
+            let mut exercise = Exercise::Unattempted;
+            for call in tools.iter().filter(|call| targets(criterion, call)) {
+                if !call.failed {
+                    exercise = Exercise::Exercised;
+                    break;
+                }
+                exercise = Exercise::AttemptedFailed;
+            }
             (criterion.clone(), exercise)
         })
         .collect()
@@ -776,8 +798,161 @@ fn targets(criterion: &Criterion, call: &ToolCall) -> bool {
             }
             false
         }
-        Criterion::Artifact { name } => haystack.contains(&name.to_ascii_lowercase()),
+        Criterion::Artifact { name } => artifact_targeted(name, call),
     }
+}
+
+/// The extensions whose files are WORN rather than RUN: a `.md`, `.json` is read, written or
+/// named in a command and that is the whole of what it can be asked for.
+///
+/// **Main's list, unchanged by #956.** A `.rs`, `.ts` or `.go` cannot be STARTED (nothing in
+/// [`call_started_the_file`] knows a compiler), so admitting one as an artifact name would make
+/// "update src/lib.rs" unsatisfiable. Scripts keep the separate arm they had on main.
+const TEXT_EXTENSIONS: &[&str] = &[
+    "html", "htm", "json", "txt", "csv", "xml", "yaml", "yml", "md",
+];
+
+/// Whether the artifact is a text file rather than something that can be started.
+fn is_text_artifact(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| TEXT_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// **#956**: whether one call addresses a named artifact.
+///
+/// Rule (a): a TEXT file the ask names is settled by being read, written or named in a command, with
+/// success, in this run — the file is the deliverable and touching it is what the row asked for. A
+/// file that can RUN (`.py`, `.sh`, `.rs`) keeps the higher bar it always had: a script written and
+/// never started has not been exercised, and that is what this check exists for.
+///
+/// Rule (b): a wildcard name (`settings*.json`) is settled by any concrete file that fits it, because
+/// a glob is a set and the harness never expands it. It is only looked for in what the run touched,
+/// so nothing has to exist on disk here.
+fn artifact_targeted(name: &str, call: &ToolCall) -> bool {
+    let haystack = format!("{} {}", call.name, call.input).to_ascii_lowercase();
+    let needle = name.to_ascii_lowercase();
+    if needle.contains('*') {
+        return haystack.contains(&needle) || wildcard_fits_a_touched_file(&needle, call);
+    }
+    if !haystack.contains(&needle) {
+        return false;
+    }
+    call_addresses_a_file(call) && (is_text_artifact(name) || call_started_the_file(call, name))
+}
+
+/// The tools whose whole job is to POINT at files without opening one.
+const LISTING_TOOLS: &[&str] = &["Glob", "Grep", "LS"];
+
+/// The shell tools, spelled as [`crate::read_budget`] spells them (#378: the live child reads
+/// through `Bash` more often than through `Read`).
+const SHELL_TOOL_NAMES: &[&str] = &["Bash", "bash", "sh", "shell", "exec", "run_command"];
+
+/// Whether this call addresses a file AT ALL — the rule (a) half of [`artifact_targeted`].
+///
+/// A whitelist of tool names is the wrong shape and cost #982: it listed `Read | Write | Edit |
+/// Bash`, so the stub's own `read_file` — and any operator tool set that spells its file tools its
+/// own way — touched nothing, and a run whose goal WAS proved had its end refused round after
+/// round. Main had settled those by a bare `contains` on name and input; the question is inverted
+/// here so a tool name it never heard of still counts.
+///
+/// The one exclusion is the listing tools: a report found by a `Glob` and never opened is untouched,
+/// and that is one of the five right refusals. Everything else addresses a file when its input
+/// carries a path — or when its input is a bare command line, which is what the shell and the
+/// fixtures spell.
+fn call_addresses_a_file(call: &ToolCall) -> bool {
+    let name = call.name.as_str();
+    if LISTING_TOOLS.contains(&name) {
+        return false;
+    }
+    if SHELL_TOOL_NAMES.contains(&name) {
+        return true;
+    }
+    match serde_json::from_str::<serde_json::Value>(&call.input) {
+        Ok(input) => ["file_path", "path", "notebook_path"]
+            .iter()
+            .any(|key| input.get(key).is_some()),
+        Err(_) => !call.input.trim().is_empty(),
+    }
+}
+
+/// Rule (b): does this call touch a concrete file that a wildcard name fits?
+///
+/// The glob is read as `before` + anything + `after`, matched against the call's own tokens. Only the
+/// SAFE direction: the file must be touched by the call, so one that merely shares the prefix does
+/// not pass unless the whole pattern fits it.
+fn wildcard_fits_a_touched_file(needle: &str, call: &ToolCall) -> bool {
+    let Some((before, after)) = needle.split_once('*') else {
+        return false;
+    };
+    call.input
+        .to_ascii_lowercase()
+        .split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c))
+        .any(|token| {
+            let token = token
+                .trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-');
+            // At ANY depth: the ask says `settings*.json` and the run touched
+            // `config/settings.local.json`, which fits the pattern.
+            token.match_indices(before).any(|(at, _)| {
+                token[at + before.len()..]
+                    .strip_suffix(after)
+                    .is_some_and(|middle| !middle.is_empty())
+            })
+        })
+}
+
+/// Rule (a), the runnable half: was this file STARTED, not merely written or read?
+///
+/// A shell call starts it when the file's own name is the command, or follows a run token
+/// (`bash x.sh`, `python3 x.py`, `./x.sh`, `sh -e x.sh`). Two narrower shapes count as starting it
+/// too: the run is `cargo run` with the file's stem as the argument, and a `node`/`deno` invocation
+/// of the path. An interpreter that only has the file as an argument to something else does not.
+fn call_started_the_file(call: &ToolCall, name: &str) -> bool {
+    if call.name != "Bash" {
+        return false;
+    }
+    let needle = name.to_ascii_lowercase();
+    let command = call.input.to_ascii_lowercase();
+    // Every place the file appears, read forwards from there.
+    let mut from = 0;
+    while let Some(at) = command[from..].find(&needle) {
+        let index = from + at;
+        let before = command[..index].trim_end();
+        let mut head_starts_it = before.is_empty() || before.ends_with(['|', '&', ';', '\n']);
+        // `./x.sh` — the run marker is the path prefix itself.
+        head_starts_it = head_starts_it || before.ends_with("./");
+        // Walk back over any directory part (`h/09_extract.py`) and any flags (`sh -e x.sh`) so the
+        // interpreter behind them is the token that decides: `python3 h/09_extract.py` starts the
+        // script, `cat h/09_extract.py` only prints it. Both tests read the word BEFORE trimming,
+        // because trimming eats the very `/` and `-` they turn on.
+        for word in before.split_whitespace().rev().take(3) {
+            if word.starts_with('-') || word.ends_with('/') {
+                continue;
+            }
+            let bare = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-' && c != '.');
+            if !bare.is_empty()
+                && matches!(
+                    bare,
+                    "bash"
+                        | "sh"
+                        | "zsh"
+                        | "python"
+                        | "python3"
+                        | "node"
+                        | "deno"
+                        | "ruby"
+                        | "perl"
+                )
+            {
+                head_starts_it = true;
+            }
+            break;
+        }
+        if head_starts_it {
+            return true;
+        }
+        from = index + needle.len();
+    }
+    false
 }
 
 /// Whether `needle` appears in `haystack` bounded by non-digits on **both** sides — so `3000`
@@ -964,10 +1139,45 @@ fn extract_endpoints(text: &str) -> Vec<Criterion> {
 /// ordered the run to "serve it and fetch it": a file the brief had just marked as not-to-be-read.
 /// The run correctly refused and spent rounds arguing. A path under a prohibition is an INPUT whose
 /// absence is the task's own premise, and the brief is the only text that can settle it.
+/// Blank out URL runs so their path tail (`…/hello.html`) is not read as a created file.
+///
+/// A served page is the ENDPOINT criterion's business: it is fetched, never produced. Masking keeps
+/// the string's length and shape, so offsets and the surrounding words are untouched.
+fn mask_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for token in text.split_inclusive(|c: char| c.is_whitespace()) {
+        let bare = token.trim_end();
+        let silent = bare.contains("://") || is_host_and_port(bare);
+        if !silent {
+            out.push_str(token);
+            continue;
+        }
+        for c in token.chars() {
+            out.push(if c.is_whitespace() { c } else { ' ' });
+        }
+    }
+    out
+}
+
+/// `localhost:8080/hello.html`, `127.0.0.1:8080` — a host and a numeric port, with or without a
+/// path. A bare `file.txt:12` cite has no port digits, so it stays visible.
+fn is_host_and_port(token: &str) -> bool {
+    let token = token
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '/' && c != ':' && c != '.');
+    let Some((host, rest)) = token.rsplit_once(':') else {
+        return false;
+    };
+    let port = rest.split('/').next().unwrap_or(rest);
+    !host.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit())
+}
+
 fn extract_artifacts(text: &str) -> Vec<String> {
-    let lower = text.to_ascii_lowercase();
+    // A URL's tail (`localhost:8080/hello.html` → `8080/hello.html`) would otherwise land in the
+    // extension test and become an artifact the endpoint arm already covers. Blank URL runs first.
+    let masked = mask_urls(text);
+    let lower = masked.to_ascii_lowercase();
     let mut found: Vec<String> = Vec::new();
-    for word in text.split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c)) {
+    for word in masked.split(|c: char| c.is_whitespace() || "`'\"()[],;:".contains(c)) {
         let word = word
             .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-');
         // #650: a filename that ends the SENTENCE keeps the full stop after it — "write it to
@@ -976,6 +1186,9 @@ fn extract_artifacts(text: &str) -> Vec<String> {
         // extension, so it is stripped before the split; a name genuinely ending in a dot is not
         // one of the extensions below, so nothing real is lost.
         let word = word.trim_end_matches('.');
+        // **Main's rule, unchanged by #956**: a word carrying a `/` is a PATH, not a file name, so
+        // every path in every brief does not become a candidate. The basename experiment made the
+        // scan wider than main and cost refusals the old rule never made.
         if word.is_empty() || word.contains('/') || word.starts_with('.') {
             continue;
         }
@@ -985,17 +1198,123 @@ fn extract_artifacts(text: &str) -> Vec<String> {
         if stem.is_empty() || stem.len() < 2 {
             continue;
         }
-        let known = matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "html" | "htm" | "json" | "txt" | "csv" | "xml" | "yaml" | "yml" | "md"
-        );
+        let ext = ext.to_ascii_lowercase();
+        // Reading the ONE list, so the extractor and [`is_text_artifact`] cannot drift apart again.
+        let known = TEXT_EXTENSIONS.contains(&ext.as_str());
         // #779: at least one mention must be a mention-as-output. A name stated twice — once
         // "do not read", once "write" — is still a deliverable, so one allowed occurrence keeps it.
-        if known && mentioned_as_output(&lower, word) && !found.iter().any(|f| f == word) {
+        // #956 (c): a file the ask only names as a place to read or to take information FROM is an
+        // input, not an output. One-directional on purpose: only a clearly read-side frame counts as
+        // input, and an unclear verb falls back to today's behaviour — the name stays an artifact.
+        if known
+            && mentioned_as_output(&lower, word)
+            && !named_only_as_input(&lower, word)
+            && !found.iter().any(|f| f == word)
+        {
             found.push(word.to_string());
         }
     }
     found
+}
+
+/// **#956 (c)**: whether `word` is named ONLY as a place to read or to take information from.
+///
+/// The read-side frames are a read verb before it (`read`, `see`, `look at`) or a from-frame after it
+/// (`from`, `in`, `according to`, `rules in`). A file wearing one of those and no output verb is an
+/// input the task hands over, not a deliverable — an artifact criterion on it orders the run to a
+/// file it was told to consult.
+///
+/// One-directional: the moment any occurrence has an output verb in its own clause the name stays an
+/// artifact, and an unclear verb falls back to today's behaviour. Silence is the safe answer here.
+fn named_only_as_input(lower: &str, word: &str) -> bool {
+    let needle = word.to_ascii_lowercase();
+    let mut from = 0;
+    let mut seen = false;
+    while let Some(idx) = lower[from..].find(&needle) {
+        let at = from + idx;
+        seen = true;
+        if !in_a_read_frame(lower, at, needle.len()) {
+            return false;
+        }
+        from = at + needle.len();
+    }
+    seen
+}
+
+/// **#956 (e)**: the run-scoped latch that argues a missing file at most ONCE.
+///
+/// The artifact reason reads `the task names this output artifact — NAME — and …`, so the name is
+/// between the first two ` — `. A file the run may never satisfy (the repository's own settings, say)
+/// used to be refused on every turn that ended; after the first refusal the criterion is let go.
+#[derive(Default)]
+pub struct ArtifactRefusals {
+    seen: std::collections::HashSet<String>,
+}
+
+impl ArtifactRefusals {
+    /// The file an artifact refusal is about, or `None` when this was another arm's reason.
+    #[must_use]
+    pub fn file(reason: &str) -> Option<&str> {
+        reason.split(" — ").nth(1)
+    }
+
+    /// `true` the FIRST time `file` is refused in the run, `false` on every later time.
+    pub fn first(&mut self, file: &str) -> bool {
+        self.seen.insert(file.to_string())
+    }
+}
+
+/// Whether the occurrence at `at` sits in one of the read-side frames [`named_only_as_input`] lists.
+fn in_a_read_frame(lower: &str, at: usize, len: usize) -> bool {
+    // The clause this occurrence lives in.
+    let start = lower[..at]
+        .rfind(['\n', ';', '.', ','])
+        .map_or(0, |i| i + 1);
+    let end = lower[at + len..]
+        .find(['\n', ';', '.', ','])
+        .map_or(lower.len(), |i| at + len + i);
+    let before: Vec<&str> = lower[start..at]
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .collect();
+    let after: Vec<&str> = lower[at + len..end]
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .collect();
+    // A read verb shortly before it — "read the settings in settings.json" — is the strongest form.
+    let read_before = before
+        .iter()
+        .rev()
+        .take(5)
+        .any(|w| matches!(*w, "read" | "see" | "look" | "cat" | "consult" | "open"));
+    // A from-frame directly after it — "out.md according to the spec" — is strong on its own.
+    let from_after = after
+        .iter()
+        .take(3)
+        .any(|w| matches!(*w, "from" | "according" | "per" | "under"));
+    // A bare "in"/"rules" right before it is WEAK: "write the summary in out.md" is an output, while
+    // "the rules are in NOTES.md" is a place to read. Only the absence of any output verb in the
+    // clause settles that, and when a clause holds both, the output verb wins and keeps the name.
+    let from_before = before
+        .iter()
+        .rev()
+        .take(2)
+        .any(|w| matches!(*w, "in" | "from" | "rules" | "per" | "under"));
+    let output_verb = before.iter().take(5).any(|w| {
+        matches!(
+            *w,
+            "write"
+                | "create"
+                | "produce"
+                | "save"
+                | "generate"
+                | "update"
+                | "append"
+                | "record"
+                | "report"
+        )
+    });
+    read_before || from_after || (from_before && !output_verb)
 }
 
 /// The verbs that mean *consume this file*, and the negations a prohibition is built from.
@@ -5492,19 +5811,44 @@ fn terminal_error(calls: &[ToolCall], goals: &[String]) -> Option<EvidenceRefusa
         return None;
     }
     let last = calls.last()?;
-    if last.failed {
+    // (d) **#956**: a call the harness REFUSED before it ran (the read budget, a guard) is no error
+    // of the work — nobody asked and nothing answered. 120 of the 137 failures behind the artifact
+    // refusals in the three-day sample were exactly this.
+    if last.failed && !last.refused {
         return Some(EvidenceRefusal::TerminalError {
             tool: last.name.clone(),
         });
     }
+    // (d), second half: the same command (whitespace aside) succeeding LATER in the run has repaired
+    // the error, so the earlier failure is spent. A refused write with nothing after it still blocks
+    // — the state change really did not happen.
     calls
         .iter()
+        .enumerate()
         .rev()
-        .find(|call| call.wrote)
-        .filter(|call| call.failed)
-        .map(|call| EvidenceRefusal::TerminalError {
+        .find(|(_, call)| call.wrote)
+        .filter(|(at, call)| call.failed && !repaired_later(calls, *at))
+        .map(|(_, call)| EvidenceRefusal::TerminalError {
             tool: call.name.clone(),
         })
+}
+
+/// (d) **#956**: did a LATER call run the same command (whitespace aside) and succeed?
+///
+/// Same-command only, deliberately: a different command succeeding says nothing about whether this
+/// one worked, which is the whole reason the error was a block.
+fn repaired_later(calls: &[ToolCall], at: usize) -> bool {
+    let Some(failed) = calls.get(at).and_then(ran_command) else {
+        return false;
+    };
+    let failed = collapsed(&failed);
+    calls
+        .get(at + 1..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|call| !call.failed)
+        .filter_map(ran_command)
+        .any(|ran| collapsed(&ran) == failed)
 }
 
 /// (2) The previous turn had a parse error and no command ran in it.
@@ -7603,6 +7947,214 @@ mod tests {
             }],
             "the output named beside the prohibition is still the deliverable"
         );
+    }
+
+    // --- #956: a file NAMED is not automatically a file to PRODUCE -------------------------------
+
+    /// Rule (a): a TEXT file the ask names is settled by being read. The sample had 94 refusals on a
+    /// file the run had already read; a `.md` is worn, not run, so reading it is the whole ask.
+    #[test]
+    fn a_text_file_that_was_read_satisfies_its_artifact_criterion() {
+        let call = ToolCall::new("Read", false, "…").with_input("885-v2.md");
+        assert!(artifact_targeted("885-v2.md", &call));
+        // Written, same answer.
+        let wrote = ToolCall::new("Write", false, "…").with_input("885-v2.md");
+        assert!(artifact_targeted("885-v2.md", &wrote));
+        // And named inside a command, which is how a shell serves it.
+        let shell = ToolCall::new("Bash", false, "…").with_input("wc -l 885-v2.md");
+        assert!(artifact_targeted("885-v2.md", &shell));
+    }
+
+    /// A tool that only LISTS the file does not touch it — the report a `Glob` found and nobody
+    /// opened is one of the five right refusals of the sample and must stay refused.
+    #[test]
+    fn a_file_only_found_by_a_glob_is_still_untouched() {
+        let call = ToolCall::new("Glob", false, "885-v2.md").with_input("**/885-v2.md");
+        assert!(!artifact_targeted("885-v2.md", &call));
+    }
+
+    /// **#982 red**: a file tool whose NAME the check has never heard of still touches the file.
+    ///
+    /// Rule (a) listed the literal names `Read | Write | Edit | Bash`, so the stub's own `read_file`
+    /// — and any operator tool set that spells its file tools its own way — touched nothing, and a
+    /// run whose goal WAS proved had its end refused round after round (11 calls instead of 2). The
+    /// question is inverted now: everything except a listing tool addresses a file when its input
+    /// carries a path.
+    #[test]
+    fn a_file_tool_by_an_unknown_name_still_touches_the_file() {
+        let other = ToolCall::new("read_file", false, "…").with_input("{\"path\":\"report.html\"}");
+        assert!(
+            artifact_targeted("report.html", &other),
+            "a file tool the list never heard of still reads the file"
+        );
+        // The listing tools stay out, whatever they are called — that is the five-right-refusals
+        // half, and a `Grep` hit is a line, not the report.
+        for listing in ["Glob", "Grep", "LS"] {
+            let call = ToolCall::new(listing, false, "report.html").with_input("**/report.html");
+            assert!(
+                !artifact_targeted("report.html", &call),
+                "{listing} only lists the file"
+            );
+        }
+        // A shell tool still counts on its command line, as the lanes spell reads.
+        let shell = ToolCall::new("Bash", false, "…").with_input("cat report.html");
+        assert!(artifact_targeted("report.html", &shell));
+    }
+
+    /// Rule (a), the runnable half: a script WRITTEN and never started has not been exercised, and
+    /// that is what this check exists for. Starting it settles it.
+    #[test]
+    fn a_script_written_and_never_started_is_still_refused() {
+        let wrote = ToolCall::new("Write", false, "…").with_input("h/09_extract.py");
+        assert!(!artifact_targeted("09_extract.py", &wrote));
+        for started in [
+            "python3 h/09_extract.py",
+            "./09_extract.py",
+            "bash run.sh && true",
+            "sh -e verify.sh",
+        ] {
+            let call = ToolCall::new("Bash", false, "…").with_input(started);
+            let name = if started.contains("run.sh") {
+                "run.sh"
+            } else if started.contains("verify.sh") {
+                "verify.sh"
+            } else {
+                "09_extract.py"
+            };
+            assert!(
+                artifact_targeted(name, &call),
+                "{started:?} starts {name}, so the criterion is satisfied"
+            );
+        }
+    }
+
+    /// Rule (b): a wildcard is a set, and the harness never expands it — so one concrete file that
+    /// fits is enough. With nothing fitting, the wildcard is not an artifact that can be met.
+    #[test]
+    fn a_wildcard_is_satisfied_by_a_concrete_file_that_fits_it() {
+        let call = ToolCall::new("Read", false, "…").with_input("config/settings.local.json");
+        assert!(artifact_targeted("settings*.json", &call));
+        // A file that merely shares the prefix does not fit the whole pattern.
+        let near = ToolCall::new("Read", false, "…").with_input("settings.md");
+        assert!(!artifact_targeted("settings*.json", &near));
+    }
+
+    /// Rule (c): a file the ask only names as a place to read or to take information from is an
+    /// INPUT, not an output. An output verb keeps it; an unclear case keeps today's behaviour.
+    #[test]
+    fn a_file_named_only_as_a_place_to_read_is_no_artifact() {
+        for ask in [
+            "Answer the question, the rules are in NOTES.md",
+            "Read the settings in settings.json and explain them",
+            "Look at AGENTS.md before you start",
+            "Follow the conventions in contributors.md, according to the team",
+        ] {
+            let task = TaskStatement::from_text(ask);
+            assert!(
+                !task
+                    .criteria
+                    .iter()
+                    .any(|c| matches!(c, Criterion::Artifact { .. })),
+                "{ask:?} names only a place to read, got {:?}",
+                task.criteria
+            );
+        }
+        // The output beside it is still the deliverable.
+        let both = TaskStatement::from_text(
+            "Read the rules in NOTES.md, then write the report to out.md.",
+        );
+        assert_eq!(
+            both.criteria,
+            vec![Criterion::Artifact {
+                name: "out.md".to_string()
+            }],
+            "the output named beside the read is still an artifact"
+        );
+    }
+
+    /// Rule (d): a refusal by the read budget is a limit, not something the work got wrong — the
+    /// last call is refused and the run is still not in error.
+    #[test]
+    fn a_read_budget_refusal_is_no_error_of_the_work() {
+        let refused = ToolCall::new("Read", true, "<read-budget> spent")
+            .with_input("a.md")
+            .with_refusal(true);
+        assert_eq!(terminal_error(&[refused], &[]), None);
+        // The control: the same failure WITHOUT the refusal mark is a real error.
+        let plain = ToolCall::new("Read", true, "No such file").with_input("a.md");
+        assert!(terminal_error(&[plain], &[]).is_some());
+    }
+
+    /// Rule (d), second half: the same command succeeding later has repaired the error.
+    #[test]
+    fn the_same_command_succeeding_later_repairs_the_error() {
+        let failed = ToolCall::new("Bash", true, "ssh: connect refused")
+            .with_input(r#"{"command":"ssh host 'ls'"}"#)
+            .with_effect(0, true);
+        let repaired =
+            ToolCall::new("Bash", false, "ok").with_input(r#"{"command":"ssh   host 'ls'"}"#);
+        assert_eq!(terminal_error(&[failed.clone(), repaired], &[]), None);
+        // Nothing after it: the state change really did not happen.
+        assert!(terminal_error(&[failed], &[]).is_some());
+        // A DIFFERENT command succeeding says nothing about this one.
+        let other = ToolCall::new("Bash", false, "ok").with_input(r#"{"command":"git status"}"#);
+        assert!(terminal_error(&[failed_clone(), other], &[]).is_some());
+    }
+
+    /// A failed call that changed state, for the (d) rows that need one fresh copy each.
+    fn failed_clone() -> ToolCall {
+        ToolCall::new("Bash", true, "ssh: connect refused")
+            .with_input(r#"{"command":"ssh host 'ls'"}"#)
+            .with_effect(0, true)
+    }
+
+    /// Rule (e): the same refusal for the same file, at most once per run. One settings file used to
+    /// cost ten refusals; the second time the criterion is let go and only the log records it.
+    #[test]
+    fn the_same_refusal_for_the_same_file_is_handed_back_once() {
+        let mut latch = ArtifactRefusals::default();
+        let reason =
+            "the task names this output artifact — config/settings.local.json — and every \
+                      attempt to exercise it in this run returned an error";
+        let file = ArtifactRefusals::file(reason).expect("the file sits between the dashes");
+        assert_eq!(file, "config/settings.local.json");
+        assert!(latch.first(file), "the first refusal is handed back");
+        assert!(!latch.first(file), "the second is let go");
+        // A different file is its own first time.
+        assert!(latch.first("report.md"));
+        // A reason from another arm carries no file, so the latch cannot swallow it.
+        assert_eq!(
+            ArtifactRefusals::file("a tool result in this run was an ERROR"),
+            None
+        );
+    }
+
+    /// The five RIGHT refusals of the sample must STAY refused: each is a file the run did not
+    /// really exercise, and the new rules must not hand them over.
+    #[test]
+    fn the_right_refusals_of_the_sample_stay_refused() {
+        let task = TaskStatement::from_text("Write the report to 885-v2.md");
+        // 1. Found by a Grep and never opened.
+        let grepped = vec![ToolCall::new("Grep", false, "885-v2.md").with_input("**/*.md")];
+        assert!(unexercised_end_state(&task, &grepped).is_some());
+        // 2. Never touched at all.
+        assert!(unexercised_end_state(&task, &[]).is_some());
+        // 3. Only a FAILED read, with nothing after it.
+        let failed = vec![ToolCall::new("Read", true, "No such file").with_input("885-v2.md")];
+        assert!(unexercised_end_state(&task, &failed).is_some());
+        // 4. A script named and written but never started. A script is not on the extractor's list
+        // (nothing can START a `.py` by reading it), so this half is the runnable arm itself.
+        let wrote = ToolCall::new("Write", false, "ok")
+            .with_input("h/09_extract.py")
+            .with_effect(0, true);
+        assert!(
+            !artifact_targeted("h/09_extract.py", &wrote),
+            "a written script that never ran has not been exercised"
+        );
+        // 5. A wildcard nothing in the run fits.
+        let wild = TaskStatement::from_text("Write settings*.json");
+        let near = vec![ToolCall::new("Read", false, "…").with_input("README.md")];
+        assert!(unexercised_end_state(&wild, &near).is_some());
     }
 
     #[test]
@@ -10232,6 +10784,7 @@ mod tests {
         let failed = |excerpt: &str, id: usize| ToolCall {
             name: "Schedule".to_string(),
             failed: true,
+            refused: false,
             excerpt: excerpt.to_string(),
             input: String::new(),
             id,
