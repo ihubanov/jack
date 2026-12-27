@@ -6357,7 +6357,12 @@ pub async fn run_interactive(
                                 let backup = jack_tools::effect_check::backup_dir("bang");
                                 if let Some(report) = guard.finish(body, &backup, false) {
                                     for line in &report.operator {
-                                        ui.reply(format!("note: {line}"));
+                                        // #961 point 4: `ui.reply` writes into the shell card's
+                                        // own output, which scrolls away with it. `diag::emit`
+                                        // writes the debug record and lands the line as its own
+                                        // `-!-` row, so a `!` edit that changed a policy file is
+                                        // still readable after the output has gone.
+                                        jack_core::diag::emit(line);
                                     }
                                 }
                             }

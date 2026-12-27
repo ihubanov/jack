@@ -241,6 +241,15 @@ fn push_home_items(out: &mut Vec<Item>, home: &Path, settings: bool) {
         label: "user MCP config",
         depth: Depth::ThePath,
     });
+    // #961 point 2: the trust record was on the recorder's name list with nothing watching it, so
+    // `/trust` while a call is running — the ordinary case, since the operator is prompted from
+    // inside one — was reported as a foreign change. Jack's own mark is written for the path; this
+    // is the item that reads it.
+    out.push(Item {
+        path: home.join(jack_config::TRUST_RECORD_NAME),
+        label: "workspace trust record",
+        depth: Depth::ThePath,
+    });
     for (name, label) in POLICY_SUBDIRS {
         out.push(Item {
             path: home.join(name),

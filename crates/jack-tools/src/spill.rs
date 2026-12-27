@@ -46,7 +46,14 @@ fn prefix_bytes(text: &str, max: usize) -> &str {
 }
 
 /// A filesystem-safe file stem — a `call_id` is a model-supplied id, not a path.
+///
+/// Length is capped too (#961 point 3): a component over 255 BYTES cannot be created, and the
+/// folder for the kept version then failed to be made with no word of it — the operator simply got
+/// no copy and no line. A long stem is cut and given a digest of the WHOLE value, so two ids that
+/// share a prefix still land in different folders.
 pub(crate) fn safe_stem(stem: &str) -> String {
+    /// Long enough for any real id, short enough to leave room for what is appended after it.
+    const MAX: usize = 96;
     let cleaned: String = stem
         .chars()
         .map(|c| {
@@ -58,10 +65,19 @@ pub(crate) fn safe_stem(stem: &str) -> String {
         })
         .collect();
     if cleaned.is_empty() {
-        "result".to_string()
-    } else {
-        cleaned
+        return "result".to_string();
     }
+    // Every surviving byte is ASCII, so a byte count is also a char count here.
+    if cleaned.len() <= MAX {
+        return cleaned;
+    }
+    let mut cut: String = cleaned[..MAX].to_string();
+    cut.push('-');
+    cut.push_str(&format!(
+        "{:012x}",
+        jack_config::content_digest(cleaned.as_bytes())
+    ));
+    cut
 }
 
 /// Write `text` to `dir/<name>.log` and return the marker the model sees for it.
@@ -226,5 +242,26 @@ mod tests {
     fn a_hostile_call_id_cannot_escape_the_directory() {
         assert_eq!(safe_stem("../../etc/passwd"), "______etc_passwd");
         assert_eq!(safe_stem(""), "result");
+    }
+
+    /// #961 point 3: over 255 BYTES the folder — and the effect-backup folder under it — could not
+    /// be created at all, so the operator got no copy and no line about it. The stem is cut, and the
+    /// cut is digest-tagged so two long ids sharing a prefix still land in different folders.
+    #[test]
+    fn an_over_long_call_id_is_cut_to_a_creatable_name() {
+        let long = "a".repeat(400);
+        let stem = safe_stem(&long);
+        assert!(
+            stem.len() <= 255,
+            "{} bytes cannot be a directory name",
+            stem.len()
+        );
+        assert_eq!(safe_stem(&long), stem, "the cut is stable");
+        // Same 300-byte prefix, different tail: a bare cut would collide the two.
+        let one = format!("{}c", "a".repeat(300));
+        let two = format!("{}d", "a".repeat(300));
+        assert_ne!(safe_stem(&one), safe_stem(&two));
+        // A short stem keeps its old spelling exactly: no digest is appended below the cap.
+        assert_eq!(safe_stem("abc"), "abc");
     }
 }
