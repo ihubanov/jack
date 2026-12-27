@@ -47,6 +47,20 @@ pub enum Origin {
     /// The operator typed it. The **only** origin whose text may be the live ask — everything else
     /// is machinery talking.
     Operator,
+    /// The operator's own row, **cut by the live-ask pin** (#962): its text is a head and a tail
+    /// around a `… (cut, N characters)` mark rather than the words verbatim.
+    ///
+    /// It carries the **history index the row came from**. A cut row can never satisfy
+    /// `user_text().trim() == ask` — the mark sits inside the text — so every seam that recognises
+    /// the ask by its text silently fails on it: the pin's own presence scan counts a cut copy as
+    /// absent, and `reseat_live_ask` falls to its restore arm and appends the WHOLE brief under the
+    /// cut copy, so the request carries the brief twice. The index is the row's identity, so a seam
+    /// can recognise the copy by what the row **is**; comparing the mark's words instead would let
+    /// any stranger that merely quotes the mark pass for a cut row.
+    ///
+    /// It is still the operator's row, so it answers the ask predicates exactly as [`Self::Operator`]
+    /// does; only its text is shortened.
+    OperatorCut(usize),
     /// The task an agent was **started with**: the prompt of a helper subagent, of a hook's or a
     /// plugin's own one-shot run. Never the operator's words, but it is that run's ask, so its own
     /// history selects it exactly as the operator's brief is selected in the lead (#962 M2).
@@ -79,9 +93,11 @@ impl Origin {
 
     /// Did the operator (or the helper that started this task) write this row? The one predicate
     /// the live-ask selection, the recall cue and the pin all read (#962).
+    ///
+    /// A [`Origin::OperatorCut`] copy came from the operator's row too, so it answers yes.
     #[must_use]
     pub fn is_operator(self) -> bool {
-        matches!(self, Self::Operator)
+        matches!(self, Self::Operator | Self::OperatorCut(..))
     }
 
     /// May this row's text be the **live ask** of the history it sits in? The operator's own words,
@@ -89,7 +105,19 @@ impl Origin {
     /// task (#962 M2). Everything else is machinery talking.
     #[must_use]
     pub fn is_ask(self) -> bool {
-        matches!(self, Self::Operator | Self::Task)
+        matches!(self, Self::Operator | Self::OperatorCut(..) | Self::Task)
+    }
+
+    /// The history index this row is a **cut copy** of, or `None` when the row is not one (#962).
+    ///
+    /// This is how a seam recognises the pin's shortened copy of the ask: the index is the row's
+    /// identity, so no comparison of the cut text is needed.
+    #[must_use]
+    pub fn cut_from(self) -> Option<usize> {
+        match self {
+            Self::OperatorCut(at) => Some(at),
+            _ => None,
+        }
     }
 }
 

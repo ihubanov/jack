@@ -358,7 +358,36 @@ jobs:
             echo "red rows: no trace at $TRACE"
             exit 0
           fi
-          rows=$(grep -E '^test .+ \.\.\. FAILED' "$TRACE" | sed -E 's/^test (.+) \.\.\. FAILED/\1/' | sort -u || true)
+          # NOT anchored on `... FAILED`: tests run in parallel and a test's own stderr can
+          # interleave into its result line, so `... FAILED` on the same line — or the verdict
+          # pushed onto the next line — is real. The `tui arm floor` step above records that
+          # hazard for `ok`. Per line the verdict slot is either the rest of THIS line (stderr may
+          # precede it) or the first line AFTER it; one or the other, never both, so a stale
+          # `FAILED` in a passing test's stderr cannot red a row whose own verdict is `ok`.
+          rows=$(python3 - "$TRACE" <<'PY' | sort -u
+          import re, sys
+          ansi = re.compile(r"\x1b\[[0-9;]*m")
+          head = re.compile(r"(?:^|[^\S\n])test[ \t]+([^\n]+?)[ \t]+\.\.\.")
+          verdict = re.compile(r"\b(ok|ignored|FAILED)\b")
+          lines = ansi.sub("", open(sys.argv[1], errors="replace").read()).splitlines()
+          for i, line in enumerate(lines):
+              m = head.search(line)
+              if not m:
+                  continue
+              tail = line[m.end():]
+              if verdict.search(tail):
+                  slot = tail
+              else:
+                  slot = lines[i + 1] if i + 1 < len(lines) else ""
+              # libtest writes the verdict LAST, so the FINAL verdict word is the real one; an
+              # earlier `FAILED` in the slot belongs to the row's own stderr. Taking the first would
+              # red a passing row that merely printed the word (measured: a passing row whose stderr
+              # said "earlier FAILED happened" was listed as red).
+              found = verdict.findall(slot)
+              if found and found[-1] == "FAILED":
+                  print(m.group(1))
+          PY
+          ) || exit 1
           n=$(printf '%s\n' "$rows" | grep -c . || true)
           if [ "$n" -eq 0 ]; then
             printf 'none — no test failed\n' >> "$GITHUB_STEP_SUMMARY"
