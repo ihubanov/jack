@@ -4209,6 +4209,9 @@ fn rung_two(
     earlier: usize,
     // #821: the open goals' text, so check (1) can tell a not-found PROOF from a failure.
     goals: &[String],
+    // #956b: the run's own ask, so check (4) can see when a helper's row NAMED the one command it
+    // ran — and was answered by it.
+    ask: &str,
 ) -> crate::verify::CodeFallback {
     if used.is_empty() {
         return crate::verify::CodeFallback::Unreachable;
@@ -4216,7 +4219,7 @@ fn rung_two(
     // #731 (A): the intent is derived HERE, from the log plus the operator's declared maintenance
     // paths — never handed in by the model, which could otherwise opt its own turn out of the gate.
     let intent = crate::verify::turn_intent(settings, used);
-    crate::verify::code_evidence(used, previous, evidence, intent, earlier, goals)
+    crate::verify::code_evidence(used, previous, evidence, intent, earlier, goals, ask)
 }
 
 // #649 (A.2 rung 1): the out-param crosses clippy's 7-argument threshold. Every parameter is
@@ -19427,6 +19430,9 @@ impl Agent {
                 // #821: the goal text, so this pre-check agrees with the rung about a not-found
                 // proof.
                 &goals,
+                // #956b: the run's own ask. `request` is `latest_user_task`, which for a graph
+                // child is the row text it was briefed with.
+                &request,
             ) {
                 emit(
                     refusal.axis,
@@ -19770,7 +19776,9 @@ impl Agent {
             //
             // Rung 2 is asked HERE rather than up front because it **spends** the rejection cap: a
             // run whose judge answers perfectly well must not burn that cap for nothing.
-            let code_evidence = rung_two(used, previous, evidence, settings, earlier, &goals);
+            let code_evidence = rung_two(
+                used, previous, evidence, settings, earlier, &goals, &request,
+            );
             return rung_four(
                 observer,
                 Some(&self.stop_gate),
@@ -19847,7 +19855,9 @@ impl Agent {
                 // #649 (A.2): the judge was armed and did not answer. The same code rungs decide,
                 // so an unreachable judge degrades the verdict's resolution rather than its
                 // existence.
-                let code_evidence = rung_two(used, previous, evidence, settings, earlier, &goals);
+                let code_evidence = rung_two(
+                    used, previous, evidence, settings, earlier, &goals, &request,
+                );
                 return rung_four(
                     observer,
                     Some(&self.stop_gate),
