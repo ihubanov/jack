@@ -978,6 +978,9 @@ impl Tool for Bash {
         // Assigned only where #127 rewrites, which is the Linux path alone.
         #[allow(unused_variables, unused_mut)]
         let mut rewritten: String;
+        // Holds the #986 re-quoting, likewise only when a word needed it.
+        #[allow(unused_variables, unused_mut)]
+        let mut globbed: String;
         // #504: a session may not rewrite its own `--debug` evidence log. This is a best-effort
         // LEXICAL scan — an obvious `>`/`>>` redirect or a `cp`/`mv`/`tee` naming the sink — not a
         // shell parser and not a sandbox, so it raises the cost of the rewrite without making the
@@ -1080,6 +1083,26 @@ impl Tool for Bash {
         };
         #[cfg(not(target_os = "linux"))]
         let ancestry: Option<String> = None;
+        // #986: zsh refuses the WHOLE line — `zsh:1: no matches found: --include=*.rs`, before the
+        // program starts — when a word carries an unquoted glob that names no file, so
+        // `grep --include=*.rs x .` never runs. bash hands the same word to the program verbatim
+        // and it works. Such a word is quoted and the call is told; a word that DOES match keeps
+        // the shell's own expansion, which is the whole point of writing a glob.
+        //
+        // Beside the #127 rewrite, for the same reason: there are two spawn sites (`run`,
+        // `spawn_background`), so a re-expression made here cannot drift between them.
+        let (command, glob_note) = match quote_unmatched_globs(command, &ctx.cwd, &profile_shell())
+        {
+            Some((quoted, words)) => {
+                let note = glob_note(&words);
+                // Its own slot: on Linux `command` may already borrow `rewritten` (#127), and both
+                // rewrites can fire on one line.
+                globbed = quoted;
+                (&globbed as &str, Some(note))
+            }
+            // Not zsh, or every glob found a match: the exact pre-#986 command.
+            None => (command, None),
+        };
         // #431: a background request is dispatched, not awaited. The schema has carried this
         // property since the tool was captured; until now it was accepted-and-ignored, which made
         // the tool's own description ("you'll be notified when it finishes") false. The session
@@ -1263,6 +1286,39 @@ impl Tool for Bash {
                 self.repeat
                     .record(round, &cache_dir, &key, content, data.as_ref());
             }
+        }
+        // #986: same rule, same place — the re-quoting is a fact about THIS call and rides the
+        // result after the cache has recorded the bare content. Set before the spawn, so a call
+        // that goes on to fail still explains the line the operator is looking at.
+        if let Some(note) = glob_note {
+            outcome = match outcome {
+                Outcome::Ok { content, data } => Outcome::Ok {
+                    content: if content.is_empty() {
+                        note
+                    } else {
+                        format!("{note}\n{content}")
+                    },
+                    data,
+                },
+                Outcome::Error {
+                    message,
+                    harness_authored,
+                    refusal,
+                } => Outcome::Error {
+                    message: format!("{note}\n{message}"),
+                    harness_authored,
+                    refusal,
+                },
+                // A typed refusal names the line and states it never ran; every field is kept, so
+                // `guard_refused`'s wait-conversion and the taint flag still read what they set.
+                Outcome::Denied {
+                    reason,
+                    guard_refused,
+                } => Outcome::Denied {
+                    reason: format!("{note}\n{reason}"),
+                    guard_refused,
+                },
+            };
         }
         // #127: the exclusion is a fact about THIS call, so it rides the result. Added after the
         // repeat cache has recorded the bare content, so a later replay does not stack the note.
@@ -1474,6 +1530,194 @@ pub(crate) fn profile_shell() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/bin/bash".to_string())
+}
+
+/// #986: whether `shell` is zsh, the one profile shell that refuses an unmatched glob.
+fn is_zsh(shell: &str) -> bool {
+    std::path::Path::new(shell)
+        .file_name()
+        .is_some_and(|name| name == "zsh")
+}
+
+/// #986: re-quote the words zsh would refuse, and say which ones.
+///
+/// zsh expands every word before the program starts, and an unquoted glob that names no file ABORTS
+/// the whole line — `zsh:1: no matches found: --include=*.rs`, exit before `grep` runs. bash hands
+/// the same word to the program verbatim and it works, which is why the identical command fails
+/// five times as often here.
+///
+/// Narrow on purpose: a quote CHANGES the meaning of a word that carries `$var`, `$(...)`, a
+/// backtick, `~`, a brace list or a bracket class, and a silent change of a line that works today is
+/// worse than zsh's loud error. So only a `-name=value` word is touched, with a value of plain
+/// characters and globs alone, that matches no file, and only in a line the scanner can follow
+/// whole (see [`line_is_plain`]). Everything else is returned byte for byte.
+#[must_use]
+fn quote_unmatched_globs(command: &str, cwd: &Path, shell: &str) -> Option<(String, Vec<String>)> {
+    if !is_zsh(shell) || !line_is_plain(command) {
+        return None;
+    }
+    // What the shell would expand against, read once and only when a word asks.
+    let mut candidates: Option<Vec<String>> = None;
+    let mut out = String::with_capacity(command.len());
+    let mut touched = Vec::new();
+    let mut word = String::new();
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            // Quoting is copied through untouched — a quoted run disqualifies its own word below,
+            // since `'` and `\` are not value characters. OUTSIDE a quote a backslash escapes the
+            // next character, because `--include=\*.rs` is a different word from `--include=*.rs`.
+            '\'' | '"' | '\\' => {
+                word.push(c);
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        word.push(escaped);
+                    }
+                    continue;
+                }
+                // Only a DOUBLE quote knows an escape; in single quotes a backslash is an ordinary
+                // byte. Reading it as an escape there swallows the closing quote and pairs the scan
+                // with the wrong one, so `echo 'a\' --x=*.rs` looks like a quoted word beyond its
+                // end — zsh prints `a\ --x=*.rs`, and the flag is genuinely outside.
+                let escapes = c == '"';
+                let mut closed = false;
+                while let Some(n) = chars.next() {
+                    word.push(n);
+                    if escapes && n == '\\' {
+                        if let Some(escaped) = chars.next() {
+                            word.push(escaped);
+                        }
+                    } else if n == c {
+                        closed = true;
+                        break;
+                    }
+                }
+                // An unclosed quote only closes at the end of the line, so every later word is
+                // judged on a line the scanner has not truly seen: touch nothing at all.
+                if !closed {
+                    return None;
+                }
+            }
+            ' ' | '\t' | '\r' | '\n' | '|' | '&' | ';' | '<' | '>' | '(' | ')' => {
+                flush_glob_word(&mut out, &mut touched, &mut word, cwd, &mut candidates);
+                out.push(c);
+            }
+            _ => word.push(c),
+        }
+    }
+    flush_glob_word(&mut out, &mut touched, &mut word, cwd, &mut candidates);
+    (!touched.is_empty()).then_some((out, touched))
+}
+
+/// Copy one finished word through, quoted when [`needs_quoting`] says so.
+fn flush_glob_word(
+    out: &mut String,
+    touched: &mut Vec<String>,
+    word: &mut String,
+    cwd: &Path,
+    candidates: &mut Option<Vec<String>>,
+) {
+    if !word.is_empty() {
+        if needs_quoting(word, cwd, candidates) {
+            out.push_str(&shell_quote(word));
+            touched.push(word.clone());
+        } else {
+            out.push_str(word);
+        }
+    }
+    word.clear();
+}
+
+/// A value character: plain by construction, plus the two glob metacharacters. Anything else — `\`
+/// `$` a backtick `~` `{` `}` `[` `]` `(` `)` or any quote — means a quote could change the word.
+fn narrow_value_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-' | '*' | '?')
+}
+
+/// Whether a line can be judged whole at all.
+///
+/// A heredoc body is not shell at all, so a rewrite inside one would land in the file's own text —
+/// the worst case. `[[ … ]]` and `case` turn a glob into a LITERAL pattern, so quoting there flips
+/// the test. A `#` that starts a word opens a comment, where an apostrophe derails the scan.
+fn line_is_plain(command: &str) -> bool {
+    if command.contains("<<") || command.contains("[[") || command.contains("case ") {
+        return false;
+    }
+    // `$'\''` is a third quoting form: it DOES know escapes, like a double quote, so the byte
+    // rules above hold only by accident there. Left alone rather than given a fourth branch.
+    if command.contains("$'") {
+        return false;
+    }
+    !command.char_indices().any(|(at, c)| {
+        c == '#' && (at == 0 || (command.as_bytes()[at - 1] as char).is_ascii_whitespace())
+    })
+}
+
+/// Whether this one word wants quoting: `-name=value` with a plain value that carries a glob, and
+/// no entry in `cwd` its pattern would match.
+fn needs_quoting(word: &str, cwd: &Path, candidates: &mut Option<Vec<String>>) -> bool {
+    let Some(rest) = word.strip_prefix('-') else {
+        return false;
+    };
+    let Some((name, value)) = rest.split_once('=') else {
+        return false;
+    };
+    if name.is_empty() || value.is_empty() {
+        return false;
+    }
+    if !value.chars().all(narrow_value_char) || !value.contains(['*', '?']) {
+        return false;
+    }
+    let list = candidates.get_or_insert_with(|| shell_candidates(cwd));
+    !list
+        .iter()
+        .any(|entry| crate::debug_sink::glob_match(word, entry))
+}
+
+/// Every name this directory could expand against, one level deep.
+fn shell_candidates(cwd: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(cwd) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if let Ok(children) = std::fs::read_dir(entry.path()) {
+                for child in children.flatten() {
+                    if let Ok(child_name) = child.file_name().into_string() {
+                        out.push(format!("{name}/{child_name}"));
+                    }
+                }
+            }
+        }
+        out.push(name);
+    }
+    out
+}
+
+/// A word as the shell would take it literally: single quotes, or doubles when it holds one.
+fn shell_quote(word: &str) -> String {
+    if word.contains('\'') {
+        format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        format!("'{word}'")
+    }
+}
+
+/// The sentence a call carries when words were quoted for it.
+fn glob_note(words: &[String]) -> String {
+    format!(
+        "(#986) zsh would have refused this line: no file matches {}, so it aborts before the \
+         program starts. Quoted for you — a word that DOES match keeps the shell's expansion.",
+        words
+            .iter()
+            .map(|word| format!("`{word}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// #396: the process GROUPS of live shell children, so an exit path can take their descendants
@@ -7532,5 +7776,163 @@ mod tests {
             served * 100 / workload.len() >= 33,
             "the re-do share must collapse, not merely shrink"
         );
+    }
+
+    /// #986: zsh aborts the whole line on an unquoted glob that matches no file — proven on the
+    /// host (`zsh:1: no matches found: --include=*.rs`), while the identical word runs once a file
+    /// named like it exists. The word is quoted for the call instead, so the program sees it.
+    #[test]
+    fn an_unmatched_glob_flag_is_quoted_for_zsh() {
+        let dir = std::env::temp_dir().join(format!("jack986a-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (line, words) =
+            quote_unmatched_globs("grep --include=*.rs x .", &dir, "/bin/zsh").expect("rewrites");
+        assert_eq!(line, "grep '--include=*.rs' x .");
+        assert_eq!(words, vec!["--include=*.rs".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other half of the rule: a star that DOES match is left to the shell — expanding it is
+    /// why an operator writes a glob at all.
+    #[test]
+    fn a_glob_that_matches_keeps_the_shells_expansion() {
+        let dir = std::env::temp_dir().join(format!("jack986b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("--include=a.rs"), "").unwrap();
+        assert_eq!(
+            quote_unmatched_globs("grep --include=*.rs x .", &dir, "/bin/zsh"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// bash leaves an unmatched word alone already, so the line must keep its exact bytes there.
+    #[test]
+    fn bash_lines_are_left_exactly_as_written() {
+        let dir = std::env::temp_dir().join(format!("jack986c-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert_eq!(
+            quote_unmatched_globs("grep --include=*.rs x .", &dir, "/bin/bash"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Nothing to quote keeps the line untouched, and every quoted word is named in the note.
+    #[test]
+    fn a_line_without_glob_flags_is_returned_unchanged() {
+        let dir = std::env::temp_dir().join(format!("jack986d-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert_eq!(
+            quote_unmatched_globs("ls -l && cd x; pwd", &dir, "/bin/zsh"),
+            None
+        );
+        let (_, words) = quote_unmatched_globs(
+            "grep --include=*.rs --exclude=*.tmp x .",
+            &dir,
+            "/usr/bin/zsh",
+        )
+        .expect("both words");
+        assert_eq!(words.len(), 2, "each refused word is named: {words:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scratch dir for one row, with no entry a glob could match.
+    fn star_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack986{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Cases 1-5 of the review, each already correct without us: a quote would CHANGE them, and a
+    /// silent change to a line that works today is worse than zsh's loud error.
+    #[test]
+    fn the_five_lines_that_already_work_keep_their_bytes() {
+        let dir = star_dir("e");
+        for line in [
+            // 1. An escaped star is a literal star already; quoting makes the backslash text.
+            r"grep --include=\*.rs x .",
+            // 2. A variable, a substitution, a backtick and a tilde all expand inside double or no
+            //    quotes, and none of them survive being single-quoted.
+            "grep --include=$DIR/*.rs x .",
+            "grep --include=$(b)/*.rs x .",
+            "grep --include=`b`/*.rs x .",
+            "grep --include=~/*.rs x .",
+            // 3. A brace list is expanded by the shell; quoted, it reaches grep as written and grep
+            //    finds nothing at all.
+            "grep --include=*.{rs,toml} x .",
+            // 4. A pattern side of a test is a literal match; quoting turns the test round.
+            "[[ k=v.rs == k=*.rs ]] && echo y",
+            // 5. A heredoc body is file TEXT, so a quote written there lands in the file.
+            "cat > notes <<EOF\ngrep --include=*.rs x .\nEOF",
+            // A comment is not shell either, and its apostrophe would derail a naive scan.
+            "# don't touch this\ngrep --include=*.rs x .",
+        ] {
+            assert_eq!(
+                quote_unmatched_globs(line, &dir, "/bin/zsh"),
+                None,
+                "must stay byte for byte: {line:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A quote left open at the end closes only at the end of the line, so every later word was
+    /// judged on a line the scanner has not truly seen: touch nothing.
+    #[test]
+    fn an_open_quote_touches_nothing() {
+        let dir = star_dir("f");
+        let line = "echo 'open ; grep --include=*.rs x .";
+        assert_eq!(quote_unmatched_globs(line, &dir, "/bin/zsh"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A backslash in SINGLE quotes is an ordinary byte, so `'a\'` ends at that `'`. Read as an
+    /// escape there, the scan swallows the closing quote and takes the flag in the next word for
+    /// one outside a quote. zsh prints `a\ b --x=*.rs c`: two words, the flag QUOTED, so unchanged.
+    /// A `$'…'` line knows escapes and is left alone entirely.
+    #[test]
+    fn a_backslash_in_single_quotes_does_not_escape() {
+        let dir = star_dir("h");
+        // The reported line, unchanged. It passes on the OLD code too — eating the quote also
+        // leaves the LAST one unterminated, so it bails there for the wrong reason — which is why
+        // the row is also pinned on a form where the wrong pairing shows in the ANSWER.
+        let line = r"echo 'a\' 'b --x=*.rs c'";
+        assert_eq!(quote_unmatched_globs(line, &dir, "/bin/zsh"), None);
+        // With no closing quote after it, that flag is genuinely OUTSIDE once `'a\'` ends at its
+        // own `'`, so zsh expands it bare and aborts. The old scanner never reaches the word.
+        let outside = r"echo 'a\' --x=*.rs";
+        let (rewritten, words) =
+            quote_unmatched_globs(outside, &dir, "/bin/zsh").expect("the flag is outside");
+        assert_eq!(rewritten, r"echo 'a\' '--x=*.rs'");
+        assert_eq!(words, vec!["--x=*.rs".to_string()]);
+        // `$'…'` knows escapes like a double quote, so such a line is left alone outright.
+        let dollar = r"echo $'a\' --x=*.rs";
+        assert_eq!(quote_unmatched_globs(dollar, &dir, "/bin/zsh"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The narrow value: a form outside the plain alphabet is left alone even in an otherwise
+    /// rewritable line, and a value with no glob at all is never a candidate.
+    #[test]
+    fn only_a_plain_flags_value_is_ever_touched() {
+        let dir = star_dir("g");
+        for line in [
+            "grep --include=*.txt[ab] x .", // bracket class
+            "grep --include=*.r?$EXT x .",  // variable in the value
+            "grep --include=a/b x .",       // no glob in the value
+            "grep '--include=*.rs' x .",    // already quoted
+            "grep --include=\"*.rs\" x .",  // already quoted
+            "grep include=*.rs x .",        // no leading dash
+        ] {
+            assert_eq!(
+                quote_unmatched_globs(line, &dir, "/bin/zsh"),
+                None,
+                "{line:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
