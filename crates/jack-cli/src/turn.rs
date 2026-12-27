@@ -3455,6 +3455,14 @@ fn reclaim_dead_leases(graph_path: &Path, resume_plans: bool) {
             continue;
         }
         let state = graph.state(&node.id);
+        // #977: the child of any row parked in the background is gone with the restart, so its park
+        // marker stops standing. This runs on both arms below — a row re-opened by `JACK_RESUME_PLAN`
+        // must not still carry a marker for a helper that will never report, and a row left `Paused`
+        // must stop reading as "running in the background" (it is now waiting on the operator). A row
+        // with no marker is a no-op, so calling it here is cheaper than two conditionals.
+        if graph.state(&node.id) == Some(jack_graph::NodeState::Paused) {
+            let _ = jack_core::graph_workers::end_parked_marker(&journal, &graph, &node.id, now_ms);
+        }
         // #246: a row an EARLIER resume already paused is re-opened here when the operator asks for
         // the plan. Without this arm the switch would only ever work on the one resume that first
         // saw the row `Running`: it is `Paused` from then on, so every later resume would skip it
@@ -11680,5 +11688,169 @@ mod resume_plan_switch_246 {
             note.contains("nothing behind them starts"),
             "and that the sequence is held, which is why silence was wrong: {note}"
         );
+    }
+}
+
+/// #977: a park marker must not outlive the child it promises is running.
+///
+/// A promotion parks its row `Paused` and writes a `#parked-<spawn>` marker, which is what lets the
+/// block say "running in the background" instead of showing the row as a decision the lead owes. Past
+/// a restart the child process is gone, so that promise is false — but the marker is a plain `Node`
+/// with nothing to expire it, so it read as running for ever and the operator was told a helper was
+/// still working where none was.
+///
+/// The resume is the only place that knows, so it ends the marker. The row is NOT restarted (`Paused`
+/// stays: #246) and it becomes exactly the row it would have been had nobody parked it — which is the
+/// control below, because a rewrite dropping the marker AND re-opening the row would pass a
+/// "marker is gone" assertion while changing #246's answer.
+#[cfg(test)]
+mod parked_marker_on_resume_977 {
+    use super::reclaim_dead_leases;
+    use jack_graph::{GraphEvent, Journal, NodeKind, NodeState};
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("jack-977-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    /// A row parked exactly as the pool parks it: `Paused`, plus a marker naming the spawn.
+    fn parked_journal(tag: &str, row: &str, spawn: &str) -> (PathBuf, Journal) {
+        let dir = scratch(tag);
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: row.into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: serde_json::json!({ "priority": 0, "write_set": ["a.rs"] }),
+            })
+            .expect("row");
+        journal
+            .append(&GraphEvent::State {
+                id: row.into(),
+                state: NodeState::Paused,
+                ts: 2,
+            })
+            .expect("park");
+        journal
+            .append(&GraphEvent::Node {
+                id: format!("{row}#parked-{spawn}"),
+                kind: NodeKind::Observation,
+                ts: 2,
+                fields: serde_json::json!({ "subtask": row, "spawn": spawn }),
+            })
+            .expect("marker");
+        (dir, journal)
+    }
+
+    /// The defect: the marker survived the restart, so the row read as a live background child.
+    ///
+    /// Asserted on the ROW READ, not on the marker node, because the marker existing is not the bug —
+    /// the bug is that anything still believed it. Both lookups the report and the settle use are
+    /// checked, plus the block's own word for the row.
+    #[test]
+    fn a_restart_ends_the_park_marker_and_the_row_waits_on_a_decision() {
+        use jack_core::graph_workers::{parked_marker_for, parked_row_for};
+        let (dir, journal) = parked_journal("ends", "todo-a", "spawn-7");
+        let graph = journal.replay().expect("replay");
+        // Premise: before the resume this really is a parked row, or the row would prove nothing.
+        assert!(
+            parked_marker_for(&graph, "todo-a").is_some(),
+            "the fixture must start parked"
+        );
+        let before =
+            jack_core::done_rows::render(&graph, &["todo-a".to_string()], None).expect("a block");
+        assert!(
+            before.contains("[running in the background] todo-a"),
+            "the fixture must start out reading as running: {before}"
+        );
+
+        reclaim_dead_leases(&dir.join("g.ndjson"), false);
+
+        let after = journal.replay().expect("replay");
+        assert!(
+            parked_marker_for(&after, "todo-a").is_none(),
+            "the marker must not survive the restart"
+        );
+        assert_eq!(
+            parked_row_for(&after, "spawn-7"),
+            None,
+            "the dead spawn must settle nothing if a report still turns up"
+        );
+        // #246 is untouched: the row waits for the operator, it is not restarted.
+        assert_eq!(
+            after.state("todo-a"),
+            Some(NodeState::Paused),
+            "the row must stay paused, which is what has to be decided"
+        );
+        let text =
+            jack_core::done_rows::render(&after, &["todo-a".to_string()], None).expect("a block");
+        assert!(
+            !text.contains("running in the background"),
+            "a departed child must not be reported as running: {text}"
+        );
+        assert!(
+            text.contains("paused"),
+            "the row must read as the decision it now is: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The control: an operator-parked row (no marker at all) is untouched. Ending "every marker"
+    /// would also pass here; ending "every row" would not, and this is what separates the two.
+    #[test]
+    fn a_row_with_no_marker_is_left_exactly_as_it_was() {
+        let dir = scratch("plain");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "todo-b".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: serde_json::json!({ "priority": 0 }),
+            })
+            .expect("row");
+        journal
+            .append(&GraphEvent::State {
+                id: "todo-b".into(),
+                state: NodeState::Paused,
+                ts: 2,
+            })
+            .expect("pause by hand");
+
+        reclaim_dead_leases(&dir.join("g.ndjson"), false);
+
+        let after = journal.replay().expect("replay");
+        assert_eq!(
+            after.state("todo-b"),
+            Some(NodeState::Paused),
+            "a hand-parked row is not this defect's to change"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With `JACK_RESUME_PLAN=1` the row IS re-opened (#246's switch) — and the marker must still go,
+    /// or the re-opened row would carry a park nothing will ever settle.
+    #[test]
+    fn the_resume_switch_reopens_the_row_and_still_drops_the_marker() {
+        use jack_core::graph_workers::parked_marker_for;
+        let (dir, journal) = parked_journal("switch", "todo-c", "spawn-9");
+
+        reclaim_dead_leases(&dir.join("g.ndjson"), true);
+
+        let after = journal.replay().expect("replay");
+        assert_eq!(
+            after.state("todo-c"),
+            Some(NodeState::Open),
+            "the switch must still re-open a parked row"
+        );
+        assert!(
+            parked_marker_for(&after, "todo-c").is_none(),
+            "and the re-opened row must carry no marker"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

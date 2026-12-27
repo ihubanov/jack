@@ -40,6 +40,15 @@ use serde_json::{json, Value};
 /// a silently-empty count (`spend_decomposition` writes it, see the loop).
 const STEER: &str = "[planner] ";
 
+/// The wording that separates a STEER from a HINT (#981), both of which ride the `[planner] ` family.
+///
+/// A steer says "Re-plan it" and describes a plan a pool will run. A hint (#981) says the plan is a
+/// serial chain, nothing was spawned, and the steps are for the main thread to work in order. Both
+/// prefixes are the same, so the body is what tells them apart — and #782's own two arms depend on
+/// the difference: a serial plan must NOT be steered, but it must be hinted.
+const REPLAN_WORDING: &str = "Re-plan it before continuing";
+const HINT_WORDING: &str = "serial chain";
+
 fn user(text: &str) -> Message {
     Message {
         role: Role::User,
@@ -215,12 +224,12 @@ fn tool_definition(name: &str) -> ToolDefinition {
     }
 }
 
-/// How many distinct decomposition steers reached the wire.
+/// How many distinct messages carry `needle` reached the wire, under the `[planner] ` family.
 ///
 /// The MAXIMUM carried by any single request, not a count of requests carrying one: a steer is
 /// appended and then re-carried by every later request, so a request count reports the same steer
 /// many times (the measure used by the #774 replay for the same reason).
-fn steers_sent(provider: &SharedStub) -> usize {
+fn planner_messages(provider: &SharedStub, needle: &str) -> usize {
     provider
         .requests()
         .iter()
@@ -230,14 +239,43 @@ fn steers_sent(provider: &SharedStub) -> usize {
                 .iter()
                 .filter(|message| {
                     message.is_meta
-                        && message.content.iter().any(
-                            |block| matches!(block, ContentBlock::Text { text } if text.starts_with(STEER)),
-                        )
+                        && message.content.iter().any(|block| {
+                            matches!(block, ContentBlock::Text { text }
+                                if text.starts_with(STEER) && text.contains(needle))
+                        })
                 })
                 .count()
         })
         .max()
         .unwrap_or(0)
+}
+
+/// A STEER: the plan is journaled, a pool will run it, and the lead re-plans around it.
+fn steers_sent(provider: &SharedStub) -> usize {
+    planner_messages(provider, REPLAN_WORDING)
+}
+
+/// A HINT (#981): the plan is NOT journaled, and its steps go to the lead to work in order. #782
+/// forbids the steer here, not the plan's words — the lead was frozen by WAITING on helpers, which a
+/// hint does not create.
+fn hints_sent(provider: &SharedStub) -> usize {
+    planner_messages(provider, HINT_WORDING)
+}
+
+/// The text of the one hint, when one went out.
+fn hint_text(provider: &SharedStub) -> Option<String> {
+    provider.requests().iter().find_map(|request| {
+        request.messages.iter().find_map(|message| {
+            message.content.iter().find_map(|block| match block {
+                ContentBlock::Text { text }
+                    if text.starts_with(STEER) && text.contains(HINT_WORDING) =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+        })
+    })
 }
 
 /// How many nodes the PLANNER created, read back from the journal on disk.
@@ -311,6 +349,31 @@ async fn a_serial_edit_then_run_plan_is_not_steered() {
         0,
         "a width-1 plan must be left to the main thread, not steered; got:\n{:#?}",
         provider.requests()
+    );
+    // #981: but the steps DO go back, as a hint. #782 declined to describe the plan as the pool's
+    // work; it never said the lead should not be told the order, and the lead was frozen by WAITING
+    // on helpers, which a hint does not create. The operator's own two steps must both be named.
+    assert_eq!(
+        hints_sent(&provider),
+        1,
+        "the declined plan must still reach the lead as ONE hint; got:\n{:#?}",
+        provider.requests()
+    );
+    let hint = hint_text(&provider).expect("a hint");
+    for step in ["edit one.rs", "run the script"] {
+        assert!(
+            hint.contains(step),
+            "the hint must name the step `{step}`: {hint}"
+        );
+    }
+    // And in plan ORDER, which is the whole value of the hint.
+    let (first, second) = (
+        hint.find("edit one.rs").unwrap(),
+        hint.find("run the script").unwrap(),
+    );
+    assert!(
+        first < second,
+        "the hint must keep the planner's order: {hint}"
     );
     // The acceptance in so many words: zero subtasks. A declined plan is not journaled at all, so
     // no pool, no claims and no child agents are minted for work one thread will do in order.
@@ -496,8 +559,35 @@ async fn only_the_real_batch_that_overflows_a_round_is_not_steered() {
             "{tag}: a one-round batch must be steered, a spilling one must not; got:\n{:#?}",
             provider.requests()
         );
-        // The node count is the same signal on disk: a declined plan is not journaled at all, so no
-        // pool, no claims and no child agents are minted for work one thread would do in order.
+        // #981: the arm that declines must HINT instead — same text, no graph behind it. The paying
+        // arm is journaled and steered, so it must NOT hint, or the lead would read the plan twice.
+        assert_eq!(
+            hints_sent(&provider),
+            usize::from(!pays),
+            "{tag}: a declined plan must go back as a hint, a journaled one must not; got:\n{:#?}",
+            provider.requests()
+        );
+        if !pays {
+            let hint = hint_text(&provider).expect("a hint");
+            for (summary, _) in batch {
+                assert!(
+                    hint.contains(summary),
+                    "{tag}: the hint must name the step `{summary}`: {hint}"
+                );
+            }
+            // In plan order: the order is the whole worth of a hint for a serial chain, and it is
+            // what the pool would have given by running the rows. Reversed, the lead would work the
+            // steps backwards and the plan would be no better than none.
+            let mut cursor = 0usize;
+            for (summary, _) in batch {
+                let at = hint.find(summary).expect("named above");
+                assert!(
+                    at >= cursor,
+                    "{tag}: the hint must keep the planner's order, `{summary}` is out of place: {hint}"
+                );
+                cursor = at;
+            }
+        }
         assert_eq!(
             planned_nodes(&journal),
             if pays { batch.len() } else { 0 },
