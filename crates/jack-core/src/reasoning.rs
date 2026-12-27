@@ -4164,10 +4164,12 @@ mod done_or_continue_tests {
         let call = |failed| ToolCall {
             name: "bash".into(),
             failed,
+            refused: false,
             excerpt: String::new(),
             input: "curl -s http://localhost:8080/".into(),
             id: 0,
             wrote: false,
+            child_lines: Vec::new(),
         };
         assert!(
             done_or_continue_criteria(&task, &[call(false)])[0].1,

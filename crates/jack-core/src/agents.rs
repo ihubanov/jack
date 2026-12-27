@@ -4611,9 +4611,25 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     // #120 F1: the child's own `Edit`/`Write` count as typed data on the spawn
                     // result, so the pool's end-of-subtask verdict reads a count rather than
                     // inferring one from the report's prose (#702).
-                    outcome: Some(crate::graph_workers::writes_outcome(
-                        crate::read_budget::write_calls(&result.messages),
-                    )),
+                    //
+                    // #956 (1): and the lines its own successful calls printed. The report below is
+                    // prose the child wrote, so a line standing in it settles nothing; these are the
+                    // only place the row's real output reaches the lead.
+                    outcome: Some({
+                        let mut value = crate::graph_workers::writes_outcome(
+                            crate::read_budget::write_calls(&result.messages),
+                        );
+                        let lines = crate::graph_workers::printed_lines(&result.messages);
+                        if !lines.is_empty() {
+                            if let Some(map) = value.as_object_mut() {
+                                map.insert(
+                                    crate::graph_workers::CHILD_LINES_OUTCOME_KEY.to_string(),
+                                    serde_json::json!(lines),
+                                );
+                            }
+                        }
+                        value
+                    }),
                 }
             }
             Err(err) => {
