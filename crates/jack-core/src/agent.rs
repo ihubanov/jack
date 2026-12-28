@@ -738,6 +738,10 @@ pub struct ReportFold {
 /// The fixed one-line note appended when a report was folded (dropped content exists as evidence).
 pub const FOLD_MARKER: &str = "\u{2026} folded: full report retained as evidence";
 
+/// #942: the result a call of a stopped answer is given instead of running. Named so the operator
+/// can tell it apart from a tool's own failure — the call did not fail, it was never started.
+pub const STOPPED_BY_OPERATOR: &str = "stopped by the operator";
+
 impl Default for ReportFold {
     fn default() -> Self {
         // #318: a SIZE guard, not a summary. The lead must READ what its child found — a research
@@ -1186,6 +1190,16 @@ pub struct CompletionNotification {
     /// status word from this flag — folding a window as `completed` told the lead the watch was
     /// over on its first sample while the script kept printing.
     pub terminal: bool,
+    /// #1003: was the run that produced this report ended by the operator's ctrl+k?
+    ///
+    /// The mark behind this answer is recorded against an ID, and an id names a SLOT, not a run: the
+    /// pool starts `todo-3` again after the operator's next message, so a mark left on the id is
+    /// wrongly read for the fresh run. Forgetting it at the spawn fixes that (#966/974) but then
+    /// clears it for the stopped run whose report is still unfurled when the new one starts
+    /// (#221/224/971). The flag is therefore stamped at the PRODUCER and travels WITH the report, so
+    /// delivery asks the run that produced it instead of a mark the next spawn may already have
+    /// dropped — the mark is bound to the run, not to the id it shares.
+    pub stopped_by_key: bool,
 }
 
 /// The visible marker that prefixes the lead's tool result when a background child is dispatched
@@ -1485,6 +1499,9 @@ impl ReportLog {
             // #463: every persisted record is terminal (non-terminal windows are skipped above),
             // so a record written before this field existed also decodes as terminal.
             "terminal": notification.terminal,
+            // #1003: which RUN was stopped by the operator's ctrl+k, not which id — the hold has to
+            // survive a restart while the id is reused by the next run.
+            "stopped_by_key": notification.stopped_by_key,
         });
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -1533,6 +1550,12 @@ fn decode_report(line: &str) -> Option<CompletionNotification> {
             .get("terminal")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true),
+        // #1003: absent in every record written before the field existed, and only a run the key
+        // ended was ever marked, so an old record decodes as "not stopped by the operator".
+        stopped_by_key: value
+            .get("stopped_by_key")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
         // #577: absent in every record written before the tool existed, and for every producer
         // that never called `Brief` — both decode as "no typed result", so an old record is a
         // prose-only report exactly as it was.
@@ -8509,6 +8532,20 @@ impl Agent {
             // ended the run and A.4 could never fire. The ending is unchanged; only its emission
             // point moved, and only for a decision no judge settled.
             let mut deferred_ending: Option<StopDecision> = None;
+            // #942 (review v4): a key does NOT end the turn, so the loop top decides nothing about
+            // the stop. The stop lives in the CONTENT of a request instead: a round whose request
+            // went out before the key skips every call it has left (the per-call check below, keyed
+            // on that request's `round_stop_seen`), and the next request then goes out at once —
+            // carrying the stop line, and the operator's own message where one is waiting, because
+            // the message is folded in before this loop reaches the model again. Its calls run
+            // normally, so the key is ANSWERED inside the same turn rather than ending it and
+            // starting another.
+            if jack_provider::debug::enabled() {
+                jack_provider::debug::log(&format!(
+                    "gate932: LOOPTOP now={}",
+                    jack_graph::workers::answer_stop_generation()
+                ));
+            }
             // #306 S2: a cancel requested between model calls ends the turn before the next
             // request — the transcript is a complete round, so nothing is left unpaired.
             if token_is_cancelled(cancel) {
@@ -8595,6 +8632,15 @@ impl Agent {
                     && self.graph_journal.is_some()
                     && self.graph_execute.is_some()
                     && self.graph_claims.is_some();
+                // #932: name every term the wait arm reads, so a missing `waiting on` row says which
+                // one refused instead of leaving the grid bare.
+                jack_provider::debug::log(&format!(
+                    "982-arm: frontier={frontier} journal={} execute={} claims={} stalled={} ready={pooled_ready}",
+                    self.graph_journal.is_some(),
+                    self.graph_execute.is_some(),
+                    self.graph_claims.is_some(),
+                    replan.is_stalled(),
+                ));
                 // #744: the wait row is owned by the slot, which arms it ONCE per run (a second
                 // iteration reaching this seam while a yielded round is still in flight must not
                 // paint a second "started") and clears it on the way out — including the way out
@@ -8903,6 +8949,28 @@ impl Agent {
             // ONCE against the configured fallback model (the documented behaviour, realised here).
             // A non-overload error, or no fallback configured, propagates exactly as before.
             //
+            // #942 review M3, THE RULE: what counts is when the REQUEST was sent, not when the reply
+            // is parsed. A call whose answer's request went out BEFORE the key does not start — also
+            // when the model was still thinking at the key, which is the shape the operator actually
+            // hits (they press it because the answer is taking long). A request sent AFTER the key
+            // carries the stop line, so its calls run normally. Snapshotted HERE, at the send, and
+            // read per call below; taking it after parsing (at the round top) let every call of a
+            // pre-key round run, writes included, contradicting point A.
+            //
+            // #942 review v2, RETRY, decided: the counter belongs to the CONTENT of the request, not
+            // to the clock. A retry after a 502/503 — and the `--fallback-model` call below — send
+            // the SAME body, with no stop line in it, so they keep the number the request was
+            // ASSEMBLED with and their calls do not run. That is why this snapshot sits ABOVE the
+            // retry loop rather than inside it (twice-checked row: a key during the retry pause
+            // leaves the answer's `Bash` unrun). A request assembled AFTER the key carries the stop
+            // line and its calls run.
+            let round_stop_seen = jack_graph::workers::answer_stop_generation();
+            if jack_provider::debug::enabled() {
+                jack_provider::debug::log(&format!(
+                    "gate932: SEND round={round_stop_seen} now={}",
+                    jack_graph::workers::answer_stop_generation()
+                ));
+            }
             // #290: the primary call is first retried in place on TRANSIENT failures (502/503/504
             // and connection resets); only after those are exhausted does an overload-class failure
             // reach the fallback. A 529 is not transient, so it still falls back immediately.
@@ -10646,6 +10714,21 @@ impl Agent {
                 // and was slow for a reason. Such a round must not advance the streak.
                 let mut stall_round_had_long_call = false;
                 let mut results = Vec::with_capacity(calls.len());
+                // #942: the answer-stop counter as THIS ROUND's request went out (review v4: the
+                // key does not end the turn, so this per-request value — not a run-wide one — is
+                // the whole of the stop logic). Every call this round has not yet started is
+                // answered `stopped by the operator` without running; the round after it goes out
+                // with the stop line and runs normally.
+                // It has to be the SEND and not the round top: a key pressed while the lead is
+                // blocked in the pool wait lands after that check already passed, so the round
+                // that follows is requested with the stop already recorded.
+                // Measured (gate959/gate960): on a run-wide snapshot every call of that round was
+                // answered `stopped by the operator` without running, so a helper or background
+                // shell the round dispatches never started and its report had nothing to open.
+                // #942 review M3: `round_stop_seen` is the snapshot taken at this round's SEND, above
+                // — NOT re-read here. Re-reading at the parse site compared the counter to a value
+                // one round older and the per-call skip below could never fire for a call the key
+                // reached while the model was still thinking.
                 // #206: how wide this round is, read once before it runs, and how many of its calls
                 // had failed by the time each one did. The steer states both, because "one of three
                 // answered" and "one on its own" are different situations — the first says the work
@@ -10662,6 +10745,12 @@ impl Agent {
                 // reasoning agent answered with a pick, so a clean round carries no extra block and a
                 // run with the gate off cannot reach the consult at all.
                 let mut recovery_line: Option<String> = None;
+                // #942: the keyed round's own calls are admitted by the dispatch gate — it exists
+                // to answer the key, so a `Agent` call in it may hand off (measured: without this
+                // the round ran and every dispatch was refused, `agent refused, stop in force`).
+                // False for a round that began before the key, whose calls stay refused.
+                let round_began_after_key =
+                    !jack_graph::workers::answer_was_stopped(round_stop_seen);
                 // #957 D: every failure still waiting when this reply ARRIVED, taken out of the slot
                 // before the loop so only the FIRST call of the reply can answer them. Calls standing
                 // in one reply were all written before any of their results was known, so the second
@@ -10669,6 +10758,31 @@ impl Agent {
                 // and it answers all of them at once.
                 let mut answering: Vec<PendingCount> = std::mem::take(&mut count_pending.heads);
                 for (id, name, input) in calls {
+                    // #942: the operator's ctrl+k ends the answer it lands in. This call and every
+                    // one after it is answered WITHOUT being run — a `tool_use` still owes its
+                    // `tool_result` — and the turn ends at the next loop top so the operator's
+                    // queued message is read at once instead of queueing behind the rest of the
+                    // answer. A call that already FINISHED keeps its own result, because only the
+                    // ones not yet started reach this line.
+                    //
+                    // Read per call and not once per round: the key can land anywhere inside it.
+                    // A call skipped here never ran, so it answers no waiting failure (#957 D): the heads in
+                    // `answering` are not taken, and the operator's stop is not the model ending the turn.
+                    if jack_graph::workers::answer_was_stopped(round_stop_seen) {
+                        if jack_provider::debug::enabled() {
+                            jack_provider::debug::log(&format!(
+                                "gate932: SKIP {name} round={round_stop_seen} now={}",
+                                jack_graph::workers::answer_stop_generation()
+                            ));
+                        }
+                        results.push(ContentBlock::ToolResult {
+                            tool_use_id: id,
+                            content: Value::String(STOPPED_BY_OPERATOR.to_string()),
+                            tool_use_result: None,
+                            is_error: true,
+                        });
+                        continue;
+                    }
                     // #957 D: this call ANSWERS the previous reply's failures, if any are waiting.
                     // Which KIND it is comes from comparing it to each of them — the identical call
                     // again is `retry`, the same tool with other arguments `narrow`, another tool
@@ -10692,6 +10806,9 @@ impl Agent {
                     // The heads it would have answered go back to waiting rather than being
                     // dropped with `answered`.
                     if token_is_cancelled(cancel) {
+                        if jack_provider::debug::enabled() {
+                            jack_provider::debug::log(&format!("gate932: CANCEL {name}"));
+                        }
                         count_pending.heads.extend(std::mem::take(&mut answered));
                         results.push(ContentBlock::ToolResult {
                             tool_use_id: id,
@@ -10764,6 +10881,7 @@ impl Agent {
                                         observer,
                                         cancel,
                                         &mut hinted,
+                                        round_began_after_key,
                                     )
                                     .await
                                 }
@@ -13619,6 +13737,7 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
         cancel: Option<&CancelToken>,
         hinted: &mut std::collections::HashMap<String, u32>,
+        keyed: bool,
     ) -> (ToolOutput, Option<crate::tool_failure::FailureClass>) {
         // #794 item 4: the miss guard. A task routed to skill X whose first `Bash` call
         // re-implements what X already spells out is REFUSED with X's body in the same result —
@@ -13938,7 +14057,9 @@ impl Agent {
         // the child stops before the tool's next step instead of running it to completion and only
         // then noticing the flag. A cancel seen before the call is refused here, so the two arms
         // (before, during) both produce the same paired `cancelled` result.
-        let mut out = self.run_tool_cancellable(id, name, input, cancel).await;
+        let mut out =
+            crate::keyed_round::scoped(keyed, self.run_tool_cancellable(id, name, input, cancel))
+                .await;
         if out.is_error && token_is_cancelled(cancel) {
             // A cancelled call is not a hand-off and must not teach the selector anything.
             // #680: the class is the loop's own — knowable here, not by matching the runner's text.
@@ -17259,8 +17380,14 @@ impl Agent {
             *seen = Some(seq);
         }
         let (count, open) = self.open_row_titles();
-        let mut line =
-            String::from("The operator stopped the helpers with ctrl+k, so no subtask is running.");
+        // #942 v2 point 4: the constant is spelled out, not only paraphrased. A lead reads this
+        // line to decide whether to retry, and `stopped by the operator` is the phrase the surface
+        // and the rows key on; "the operator stopped the helpers" alone is a different sentence and
+        // a lead grepping for the constant saw nothing.
+        let mut line = format!(
+            "The operator stopped the helpers with ctrl+k, so no subtask is running — each stopped \
+             run is {STOPPED_BY_OPERATOR}."
+        );
         if count == 0 {
             line.push_str(" No subtask was left open.");
         } else {
@@ -26802,6 +26929,7 @@ mod tests {
     /// code.
     #[tokio::test]
     async fn a_subtask_wait_is_armed_with_the_pool_gate_off() {
+        let _cell = pool_serial();
         // `pool_workers()` reads the process environment and nothing else in this module writes
         // these two, so they are set for the duration and put back.
         let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
@@ -27134,24 +27262,41 @@ mod tests {
         }
     }
 
+    /// #942: the narrow test scope over that cell, and the ONE lock every row touching it takes.
+    ///
+    /// Shorter than [`pool_hold_cell`]: it leaves `JACK_GRAPH` alone, for the rows that drive the
+    /// stop path without wanting the pool's dispatch switched on. It resets the answer-stop counter
+    /// (#942) on the way in, because `resume_pool` lifts the stop but leaves the counter standing —
+    /// in production that is right (it is only ever compared for a CHANGE), and in a test binary it
+    /// means a neighbour's ctrl+k answers EVERY later row's calls `stopped by the operator`, which
+    /// is what made one row report an `Aborted` turn no key in it ever pressed. The reset is under
+    /// the same lock the pressing rows hold, or a press could still land between reset and read.
+    ///
+    /// The product-side answer is a counter owned by the SESSION (two sessions in one process, a
+    /// print-mode host, an embedded agent all stop each other today); this scope is the narrow
+    /// stand-in until that lands.
+    fn pool_serial() -> PoolCell {
+        PoolCell {
+            _serial: pool_lock(),
+            saved: Vec::new(),
+        }
+    }
+
+    /// The one lock, plus the process-cell resets every row must see before it starts. The lock
+    /// lives in `jack-graph` so the rows in `agents.rs` take the SAME one — a `static` here would
+    /// serialise only this file, and those rows move the same process-wide cell.
+    fn pool_lock() -> std::sync::MutexGuard<'static, ()> {
+        jack_graph::workers::test_serial()
+    }
+
     fn pool_hold_cell() -> PoolCell {
-        static SERIAL: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-        let guard = SERIAL
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let guard = pool_lock();
         let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
             .iter()
             .map(|key| (key.to_string(), std::env::var(key).ok()))
             .collect();
         std::env::set_var("JACK_GRAPH", "1");
         std::env::set_var("JACK_GRAPH_MAX_WORKERS", "2");
-        jack_graph::workers::resume_pool();
-        // #942 review F-3: `resume_pool` clears the stop but NOT the read watermark, which only ever
-        // rises. Left alone it leaks across every row sharing this process-global cell, so a row that
-        // stops and then asserts "not liftable yet" could pass on an EARLIER row's read. The rising
-        // global prompt seq masks it most of the time, which makes it worse than a plain break.
-        jack_graph::workers::forget_pool_reads();
         PoolCell {
             _serial: guard,
             saved,
@@ -33293,6 +33438,7 @@ mod tests {
     /// own safety stop having produced NO edit — so this fails on the mutation, not on a string.
     #[tokio::test]
     async fn a_scripted_bounded_edit_task_edits_within_the_budget() {
+        let _cell = pool_serial();
         struct NudgeConvergingProvider;
 
         impl Provider for NudgeConvergingProvider {
@@ -33501,6 +33647,7 @@ mod tests {
     /// The stub never ends on its own, so `max_turns` is what proves the run terminates.
     #[tokio::test]
     async fn a_read_forever_child_cannot_execute_reads_past_the_budget() {
+        let _cell = pool_serial();
         struct ReadForever;
 
         impl Provider for ReadForever {
@@ -33612,6 +33759,7 @@ mod tests {
     /// ends the exploration — the stub answers in text on the next round instead of looping.
     #[tokio::test]
     async fn a_read_forever_stub_converges_on_the_report_request_without_a_turn_cap() {
+        let _cell = pool_serial();
         struct ReadUntilReport;
 
         impl Provider for ReadUntilReport {
@@ -33728,6 +33876,7 @@ mod tests {
     /// until it is REFUSED, then writes on the very next round — no nudge it may never notice.
     #[tokio::test]
     async fn a_refused_read_converts_the_next_action_into_an_edit() {
+        let _cell = pool_serial();
         struct RefusalConverging;
 
         impl Provider for RefusalConverging {
@@ -33872,6 +34021,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_verification_child_that_hits_the_tool_budget_ends_budget_exhausted() {
+        let _cell = pool_serial();
         struct CheckForever;
 
         impl Provider for CheckForever {
@@ -33982,6 +34132,7 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_verifier_that_converges_past_the_budget_completes_instead_of_ending() {
+        let _cell = pool_serial();
         const CHECKS: usize = crate::read_budget::VERIFICATION_BUDGET + 10;
 
         struct ConvergesLate;
@@ -35143,6 +35294,215 @@ mod tests {
             *seen.lock_ok(),
             vec!["call_a", "call_b"],
             "the runner must see the provider's own ids, in order"
+        );
+    }
+
+    // ---- #942 point A: the key ends the ANSWER it lands in -------------------------------
+    //
+    // The reported shape: an answer with two `Bash` calls, ctrl+k pressed during the first. The
+    // key stopped the child but the answer carried on, so the second call still ran — the
+    // operator's queued message then waited behind work they had already given up on.
+    //
+    // The stop is driven from INSIDE the runner, which is the only place a test can press the key
+    // while a call is genuinely in flight.
+
+    /// The two-call round plus the closing round, so a run that ends early ends on its own terms.
+    fn two_bash_calls_then_a_close() -> StubProvider {
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "call_a".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: r#"{"command":"one"}"#.into(),
+                },
+                Event::ToolCallDelta {
+                    id: "call_b".into(),
+                    name: Some("Bash".into()),
+                    arguments_json: r#"{"command":"two"}"#.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "closed".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])
+    }
+
+    /// The result text a call of a stopped answer is given, found by its `tool_use` id.
+    fn result_text_for(messages: &[Message], call_id: &str) -> Option<String> {
+        messages
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if tool_use_id == call_id => match content {
+                    Value::String(text) => Some(text.clone()),
+                    other => Some(other.to_string()),
+                },
+                _ => None,
+            })
+    }
+
+    fn ok_call_output() -> ToolOutput {
+        ToolOutput {
+            harness_authored: true,
+            floor_refused: false,
+            guard_refused: false,
+            content: "ran".into(),
+            blocks: None,
+            transcript: None,
+            is_error: false,
+            outcome: None,
+            refusal: None,
+        }
+    }
+
+    /// #942 point A: a key during the FIRST call of a two-call answer runs the second one not at
+    /// all, and the answer ends so the operator's queued message is read at once.
+    #[tokio::test]
+    async fn a_key_during_a_call_stops_the_rest_of_the_answer() {
+        let _cell = pool_serial();
+        use std::sync::{Arc, Mutex};
+        struct StoppingRunner(Arc<Mutex<Vec<String>>>);
+
+        #[async_trait]
+        impl ToolRunner for StoppingRunner {
+            async fn run(&self, call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                self.0.lock_ok().push(call_id.to_string());
+                // The operator's ctrl+k, landing while this call is in flight.
+                jack_graph::workers::stop_pool(queued_seq_now());
+                ok_call_output()
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::new(
+            Box::new(two_bash_calls_then_a_close()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![bash_tool()], Box::new(StoppingRunner(seen.clone())));
+
+        let result = agent.run(vec![]).await.expect("stub turn runs");
+
+        assert_eq!(
+            *seen.lock_ok(),
+            vec!["call_a"],
+            "no further call of the stopped answer may start"
+        );
+        // Every `tool_use` still owes its `tool_result`, so the transcript the abandoned turn
+        // leaves behind is a valid one — the skipped call is answered, not dropped.
+        assert_eq!(
+            result_text_for(&result.messages, "call_b").as_deref(),
+            Some(STOPPED_BY_OPERATOR),
+            "the skipped call must be answered `stopped by the operator`"
+        );
+        // The key does NOT end the turn: the next request goes out AT ONCE, carrying the stop
+        // line, and its round runs normally — so the operator's message never queues behind work
+        // they gave up on, and the key is still answered inside the same turn. `closed` can only
+        // be reached through that keyed round: the two-call round above answers `ToolUse`, so a
+        // second request is the only way to the closing script.
+        assert_eq!(
+            assistant_text(&result.messages),
+            "closed",
+            "the keyed round must answer, got {:?}",
+            result.outcome
+        );
+        assert_ne!(
+            result.outcome,
+            TurnOutcome::Aborted,
+            "the key ends the answer's calls, not the turn"
+        );
+    }
+
+    /// #942 point A control: a call that already FINISHED keeps its own result. The key does not
+    /// retroactively discard work that is done — it skips only what has not started.
+    #[tokio::test]
+    async fn a_call_that_already_finished_keeps_its_result() {
+        let _cell = pool_serial();
+        use std::sync::{Arc, Mutex};
+        struct StoppingRunner(Arc<Mutex<Vec<String>>>);
+
+        #[async_trait]
+        impl ToolRunner for StoppingRunner {
+            async fn run(&self, call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                self.0.lock_ok().push(call_id.to_string());
+                jack_graph::workers::stop_pool(queued_seq_now());
+                ok_call_output()
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::new(
+            Box::new(two_bash_calls_then_a_close()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![bash_tool()], Box::new(StoppingRunner(seen.clone())));
+
+        let result = agent.run(vec![]).await.expect("stub turn runs");
+        // Prefix, not equality: the loop may append a hint to a call's own output, and the point
+        // here is only that the text is the call's own ("ran") and not the stop text.
+        let kept = result_text_for(&result.messages, "call_a").unwrap_or_default();
+        assert!(
+            kept.starts_with("ran") && kept != STOPPED_BY_OPERATOR,
+            "the call that had finished keeps the output it produced, not the stop text; got {kept:?}"
+        );
+    }
+
+    /// #942 point A control: with NO key pressed, an ordinary failure of the first call changes
+    /// nothing — the second call still runs and the turn carries on.
+    #[tokio::test]
+    async fn an_ordinary_failure_without_a_key_still_runs_the_next_call() {
+        use std::sync::{Arc, Mutex};
+        struct FailingRunner(Arc<Mutex<Vec<String>>>);
+
+        #[async_trait]
+        impl ToolRunner for FailingRunner {
+            async fn run(&self, call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                self.0.lock_ok().push(call_id.to_string());
+                ToolOutput {
+                    is_error: true,
+                    content: "boom".into(),
+                    ..ok_call_output()
+                }
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let agent = Agent::new(
+            Box::new(two_bash_calls_then_a_close()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![bash_tool()], Box::new(FailingRunner(seen.clone())));
+
+        let result = agent.run(vec![]).await.expect("stub turn runs");
+        assert_eq!(
+            *seen.lock_ok(),
+            vec!["call_a", "call_b"],
+            "a failure alone is not a stop: both calls run"
+        );
+        // The second call RAN: its own failure text, not the stop text the skipped path writes.
+        let second = result_text_for(&result.messages, "call_b").unwrap_or_default();
+        assert!(
+            second.starts_with("boom") && second != STOPPED_BY_OPERATOR,
+            "the second call runs its command (and fails for its own reason); got {second:?}"
         );
     }
 
@@ -36942,6 +37302,7 @@ mod tests {
             brief: None,
             is_error: false,
             terminal: false,
+            stopped_by_key: false,
         });
         channel
     }
@@ -36957,6 +37318,7 @@ mod tests {
     /// green assertion on the completion text alone could be met by a run that never continued.
     #[tokio::test]
     async fn an_interactive_run_continues_past_a_narration_only_turn() {
+        let _cell = pool_serial();
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
                 // Turn 1: the #767 witness, verbatim, ending with no tool call.
@@ -38639,6 +39001,7 @@ mod tests {
 
     #[tokio::test]
     async fn document_transcript_payload_is_not_sent_to_the_model() {
+        let _cell = pool_serial();
         // #107: a document Read's binary block is transcript-only. The returned transcript keeps
         // it, but the NEXT request the model receives carries the short string instead. This is
         // the non-vacuous pair that a single-messages-vector design could not satisfy.
@@ -38984,8 +39347,14 @@ mod tests {
     /// #680: the same failing-write script with the arm OFF must behave as it did before the arm
     /// existed — it loops to the cap. This is the "zero change when off" witness, driven through
     /// the loop rather than the ruler, so it fails if the switch is ever bypassed in `agent.rs`.
+    // The cell is a marker held for the whole run deliberately: it is what keeps a neighbour's
+    // ctrl+k out of the process-wide counters this test reads.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn the_stall_arm_off_does_not_end_the_run() {
+        // Victim too, though it never touches the cell: it runs a turn, and a neighbour's
+        // ctrl+k answers every model call in the process `stopped by the operator`.
+        let _cell = jack_graph::workers::test_serial();
         fn editing_round(id: &str) -> Vec<Event> {
             vec![
                 Event::ToolCallDelta {
@@ -40733,6 +41102,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         });
 
@@ -40825,6 +41195,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         });
         assert_eq!(
@@ -41414,6 +41785,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: true,
+                stopped_by_key: false,
                 brief: None,
             });
         let channel = NotificationChannel::new().with_log(&path);
@@ -41488,6 +41860,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: true,
+                stopped_by_key: false,
                 brief: None,
             });
         // The restart's fresh queue; the log still holds spawn-7's record.
@@ -41530,6 +41903,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         };
         NotificationChannel::new()
@@ -41598,6 +41972,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: true,
+                stopped_by_key: false,
                 brief: None,
             });
 
@@ -41636,6 +42011,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         };
         channel.notify(notification.clone());
@@ -41656,6 +42032,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: false,
+            stopped_by_key: false,
             brief: None,
         };
         channel.notify(window.clone());
@@ -41682,6 +42059,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: true,
+                stopped_by_key: false,
                 brief: None,
             });
         }
@@ -41691,6 +42069,7 @@ mod tests {
             bound_note: None,
             is_error: true,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         });
 
@@ -41714,6 +42093,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: true,
+                stopped_by_key: false,
                 brief: None,
             });
 
@@ -41868,6 +42248,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         });
 
@@ -41940,6 +42321,7 @@ mod tests {
                 bound_note: None,
                 is_error: false,
                 terminal: false,
+                stopped_by_key: false,
                 brief: None,
             });
         }
@@ -41978,6 +42360,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         });
         let kept = channel.retained("big").expect("the oversized report stays");
@@ -42652,6 +43035,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         });
         channel
@@ -42668,6 +43052,7 @@ mod tests {
             bound_note: Some(key_bound_note()),
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         });
         channel
@@ -42876,6 +43261,7 @@ mod tests {
             bound_note: Some(key_bound_note()),
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         };
         let shown = notification.folded(ReportFold::default());
@@ -45634,6 +46020,7 @@ mod tests {
     /// rebuilt each fold (the assertion pins one identical attachment, reused verbatim).
     #[tokio::test]
     async fn the_fold_bounds_the_sent_request_as_the_transcript_grows() {
+        let _cell = pool_serial();
         use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
 
         struct FixedRecall(&'static str);
@@ -46127,6 +46514,7 @@ mod tests {
     /// if every request carried every read so far, nothing was folded and the gate would be vacuous.
     #[tokio::test]
     async fn a_fold_keeps_the_read_the_live_turn_has_not_acted_on() {
+        let _cell = pool_serial();
         use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
 
         struct FixedRecall;
@@ -46298,6 +46686,7 @@ mod tests {
     /// by pinning the whole turn.
     #[tokio::test]
     async fn a_read_then_write_turn_keeps_the_pair_it_was_told_to_act_on() {
+        let _cell = pool_serial();
         use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
 
         struct FixedRecall;
@@ -46536,6 +46925,7 @@ mod tests {
     /// arm that only checked containment would pass on an unfolded request and prove nothing.
     #[tokio::test]
     async fn the_folded_request_still_names_every_range_the_turn_read() {
+        let _cell = pool_serial();
         use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
 
         struct FixedRecall;
@@ -46793,6 +47183,7 @@ mod tests {
     /// the ledger's source and the names redden instead.
     #[tokio::test]
     async fn eight_report_files_are_read_once_and_the_last_request_still_names_each_one() {
+        let _cell = pool_serial();
         use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
 
         struct FixedRecall;
@@ -47066,6 +47457,7 @@ mod tests {
     #[tokio::test]
     async fn a_folded_request_carries_the_turns_finding_after_the_round_that_stated_it_is_evicted()
     {
+        let _cell = pool_serial();
         use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
 
         /// The value the turn locks and the line it cites — the two halves a finding is made of.
@@ -47462,6 +47854,7 @@ mod tests {
     /// observer saw its full text at journal time; the un-journaled run keeps it verbatim.
     #[tokio::test]
     async fn a_journaled_loop_releases_old_payloads_mid_run() {
+        let _cell = pool_serial();
         const ROUNDS: u64 = 14;
         const PAYLOAD: usize = 8 * 1024;
 
@@ -47635,6 +48028,7 @@ mod tests {
     /// its full history again.
     #[tokio::test]
     async fn a_subagent_thread_folds_to_the_same_bound_as_the_lead() {
+        let _cell = pool_serial();
         use jack_dynmem::{RecallDeps, RecallSource, RecalledItem};
 
         struct FixedRecall;
@@ -48386,6 +48780,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         });
         let folded = agent.fold_background_reports(&mut messages);
@@ -50160,6 +50555,7 @@ mod tests {
     /// B's chunk, so the exclusion is the scope, not an empty store.
     #[tokio::test]
     async fn two_sessions_in_one_cwd_never_recall_each_others_chunks() {
+        let _cell = pool_serial();
         let dir = tmp_store_dir("scope-sessions");
         let store = crate::dynmem::DynmemStore::open(&dir);
 
@@ -53690,6 +54086,7 @@ mod tests {
                 None,
                 None,
                 &mut hint_removed,
+                false,
             )
             .await;
         assert!(
@@ -53724,6 +54121,7 @@ mod tests {
                 None,
                 None,
                 &mut hint_served,
+                false,
             )
             .await;
         assert!(
@@ -53788,6 +54186,7 @@ mod tests {
             bound_note: Some(note.clone()),
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         };
         let shown = notification.folded(ReportFold::default());
@@ -53890,6 +54289,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: Some(serde_json::json!({
                 "status": "unable",
                 "summary": "could not edit the file",
@@ -54957,6 +55357,7 @@ mod tests {
     /// clock would hide exactly the overhead the measurement exists to expose.
     #[tokio::test]
     async fn api_time_excludes_the_time_spent_in_tools() {
+        let _cell = pool_serial();
         let provider = StubProvider::new(Quirks::VANILLA)
             .with_script(vec![
                 Event::ToolCallDelta {
@@ -55107,6 +55508,7 @@ mod tests {
     /// asserts the seam the terminal frame reads rather than a private copy.
     #[tokio::test]
     async fn a_run_reports_its_sub_agents_model_time_and_tokens() {
+        let _cell = pool_serial();
         let api_ms = Arc::new(AtomicU64::new(0));
         let children_usage = Arc::new(Mutex::new(UsageTotals::default()));
 
@@ -55914,6 +56316,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         });
         let provider =
@@ -59951,8 +60354,12 @@ mod request_equivalence_170 {
         )
     }
 
+    // A marker held across the await on purpose: the pool counters it resets must stay ours.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_resumed_request_matches_the_hot_request_it_continues() {
+        // Nested module: the `tests` helper is out of scope, so take the shared lock directly.
+        let _cell = jack_graph::workers::test_serial();
         let history = restored_history();
         let tokens = history_tokens(&history);
         let limits = jack_dynmem::FoldLimits::for_window(WINDOW);

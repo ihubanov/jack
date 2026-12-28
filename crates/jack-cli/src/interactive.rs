@@ -6047,6 +6047,54 @@ pub async fn run_interactive(
                 }
             }
         } else if reports_inbox.count() > relayed_by_turn {
+            // #942 point 5: is EVERY report owed a turn one the operator's ctrl+k ENDED? If so, no
+            // turn is opened: the reports are folded into `relay_reports` here and delivered by the
+            // next turn somebody opens — the operator's message, a peer wake, a schedule, or a
+            // report from a run the key did NOT end. Pressing the key to stop a runaway fleet used
+            // to restart that fleet at once to process its own wake-ups.
+            //
+            // Decided by the RUN ID of each report, never by `pool_is_stopped()`: the stop stands
+            // for the whole time the operator writes nothing, so that state alone would swallow
+            // every unrelated report for hours. `stopped_run_held` PEEKS — a held report whose
+            // batch opens a turn below is spent there, not here — and the spend is consume-once, so
+            // a monitor's next window, same id and later sample, opens a turn as it always did.
+            //
+            // A MIXED batch opens the turn as usual and folds the held report inside it: delaying a
+            // report that already has a turn to ride in would be strictly worse than folding it.
+            let owed = reports_inbox.pending_from(relayed_by_turn);
+            let all_held = !owed.is_empty() && owed.iter().all(|report| report.stopped_by_key);
+            // #932: which ids the batch carries and what each says the key did, so a batch that
+            // opens a spare turn names the report that un-deferred it instead of an empty screen.
+            jack_provider::debug::log(&format!(
+                "89-defer: owed={} all_held={} terms={:?}",
+                owed.len(),
+                all_held,
+                owed.iter()
+                    .map(|r| (r.handle.id.as_str(), r.stopped_by_key, r.terminal))
+                    .collect::<Vec<_>>()
+            ));
+            if all_held {
+                for report in owed {
+                    // #942 review H1: EVERY report of a held batch is delivered — asking and
+                    // spending are two things, and the spend is on the run being OVER, not on the
+                    // first report of it. Asking with `take_stopped_run` here dropped the second
+                    // report of an id (a watch's exit after its progress window, both in one batch),
+                    // and the whole-inbox catch-up below meant it was not deferred either, just gone.
+                    pending_child_notices.push(report.render());
+                    relay_reports.notify(report.clone());
+                    if report.terminal {
+                        // This was the run's last report, so the hold is spent here. A window keeps
+                        // the id held for the exit still to come.
+                        jack_graph::workers::spend_stopped_run(&report.handle.id);
+                    }
+                }
+                // The whole inbox has now been carried, so both cursors catch up — the same
+                // assignment a served relay makes. Without it this branch runs on every idle pass.
+                let carried = reports_inbox.count();
+                relayed_upto = relayed_upto.max(carried);
+                relayed_by_turn = carried;
+                continue;
+            }
             // #91: temporary instrumentation — name every term the relay decision reads, so a gate
             // run says which one is wrong instead of another guess. Remove once green.
             jack_provider::debug::log(&format!(
@@ -6118,6 +6166,18 @@ pub async fn run_interactive(
                                         // _no_user_input` asserts the count for exactly this
                                         // reason: a notice is not a relay. Collected here and
                                         // emitted after the relay turn asks the lead.
+                                        // #942 review M1: a batch with one stopped id and one live
+                                        // id comes through here. The live one opens the turn (right)
+                                        // and the held report rides it — but the held id must be
+                                        // retired, or its NEXT report is suppressed and folded for
+                                        // no reason, and the entry is then only cleared by `resume`
+                                        // or `clear`: a leak. Retire only when the run is over, so a
+                                        // watch's later window still rides this same turn (H1).
+                                        if report.terminal {
+                                            jack_graph::workers::spend_stopped_run(
+                                                &report.handle.id,
+                                            );
+                                        }
                                         let already_noticed = relayed_by_turn + i < relayed_upto;
                                         if !already_noticed {
                                             relayed_upto += 1;
@@ -7913,8 +7973,21 @@ pub async fn run_interactive(
                             // is in flight.
                             //
                             // PEEK, not drain: the queue stays for the two consumers above.
-                            let fresh = reports_inbox.pending_from(relayed_upto);
-                            for report in fresh {
+                            //
+                            // #942 point 5: a report whose run the operator's ctrl+k ENDED must NOT
+                            // be forwarded here. This forward delivers to whichever turn is running
+                            // — and the report arrives while the KEYED turn is still live, so it was
+                            // folded into that turn and the operator's next message carried nothing.
+                            // The rule is that a stopped run's report rides the NEXT turn; the idle
+                            // branch below carries it there (all-held → deferred), so leaving
+                            // `relayed_upto` on it is what hands it to that branch. Stopping at the
+                            // first held report rather than skipping past it keeps the cursor a plain
+                            // position: forwarding a later report while an earlier one is still
+                            // unforwarded would advance past it and lose it.
+                            for report in reports_inbox.pending_from(relayed_upto) {
+                                if report.stopped_by_key {
+                                    break;
+                                }
                                 relayed_upto += 1;
                                 relay_reports.notify(report);
                             }
@@ -9380,6 +9453,15 @@ async fn stop_running_agents(
         // it here as well would cancel it twice and count it in both figures, so the notice would
         // claim more than was running.
         if entry.status.is_live() && !entry.is_monitor() && tasks.cancel(&entry.id) {
+            // #942 point 5: a pool subtask stopped here owes a report too, and it must be folded
+            // rather than open a turn. The mark is taken HERE, before the count: an exit event can
+            // land while the press is still walking the snapshot, and a report that arrives unmarked
+            // un-defers the whole batch (the "key restarted the fleet it stopped" symptom), which is
+            // why gate221/gate224 are red without this line. gate966/971/974 went red with the line
+            // alone because the mark outlived its run and swallowed the NEXT run's report under the
+            // same id — so it is now cleared at the spawn as well as at the fold.
+            jack_graph::workers::note_stopped_run(&entry.id);
+            jack_provider::debug::log(&format!("89-note-stopped: id={} src=press", entry.id));
             stopped += 1;
         }
     }
@@ -9388,6 +9470,12 @@ async fn stop_running_agents(
     // of the background panel, so `ctrl+x` reaches one watch by name; this key stays the
     // session-wide sweep. Stopping it here is what lets the same key end a `while :` watcher, and
     // the count is what the notice reports.
+    // #942 point 5: read the live ids FIRST — `stop_all` clears each entry, and a watch with no
+    // process group is removed without any exit event of its own ever arriving. A stopped watch
+    // still owes a terminal report, and that report must be folded, not open a turn.
+    for id in monitors.live_ids() {
+        jack_graph::workers::note_stopped_run(&id);
+    }
     let monitors_stopped = monitors.stop_all();
     // #371: a cancelled token stops the child's *loop*; it does not signal the shell the child is
     // blocked in. `tasks.cancel` alone therefore flipped a flag while a live `bash` child kept
@@ -9395,6 +9483,16 @@ async fn stop_running_agents(
     // The exit path (#396) already owns the kill primitive: SIGKILL per live shell process group,
     // descendants included. The granularity is session-wide because a group is not attributed to
     // the child that started it yet; that coarseness is stated in the MR rather than hidden.
+    // #942 v2 point 5: the shells the kill below ends owe a report too, and their ids are NOT in the
+    // registry the loop above reads (a background shell's report is keyed by its job id, a
+    // `shell-<pid>-<n>`, not by a task id). Without noting them the killed shell's completion came
+    // back unheld, and since the batch is judged whole it un-defered the held agents with it — the
+    // exact "the key restarted the fleet it stopped" symptom. Read BEFORE the kill: the SIGKILLs
+    // go out one by one and a report can land while they still are.
+    #[cfg(unix)]
+    for id in jack_tools::active_waits::killable_ids() {
+        jack_graph::workers::note_stopped_run(&id);
+    }
     #[cfg(unix)]
     let killed = jack_tools::kill_live_children();
     #[cfg(not(unix))]
@@ -9737,11 +9835,16 @@ impl jack_core::TurnObserver for LiveObserver {
     /// #782: the pool is about to block the turn thread on `subtasks` rows — arm the row's wait so
     /// it says `waiting on N subtasks` with a running clock instead of a frozen `Thinking…`.
     fn pool_wait_started(&self, subtasks: usize) {
+        jack_provider::debug::log(&format!("982-wait: arm {subtasks}"));
         self.pool_wait.arm(subtasks);
     }
 
     /// #782: the pool returned, so the wait is over and the row goes back to naming children.
     fn pool_wait_cleared(&self) {
+        jack_provider::debug::log(&format!(
+            "982-wait: clear armed={}",
+            self.pool_wait.is_armed()
+        ));
         self.pool_wait.clear();
     }
 

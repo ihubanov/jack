@@ -92,8 +92,27 @@ pub fn settled(id: &str) {
     });
 }
 
-/// #330: bind a process group to a wait that was armed before the group existed.
-///
+/// #942 v2 point 5: the ids of held waits that HAVE a process group — the ones [`kill_live_children`]
+/// ends. The key notes these before it kills, so the report a killed shell group owes is recognised
+/// as one the key ended instead of arriving unheld and opening the turn the stop was meant to hold
+/// back. Read BEFORE the kill: the report can land while the SIGKILLs are still going out.
+#[cfg(unix)]
+#[must_use]
+pub fn killable_ids() -> Vec<String> {
+    with(|slot| {
+        slot.as_ref()
+            .map(|waits| {
+                waits
+                    .iter()
+                    .filter(|w| w.group.is_some())
+                    .map(|w| w.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// #330: bind a process group to a wait that was armed before the group existed.///
 /// A watch is armed at the registry push but can only fork its command on its supervisor thread a
 /// moment later, so it has no group to arm with. Attaching one makes the entry reapable by
 /// [`sweep`]; without it a watch whose command died with no verdict would be counted forever.

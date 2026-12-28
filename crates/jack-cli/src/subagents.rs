@@ -181,6 +181,12 @@ impl BackgroundDispatcher for RuntimeDispatcher {
         // completion notification and `SubagentStop` carry, so start, end and report all name one
         // spawn.
         log_background_line("start", &job.handle, &job.agent_type, "");
+        // #942: this is a NEW RUN under the handle id, so any mark a ctrl+k left on that id names a
+        // run that is over and must not hold this one's reports. An id is reused — the pool starts
+        // `todo-3` again after the operator's next request — and with the mark left in place the
+        // fresh helper's report was swallowed, so its row stayed silent while it worked
+        // (gate966/971/974). Cleared BEFORE the task is spawned, at the same seam as the start line.
+        jack_graph::workers::forget_stopped_run(&job.handle.id);
         // #501: the tree row was opened by `subagent_started` at dispatch, and only
         // `subagent_finished` closes it — which `Completion::report` fires at the join below. A
         // task dropped before that join closed its *registry* entry (`TaskExitGuard`, armed inside
@@ -193,7 +199,33 @@ impl BackgroundDispatcher for RuntimeDispatcher {
         // #973: cloned out of `self` before the task takes the async move — the join settles the
         // row this child was parked on, and it needs the journal to do it.
         let journal = self.journal.clone();
-        self.handle.spawn(async move {
+        // #942 v2 point 5: the stop for this child, installed by BOTH start paths. `adopt` always
+        // had one; `dispatch` did not, so a helper started `run_in_background` from the first could
+        // not be ended by `ctrl+k` at all — and because `cancel` reports `false` when it finds no
+        // stopper and no cancellation, the press did not even COUNT it: the notice said
+        // `stopped 0 agent(s)` while the helper kept running and kept its model call open.
+        // The same seam also gives the abort path its deposit, so a child stopped mid-request
+        // still reports instead of vanishing.
+        let slot = StopSlot::new();
+        let tree_disarm = tree_exit.as_ref().map(|guard| guard.disarm_handle());
+        let token = job
+            .tasks
+            .as_ref()
+            .and_then(|tasks| tasks.cancellation(&job.handle.id));
+        let abort_handle = job.handle.clone();
+        let abort_channel = job.channel.clone();
+        // Captured before the task takes the job apart — the stopper is installed after the spawn.
+        let job_id = job.handle.id.clone();
+        let stop_tasks = job.tasks.clone();
+        let stop_tree = tree.clone();
+        let inner_slot = Arc::clone(&slot);
+        // #942: the join needs the same slot, to say whether the key ended this run (a clone: the
+        // task takes the one above into its retire guard).
+        let report_slot = Arc::clone(&slot);
+        let spawned = self.handle.spawn(async move {
+            // #942 v2 point 5: the slot must be retired at this task's own exit, or a later cancel
+            // aborts a handle that is already gone (and closes the tree row twice).
+            let _slot_retire = SlotRetire(Arc::clone(&inner_slot));
             // #462: close the entry at this task's TRUE exit. The `finish` below is the reported
             // outcome, but a run that unwinds (a panic) or whose future is dropped (an abort,
             // runtime shutdown) never reaches it and used to leave the entry `Running` — a dead
@@ -337,9 +369,22 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                 tree,
                 brief,
                 journal: journal.clone(),
+                slot: report_slot,
             }
             .report(outcome);
         });
+        slot.store(spawned);
+        install_stopper(
+            &self.handle,
+            stop_tasks.as_ref(),
+            job_id,
+            token,
+            slot,
+            stop_tree,
+            tree_disarm,
+            abort_handle,
+            abort_channel,
+        );
         // #563: this dispatcher cannot refuse a start, and must not pretend it can. `Handle::spawn`
         // returns a `JoinHandle`, never a `Result`, and tokio 1.x exposes no shutdown query on
         // `Handle` — so a spawn into a shut-down runtime is unobservable HERE. `Ok(())` therefore
@@ -359,6 +404,9 @@ impl BackgroundDispatcher for RuntimeDispatcher {
     /// `run_in_background` one once it lands.
     fn adopt(&self, job: jack_core::AdoptedJob) -> Result<(), jack_core::DispatchError> {
         log_background_line("start", &job.handle, &job.agent_type, "adopted");
+        // #942: the same new-run forget as `dispatch` — a promoted child can take an id a stop left
+        // marked, and its reports would then be held for a run already over.
+        jack_graph::workers::forget_stopped_run(&job.handle.id);
         let id = job.handle.id.clone();
         // #470: the spawned handle is the only stop for a run parked where nothing polls its
         // cancellation token, and `adopt` used to discard it — Ctrl-K set a flag no one read.
@@ -370,6 +418,13 @@ impl BackgroundDispatcher for RuntimeDispatcher {
         let tree = job.tree.clone();
         // #973: cloned out of `self` before the task takes the async move (see `dispatch`).
         let self_journal = self.journal.clone();
+        // #942 v2 point 2: the abort path below has to report where the join cannot. An aborted
+        // future never reaches `Completion::report`, so without its own deposit a child stopped
+        // while parked in something that does not poll the token (a provider request) ends with no
+        // report AT ALL — nothing for the lead to fold and nothing for `stopped_run_held` to match
+        // the id of. `Bash` cancels inside the grace and reports at the join; a model wait does not.
+        let abort_handle = job.handle.clone();
+        let abort_channel = job.channel.clone();
         // #501: the tree row was opened by `subagent_started` when this spawn was dispatched (or
         // when the foreground run promoted), and only `subagent_finished` closes it — which
         // `Completion::report` fires at the join below. Arm the witness HERE, outside the task, so
@@ -435,6 +490,7 @@ impl BackgroundDispatcher for RuntimeDispatcher {
                     tree: job.tree,
                     brief,
                     journal: self_journal,
+                    slot: Arc::clone(&slot),
                 }
                 .report(outcome);
             }
@@ -443,55 +499,126 @@ impl BackgroundDispatcher for RuntimeDispatcher {
             .handle
             .spawn(crate::adopt_probe::AdoptProbe::new(id.clone(), adopt_task));
         slot.store(spawned);
-        if let Some(tasks) = &tasks {
-            let stop_id = id.clone();
-            let slot = Arc::clone(&slot);
-            let rt = self.handle.clone();
-            let tree_disarm = tree_disarm.clone();
-            tasks.set_stopper(
-                id,
-                Arc::new(move || {
-                    // #470 review (1): signal the SAME token Ctrl-C uses first, then abort only
-                    // after a short grace. `Bash` blocks its thread and kills its own process
-                    // group when it polls cancellation (bash.rs:2423); aborting the task at once
-                    // dropped the future before the shell observed the stop and orphaned the
-                    // child process.
-                    if let Some(token) = &token {
-                        token.cancel();
-                    }
-                    let slot = Arc::clone(&slot);
-                    let tree = tree.clone();
-                    let stop_id = stop_id.clone();
-                    let tree_disarm = tree_disarm.clone();
-                    rt.spawn(async move {
-                        tokio::time::sleep(ADOPT_ABORT_GRACE).await;
-                        // `take` is `None` once the task retired (it landed on its own inside the
-                        // grace), so a finished run is never touched.
-                        if let Some(handle) = slot.take() {
-                            // #501: the abort drops the task, which would let the tree-row
-                            // witness close the row with #501's interrupted detail; disarm it
-                            // first so THIS is the single, cancelled close.
-                            if let Some(disarm) = &tree_disarm {
-                                disarm.disarm();
-                            }
-                            handle.abort();
-                            // #470: an aborted future never reaches `Completion::report`, so the
-                            // tree row the dispatcher opened would stay counted in the footer
-                            // forever. Close it the way the cancelled path does: `ok` with the
-                            // cancelled marker in `detail`.
-                            if let Some(tree) = &tree {
-                                tree.subagent_finished(
-                                    &stop_id,
-                                    true,
-                                    Some(jack_tui::SUBTASK_CANCELLED_DETAIL),
-                                );
-                            }
-                        }
-                    });
-                }),
-            );
-        }
+        install_stopper(
+            &self.handle,
+            tasks.as_ref(),
+            id,
+            token,
+            slot,
+            tree,
+            tree_disarm,
+            abort_handle,
+            abort_channel,
+        );
         Ok(())
+    }
+}
+
+/// #942 v2 point 5: install the stop for `id` — the ONE seam both start paths use.
+///
+/// Before this only [`RuntimeDispatcher::adopt`] registered a stopper, so a helper started
+/// `run_in_background` from the first could not be ended by `ctrl+k` at all: the press's
+/// `tasks.cancel` found neither a stopper nor a cancellation, answered `false`, and the helper was
+/// not even COUNTED — the notice said `stopped 0 agent(s)` while its model call stayed open.
+/// `dispatch` now installs the same one, so the press ends the run for real (token, then abort after
+/// the grace) and counts it.
+///
+/// The abort is also where the run's report has to come from: an aborted future never reaches
+/// `Completion::report`, so the deposit below is what keeps a child stopped mid-request from
+/// vanishing instead of landing in `reports_inbox` where the hold can match it.
+#[allow(clippy::too_many_arguments)]
+fn install_stopper(
+    rt: &tokio::runtime::Handle,
+    tasks: Option<&Arc<jack_core::tasks::TaskRegistry>>,
+    id: String,
+    token: Option<jack_core::tasks::CancelToken>,
+    slot: Arc<StopSlot>,
+    tree: Option<Arc<dyn jack_core::TurnObserver>>,
+    tree_disarm: Option<jack_core::agents::SubagentExitDisarm>,
+    abort_handle: jack_core::SpawnHandle,
+    abort_channel: NotificationChannel,
+) {
+    let Some(tasks) = tasks else { return };
+    let stop_id = id.clone();
+    let rt = rt.clone();
+    tasks.set_stopper(
+        id,
+        Arc::new(move || {
+            // #470 review (1): signal the SAME token Ctrl-C uses first, then abort only after a
+            // short grace. `Bash` blocks its thread and kills its own process group when it polls
+            // cancellation (bash.rs:2423); aborting the task at once dropped the future before the
+            // shell observed the stop and orphaned the child process.
+            if let Some(token) = &token {
+                token.cancel();
+            }
+            // #942: recorded on the RUN's own slot, before the grace, so both ways a stopped child
+            // can end (its join, or the abort deposit below) report it as the key's. The id-keyed
+            // mark is wiped from under an in-flight report by `resume` (gate221/224).
+            slot.mark_stopped();
+            let slot = Arc::clone(&slot);
+            let tree = tree.clone();
+            let stop_id = stop_id.clone();
+            let tree_disarm = tree_disarm.clone();
+            let abort_handle = abort_handle.clone();
+            let abort_channel = abort_channel.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(ADOPT_ABORT_GRACE).await;
+                // `take` is `None` once the task retired (it landed on its own inside the grace),
+                // so a finished run is never touched.
+                if let Some(handle) = slot.take() {
+                    // #501: the abort drops the task, which would let the tree-row witness close
+                    // the row with #501's interrupted detail; disarm it first so THIS is the
+                    // single, cancelled close.
+                    if let Some(disarm) = &tree_disarm {
+                        disarm.disarm();
+                    }
+                    handle.abort();
+                    // #942 v2 point 2: the abort is where this run's report would otherwise be
+                    // LOST — an aborted future never reaches `Completion::report`, so a child
+                    // stopped while parked in something that does not poll the token (a provider
+                    // request) ended with no report at all. Nothing then reached `reports_inbox`,
+                    // and the hold this key records had nothing left to match on: the whole point
+                    // of stopping the fleet died with the deposit. The text is the sentence the
+                    // join uses for a cancelled child with no answer, and the flags say cancelled
+                    // rather than failed, exactly as that path would have.
+                    jack_provider::debug::log(&format!(
+                        "relay-91 deposit: id={} terminal=true aborted=true",
+                        abort_handle.id
+                    ));
+                    abort_channel.notify(CompletionNotification {
+                        handle: abort_handle.clone(),
+                        report: "background subagent cancelled before it finished".to_string(),
+                        bound_note: None,
+                        brief: None,
+                        is_error: false,
+                        terminal: true,
+                        stopped_by_key: true,
+                    });
+                    // #470: the tree row the dispatcher opened would otherwise stay counted in the
+                    // footer forever. Close it the way the cancelled path does: `ok` with the
+                    // cancelled marker in `detail`.
+                    if let Some(tree) = &tree {
+                        tree.subagent_finished(
+                            &stop_id,
+                            true,
+                            Some(jack_tui::SUBTASK_CANCELLED_DETAIL),
+                        );
+                    }
+                }
+            });
+        }),
+    );
+}
+
+/// Retire a [`StopSlot`] when the spawned task ends, however it ends (#942 v2 point 5).
+///
+/// Without this a finished task leaves its `JoinHandle` parked, and a later `ctrl+k` aborts a handle
+/// whose tree row the join has already closed.
+struct SlotRetire(Arc<StopSlot>);
+
+impl Drop for SlotRetire {
+    fn drop(&mut self) {
+        self.0.retire();
     }
 }
 
@@ -504,6 +631,16 @@ impl BackgroundDispatcher for RuntimeDispatcher {
 /// later cancel would abort (and whose tree row it would close a second time).
 struct StopSlot {
     state: std::sync::Mutex<StopSlotState>,
+    /// Did the operator's ctrl+k end THIS run? (#942)
+    ///
+    /// The id-keyed mark in `workers` cannot answer this at report time: `resume` wipes the whole
+    /// set the moment the operator's next words are read, and the spawn forgets the id outright
+    /// when the pool starts the row again — both happen while a stopped run's report is still in
+    /// flight, so the report asked a mark that was already gone and stamped itself not-stopped. It
+    /// then opened a turn of its own and took the pool's `waiting on` row down with it (gate221,
+    /// gate224). The slot IS one run, so the flag written here at the press and read at the join
+    /// cannot be somebody else's and cannot be cleared from under the report.
+    stopped: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -516,7 +653,21 @@ impl StopSlot {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: std::sync::Mutex::new(StopSlotState::default()),
+            stopped: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// The operator's ctrl+k reached THIS run. Written at the press, before the grace, so the flag
+    /// is set whether the run reports at its join (`Bash` observes the token) or at the abort
+    /// deposit (a provider wait never does).
+    fn mark_stopped(&self) {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Did the key end this run? Read at report time, from the run's own slot.
+    fn was_stopped(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Park `handle` unless the job already retired — a finished task has nothing to stop.
@@ -572,6 +723,10 @@ struct Completion {
     /// #973: the plan journal, so a row this child parked `Paused` is settled when the child
     /// reports. `None` for a dispatcher built without a plan.
     journal: Option<jack_graph::Journal>,
+    /// #942: this run's own stop slot, so the report can say whether the key ended IT. The id-keyed
+    /// mark is wiped by `resume` (the operator's next words) and by the spawn forget (the pool
+    /// starting the row again) — both while a stopped report is still in flight (gate221/224).
+    slot: Arc<StopSlot>,
 }
 
 impl Completion {
@@ -734,6 +889,7 @@ impl Completion {
             bound_note,
             is_error,
             terminal: true,
+            stopped_by_key: self.slot.was_stopped(),
             // #577: the typed result goes to the lead alongside the prose. `None` for a child
             // that never called `Brief`, so every pre-#577 producer's report is unchanged.
             brief: self.brief.clone(),
@@ -7482,10 +7638,32 @@ mod tests {
              it; recorded rows: {:?}",
             tree.rows()
         );
-        assert!(
-            channel.is_empty(),
-            "the aborted helper must not report — its future was dropped mid-park, not joined"
+        // #942 v2 point 2: the aborted helper DOES report, exactly once. An adopted run returns
+        // from the `adopt` arm ABOVE the keyed deposit (`agents.rs`, "a promoted run never reaches
+        // this point"), and the abort drops its future before `Completion::report` — so the abort
+        // deposit is the ONLY thing that can carry its ending into `reports_inbox`, and the hold the
+        // key records needs a report to match. `slot.take()` is `None` once the task retired, so a
+        // run that lands inside the grace is never deposited twice.
+        // The deposit lands from the abort thread just after `handle.abort()`, so wait for it
+        // rather than assuming it beat the uncount above.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while channel.is_empty() && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        let reports = channel.drain();
+        assert_eq!(
+            reports.len(),
+            1,
+            "the aborted adopted helper must leave exactly one report, not none and not two: {:?}",
+            reports.iter().map(|r| &r.report).collect::<Vec<_>>()
         );
+        assert_eq!(
+            reports[0].report, "background subagent cancelled before it finished",
+            "the one report must be the cancelled sentence the join uses, so the lead reads an \
+             ending and not a failure"
+        );
+        assert!(!reports[0].is_error, "a stop is not a failure");
+        assert!(reports[0].terminal, "the deposit is a terminal ending");
         assert_eq!(
             provider.requests().len(),
             1,

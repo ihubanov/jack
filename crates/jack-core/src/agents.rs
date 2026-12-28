@@ -3629,6 +3629,10 @@ impl SpawnedAgents {
                         }
                     };
                     channel.notify(crate::agent::CompletionNotification {
+                        // #1003: the teammate's own id, asked at the report where the mark still
+                        // stands for THIS run — the pool reuses an id as soon as it starts a new
+                        // run under it, so the mark is per-run even though it is stored per-id.
+                        stopped_by_key: jack_graph::workers::stopped_run_held(&handle.id),
                         handle,
                         report: deposited.0,
                         bound_note: None,
@@ -4350,6 +4354,7 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             }
             _ => None,
         };
+        let _has_handoff = handoff.is_some();
         let (child, run) = if let Some((dispatcher, channel)) = handoff {
             let thresholds = self
                 .promote_thresholds
@@ -4516,6 +4521,12 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             Some(token) => token.is_cancelled(),
             None => false,
         };
+        // #942 review: was it the OPERATOR's ctrl+k that ended this child, rather than a finished
+        // work, a spent budget, or Esc? `stopped_run_held` is exactly that question — the key notes
+        // every run it cancels, and the hold is spent only when the report has been delivered, so it
+        // is still held while this report is being built. A report that says "cancelled" reads as a
+        // failure the lead should retry; the operator ended it on purpose, so it must say so.
+        let stopped_by_key = cancelled && jack_graph::workers::stopped_run_held(&agent_id);
         match run {
             Ok(result) => {
                 // #723 (a): a child that spent its read budget and never wrote anything produced no
@@ -4555,7 +4566,12 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 let brief = child.brief();
                 // #441: the append is applied AFTER `ReportFold`, so a long partial report can be
                 // cut without ever cutting the one line that makes it readable as PARTIAL.
-                let content = if cancelled && text.trim().is_empty() {
+                let content = if stopped_by_key && text.trim().is_empty() {
+                    // #942 review: the operator ended this on purpose. "cancelled" reads as a
+                    // failure to retry; this says who ended it, so the lead does not restart the
+                    // work the operator just stopped.
+                    crate::agent::STOPPED_BY_OPERATOR.to_string()
+                } else if cancelled && text.trim().is_empty() {
                     "subagent cancelled before it finished".to_string()
                 } else {
                     // Folded, not forwarded: the lead receives a bounded summary of the child's
@@ -4599,6 +4615,28 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     Some(note) => format!("{note}\n\n{content}"),
                     None => content,
                 };
+                // #942 v2 point 2: a child stopped by the KEY returns its report only as this
+                // tool result, and a tool result cannot open a turn of its own. When the keyed
+                // round's answer is an empty `TodoWrite` the plan is cleared and its row ids
+                // released, so the pool hands the result into a turn that is ALREADY ending: the
+                // hold the key recorded then has no report left to match, and the operator's ^K
+                // wakes nobody. Deposit it on the channel exactly as the abort path
+                // (`subagents.rs`) and the panic path below do, so it reaches `reports_inbox` and
+                // the defer branch folds it under the held id. A promoted run never reaches this
+                // point — the `adopt` arm returns above — so this cannot double-report.
+                if stopped_by_key {
+                    if let Some(channel) = &self.channel {
+                        channel.notify(crate::agent::CompletionNotification {
+                            handle: SpawnHandle::new(agent_id.clone(), spec.description.clone()),
+                            report: content.clone(),
+                            bound_note: None,
+                            brief: brief.clone(),
+                            is_error: false,
+                            terminal: true,
+                            stopped_by_key: true,
+                        });
+                    }
+                }
                 ToolOutput {
                     harness_authored: false,
                     floor_refused: false,
@@ -4607,7 +4645,11 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                     content,
                     blocks: None,
                     transcript: None,
-                    is_error: exhausted,
+                    // #942 review v2: `&& !stopped_by_key`. A run the operator ended is not a
+                    // failure, so it must not be FLAGGED as one either: `is_error` is what the
+                    // pool exhausts on and what a lead branches on, so leaving it set makes a
+                    // careful lead retry exactly the work the operator just stopped.
+                    is_error: exhausted && !stopped_by_key,
                     // #120 F1: the child's own `Edit`/`Write` count as typed data on the spawn
                     // result, so the pool's end-of-subtask verdict reads a count rather than
                     // inferring one from the report's prose (#702).
@@ -4645,6 +4687,9 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 if matches!(err, ProviderError::Panicked(_)) {
                     if let Some(channel) = &self.channel {
                         channel.notify(crate::agent::CompletionNotification {
+                            // #1003: a child that panicked can also be one the key ended, so the
+                            // mark is asked here rather than assumed absent.
+                            stopped_by_key: jack_graph::workers::stopped_run_held(&agent_id),
                             handle: SpawnHandle::new(agent_id.clone(), spec.description.clone()),
                             report: text.clone(),
                             bound_note: None,
@@ -4839,7 +4884,13 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
             // #932 state as the pool gate: a stop in force, and not yet liftable because no newer
             // operator message has been read. Reading one releases it, and so does the plan act
             // (which lifts `stopped_at` outright, making this arm vanish).
-            if jack_graph::workers::pool_is_stopped() && !jack_graph::workers::pool_may_lift_stop()
+            // #942: `in_keyed_round` exempts the round the key ITSELF forced. That round is not the
+            // stopped work continuing — it is the answer to the key, and refusing its dispatch left
+            // it unable to hand anything on (gate959). Rounds that began before the key stay
+            // refused, which is the arm above.
+            if jack_graph::workers::pool_is_stopped()
+                && !jack_graph::workers::pool_may_lift_stop()
+                && !crate::keyed_round::in_keyed_round()
             {
                 jack_provider::debug::log("gate942: agent refused, stop in force");
                 return ToolOutput {
@@ -8300,6 +8351,7 @@ mod tests {
             bound_note: None,
             is_error: false,
             terminal: true,
+            stopped_by_key: false,
             brief: None,
         });
 
@@ -8383,11 +8435,15 @@ mod tests {
                         );
                     }
                     job.channel.notify(CompletionNotification {
-                        handle: job.handle,
+                        handle: job.handle.clone(),
                         report: report.clone(),
                         bound_note: None,
                         is_error,
                         terminal: true,
+                        // #1003: asked at the REPORT, where the mark still stands for this run — a
+                        // new run only forgets it when IT spawns, and the pool reuses the id at
+                        // once, so asking at the spawn would already be too late.
+                        stopped_by_key: jack_graph::workers::stopped_run_held(&job.handle.id),
                         brief: None,
                     });
                     let _ = done.send(report);
@@ -8423,11 +8479,15 @@ mod tests {
                         );
                     }
                     job.channel.notify(CompletionNotification {
-                        handle: job.handle,
+                        handle: job.handle.clone(),
                         report: report.clone(),
                         bound_note: None,
                         is_error,
                         terminal: true,
+                        // #1003: asked at the REPORT, where the mark still stands for this run — a
+                        // new run only forgets it when IT spawns, and the pool reuses the id at
+                        // once, so asking at the spawn would already be too late.
+                        stopped_by_key: jack_graph::workers::stopped_run_held(&job.handle.id),
                         brief: None,
                     });
                     let _ = done.send(report);
@@ -8505,8 +8565,12 @@ mod tests {
     /// #576 (§11.3) — THE acceptance for auto-background: a **foreground** spawn that outlives the
     /// promote budget is handed to the dispatcher where it stands, the lead's turn finishes without
     /// it, and the child's report arrives later through the background-child notification path.
+    // A marker held across the await on purpose: it keeps a neighbour's promoted child out of the
+    // counters this test reads.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_long_foreground_child_is_promoted_and_the_lead_keeps_its_turn() {
+        let _cell = jack_graph::workers::test_serial();
         let gate = Gate::closed();
         let tasks = crate::TaskRegistry::shared();
         let channel = NotificationChannel::new();
@@ -10004,8 +10068,12 @@ mod tests {
     /// silently does nothing, while `hint_text`'s own unit test only ever checks the string. This
     /// witnesses the delivery, and pairs it with a control (`hint: None`) that must stay silent —
     /// without the control, a notice arriving from any other observer call would look like a pass.
+    // A marker held across the await on purpose: the hint race it pins must not see a neighbour's
+    // promotion.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn the_still_running_hint_reaches_the_leads_observer() {
+        let _cell = jack_graph::workers::test_serial();
         // Deterministic budgets: a ZERO `hint` fires at the hand-off seam without a timer at all
         // (`promotion::after` returns immediately for a zero delay and spawns no thread), and a
         // ZERO `promote` suspends the gated child on its first poll. So the hint-then-promotion
@@ -10142,8 +10210,11 @@ mod tests {
     /// shape as the bound note. This drives the whole join: a foreground spawn is promoted, its run
     /// finishes on the dispatcher, and the lead's **next** turn folds that report in, attributed to
     /// the spawn, in one model call.
+    // A marker held across the await on purpose: the fold it drives must stay this test's own.
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn a_promoted_childs_report_reaches_the_lead_on_its_next_turn() {
+        let _cell = jack_graph::workers::test_serial();
         let gate = Gate::closed();
         let tasks = crate::TaskRegistry::shared();
         let channel = NotificationChannel::new();

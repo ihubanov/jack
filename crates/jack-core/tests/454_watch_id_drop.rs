@@ -54,6 +54,7 @@ fn notify_closer(channel: NotificationChannel) -> Arc<dyn Fn(&Watch) + Send + Sy
             bound_note: None,
             is_error: latest.verdict == Verdict::DoneFailure,
             terminal: latest.verdict.is_terminal(),
+            stopped_by_key: false,
             brief: None,
         });
     })

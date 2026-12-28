@@ -454,6 +454,28 @@ pub struct PoolHold {
     /// which cannot see the prompt queue — so the watermark is mirrored here and the tool asks
     /// this cell whether the act is allowed yet.
     read_seq: AtomicU64,
+    /// #942 point 5: the run ids the KEY itself ended — a pooled subtask's, a `run_in_background`
+    /// shell's, a live `Monitor`'s. A completion report whose `handle.id` is here is a report
+    /// nobody is waiting for: the operator ended the run and it is folded into a later turn rather
+    /// than opening a turn of its own.
+    ///
+    /// By ID and not by the stop state, which is what the issue rules: the stop stands for the
+    /// whole time the operator writes nothing, so `is_stopped()` alone would swallow every
+    /// unrelated report — another still-running helper, a monitor event, a finished shell, a peer
+    /// wake, a schedule — for hours. Only the runs this very key ended are held.
+    ///
+    /// RETIRED BY THE END OF THE RUN ([`Self::spend_stopped_run`]): a monitor reports a live window
+    /// per sample, so suppressing every report of a held id for the life of the stop would mute a
+    /// watch that outlives the key — but the id must stay held until its run is OVER, not until its
+    /// first report, or the terminal report (the result) is lost behind the progress window.
+    ended: std::sync::Mutex<Vec<String>>,
+    /// #942: bumped by every ctrl+k, never reset. An answer reads it when its request goes out and
+    /// compares before each call, so a key landing mid-answer ends THAT ANSWER'S ROUND — nothing
+    /// further of what was already in flight runs. The turn itself does not end: the next request
+    /// goes out carrying the stop line, and the calls of that one run normally. A counter rather
+    /// than a flag, because the stop outlives the answer — `is_stopped()` stays true for hours
+    /// while the operator writes nothing, and a flag would also stop every answer that came after.
+    answer_stop: AtomicU64,
 }
 
 impl PoolHold {
@@ -465,7 +487,80 @@ impl PoolHold {
     /// ctrl+k: stop every pool, and record where in the operator's stream the stop landed.
     /// `at_seq` is the sequence of the most recent operator prompt (see [`Self::stopped_at`]).
     pub fn stop(&self, at_seq: u64) {
+        // #942 review M2: the second press ADDS, it clears nothing. `ended` is written a task later
+        // in the reactor (`stop_running_agents`), not here, so a clear at this point would wipe the
+        // first press's ids — or the ones it was about to note — and un-lodge runs the operator
+        // meant to end, whose reports would then open turns again. Pressing twice because the first
+        // seemed not to work is the normal human thing to do. An id is retired only by the end of
+        // its run ([`Self::spend_stopped_run`]), a new session, or `'go on'` ([`Self::resume`]).
         self.stopped_at.store(at_seq, Ordering::SeqCst);
+        // #942: and end the answer this key lands in. Bumped LAST, after the mark and the set are
+        // in place, so a loop that reads the new number and stops can never see a half-made stop.
+        self.answer_stop.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// #942: the answer-stop counter, read at the start of a round. Hand this value back to
+    /// [`Self::answer_was_stopped`] before each call of that round.
+    #[must_use]
+    pub fn answer_stop_generation(&self) -> u64 {
+        self.answer_stop.load(Ordering::SeqCst)
+    }
+
+    /// #942: was the answer that started at `seen` ended by a ctrl+k since? `true` means nothing
+    /// further of it may run: the rest of its calls are answered `stopped by the operator` and the
+    /// turn ends so the operator's queued message is read at once.
+    #[must_use]
+    pub fn answer_was_stopped(&self, seen: u64) -> bool {
+        self.answer_stop.load(Ordering::SeqCst) != seen
+    }
+
+    /// #942 point 5: record one run id the key ENDED, so its completion report does not open a turn.
+    /// Called for every id ctrl+k cancels while it holds the set it is building.
+    pub fn note_stopped_run(&self, id: &str) {
+        if let Ok(mut ended) = self.ended.lock() {
+            if !ended.iter().any(|held| held == id) {
+                ended.push(id.to_owned());
+            }
+        }
+    }
+
+    /// Drop this id's mark outright, because a NEW run is beginning under it.
+    ///
+    /// The mark names a run, not an id, and an id is reused: the pool starts `todo-3` again after
+    /// the operator's next message. Without this the mark sat on the id for ever and the new run's
+    /// report was taken for the stopped one's and held — the row stayed silent while it worked
+    /// (#942, gate966/971/974). Called at the spawn, before the child begins.
+    pub fn forget_stopped_run(&self, id: &str) {
+        let Ok(mut ended) = self.ended.lock() else {
+            return;
+        };
+        if let Some(at) = ended.iter().position(|held| held == id) {
+            ended.remove(at);
+        }
+    }
+
+    /// #942 review H1: retire this id — its RUN IS OVER, so this was its last report. Asking and
+    /// spending are two things: [`Self::stopped_run_held`] is the question, this is the spend, and
+    /// only a report that closes the run may spend. Spending on the FIRST report of an id dropped
+    /// every later one — a watch reports a progress window and then its exit under one id, in one
+    /// batch, so the terminal report, the result itself, was the one lost.
+    pub fn spend_stopped_run(&self, id: &str) {
+        let Ok(mut ended) = self.ended.lock() else {
+            return;
+        };
+        if let Some(at) = ended.iter().position(|held| held == id) {
+            ended.remove(at);
+        }
+    }
+
+    /// Whether this id is held, WITHOUT spending it (#942 point 5). For a reader that has to decide
+    /// before it commits.
+    #[must_use]
+    pub fn stopped_run_held(&self, id: &str) -> bool {
+        self.ended
+            .lock()
+            .map(|ended| ended.iter().any(|held| held == id))
+            .unwrap_or(false)
     }
 
     /// Lift the stop, so a pool may dispatch again (#932). Called from the lead's OWN PLAN ACT —
@@ -474,6 +569,12 @@ impl PoolHold {
     /// message, so starting a row there is the reported bug; at the seam the message is merely
     /// READ, and the operator's wish was "do X instead", which the old rows do not answer.
     pub fn resume(&self) {
+        // #942 point 5: the stop is OVER, so the set goes with it. A report still in flight from a
+        // run the key ended arrives while nothing is held and opens its turn — which is right: the
+        // operator has since said something, so the lead is awake anyway.
+        if let Ok(mut ended) = self.ended.lock() {
+            ended.clear();
+        }
         self.stopped_at.store(0, Ordering::SeqCst);
     }
 
@@ -496,6 +597,16 @@ impl PoolHold {
         self.read_seq.store(0, Ordering::SeqCst);
     }
 
+    /// Forget the answer-stop counter (#942). `resume` lifts the stop but leaves the counter
+    /// standing, which is right in production (it is only ever compared for a CHANGE) and wrong for
+    /// a caller reusing this cell across unrelated work: a test that takes `seen` and then lets a
+    /// neighbour press sees a change that neighbour caused, and answers every call `stopped by the
+    /// operator`. Callers must reset it under the SAME lock the presser takes, or the press can
+    /// still land between the reset and the read.
+    pub fn forget_answers(&self) {
+        self.answer_stop.store(0, Ordering::SeqCst);
+    }
+
     /// #932: has the lead read an operator message issued AFTER the stop? This is the FIRST of the
     /// two conditions a plan act must meet to lift the stop; the act is the second. A plan written
     /// before the read is a plan for text still sitting in the queue.
@@ -507,6 +618,10 @@ impl PoolHold {
     /// The empty `TodoWrite`: retire the running passes. The stop MARK is left in place, so a model
     /// that clears and re-sends its own list still does not restart a pool the operator stopped.
     pub fn clear(&self) {
+        // #942 review v2: `ended` is NOT cleared here. A keyed answer that clears the plan
+        // (`TodoWrite` with `[]` reaches this through `todo.rs`) would otherwise drop every id the
+        // key just noted, and the stopped fleet's reports would open turns again — exactly what
+        // point 5 exists to stop. Ids leave only at the end of their own run and at `resume`.
         self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -542,6 +657,8 @@ static PROCESS_HOLD: PoolHold = PoolHold {
     stopped_at: AtomicU64::new(0),
     generation: AtomicU64::new(0),
     read_seq: AtomicU64::new(0),
+    ended: std::sync::Mutex::new(Vec::new()),
+    answer_stop: AtomicU64::new(0),
 };
 
 /// The process hold, for a caller arming a pool with it.
@@ -634,6 +751,21 @@ pub fn stop_pool(at_seq: u64) {
     PROCESS_HOLD.stop(at_seq);
 }
 
+/// #942: the answer-stop counter as an answer's round started. Read it once per round, then ask
+/// [`answer_was_stopped`] before every call in it.
+#[must_use]
+pub fn answer_stop_generation() -> u64 {
+    PROCESS_HOLD.answer_stop_generation()
+}
+
+/// #942: did a ctrl+k land since `seen`? `true` means the answer that started at `seen` is over:
+/// its remaining calls are answered `stopped by the operator`, and the next request then goes out
+/// at once carrying the stop line, so the key is ANSWERED in the same turn rather than ending it.
+#[must_use]
+pub fn answer_was_stopped(seen: u64) -> bool {
+    PROCESS_HOLD.answer_was_stopped(seen)
+}
+
 /// Lift an operator stop, so a pool may dispatch again.
 ///
 /// #932: called from the DISPATCH seam only, and only once the lead has READ an operator message
@@ -654,6 +786,35 @@ pub fn forget_pool_reads() {
     PROCESS_HOLD.forget_reads();
 }
 
+/// #942: forget the answer-stop counter. A test that takes `seen` and then awaits a model call is
+/// otherwise answered by a neighbour's ctrl+k in the same process, and reports an `Aborted` result
+/// no key in that test ever pressed. Reset under the same lock the pressing tests hold.
+pub fn forget_pool_answers() {
+    PROCESS_HOLD.forget_answers();
+}
+
+/// #932/#942: the ONE lock every test that moves the process-wide [`PROCESS_HOLD`] takes.
+///
+/// Lives here rather than in a test module because the rows are spread over `agent.rs` and
+/// `agents.rs`; a `static` in either would serialise only its own file. Taking it first lifts the
+/// stop and clears the two leaky counters (`resume_pool` clears the stop, but neither the read
+/// watermark nor the answer counter ever fall) — a leak which made an unrelated row report reads
+/// refused at 29 of 40 and `Aborted` turns no key in it pressed.
+///
+/// This is a stand-in for the real fix: the counter and the held ids belong to the SESSION, not the
+/// process, so two sessions in one process (a print-mode host, an embedded agent) stop each other.
+pub fn test_serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let guard = SERIAL
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    resume_pool();
+    forget_pool_reads();
+    forget_pool_answers();
+    guard
+}
+
 /// #932: may a plan act lift the stop? True only when a stop is in force AND the lead has read an
 /// operator message issued after the mark. The plan writers (`TodoWrite`, the planner split) ask
 /// this before lifting, so a plan for an unread message lifts nothing.
@@ -665,6 +826,29 @@ pub fn pool_may_lift_stop() -> bool {
 /// #924 (5): the empty `TodoWrite` — retire the running passes, leaving any stop in force.
 pub fn clear_pool() {
     PROCESS_HOLD.clear();
+}
+
+/// #942 point 5: record a run id the operator's ctrl+k ENDED, so its report opens no turn.
+pub fn note_stopped_run(id: &str) {
+    PROCESS_HOLD.note_stopped_run(id);
+}
+
+/// #942 review H1: retire this id — its RUN IS OVER, so the report just delivered was its last.
+/// Only a report that closes the run may spend; asking is [`stopped_run_held`].
+pub fn spend_stopped_run(id: &str) {
+    PROCESS_HOLD.spend_stopped_run(id);
+}
+
+/// #942: drop an id's mark because a NEW run is beginning under it. The mark names a RUN, not an
+/// id, and the pool starts a stopped row's id again after the operator's next request — without
+/// this the mark outlived its run and the new one's report was held. Called at the spawn.
+pub fn forget_stopped_run(id: &str) {
+    PROCESS_HOLD.forget_stopped_run(id);
+}
+
+/// #942 point 5: is this run held, WITHOUT spending it? For a decision taken before the commit.
+pub fn stopped_run_held(id: &str) -> bool {
+    PROCESS_HOLD.stopped_run_held(id)
 }
 
 /// Whether an operator stop is in force. For the dispatch gate and for a test.
@@ -1528,6 +1712,32 @@ mod tests {
     /// bump rather than as a parked worker waking up — and the row also pins that a clear is not a
     /// resume: the mark survives it, so the next round, taken while the stop is still in force,
     /// still hands out nothing, while the rows stay claimable by the plan after that.
+    ///
+    /// The mark is bound to the RUN, not to the id: a NEW run under the same id starts unheld.
+    ///
+    /// The pool starts `todo-3` again after the operator's next request. With the mark left on the
+    /// id, that fresh run's report matched a stop that had already been folded and was held — the
+    /// row went silent while it worked (#942, gate966/971/974).
+    #[test]
+    fn a_new_run_under_the_same_id_is_not_held() {
+        let hold = PoolHold::new();
+        hold.note_stopped_run("todo-3");
+        assert!(hold.stopped_run_held("todo-3"), "the stopped run is held");
+
+        // The spawn of the NEXT run under that id forgets it.
+        hold.forget_stopped_run("todo-3");
+        assert!(
+            !hold.stopped_run_held("todo-3"),
+            "a new run under a reused id must not be taken for the stopped one"
+        );
+
+        // And the stop itself is untouched: only the id's mark goes.
+        hold.stop(7);
+        assert!(hold.is_stopped() && hold.stopped_at() == 7);
+        hold.forget_stopped_run("todo-3");
+        assert!(hold.is_stopped(), "forgetting an id does not lift the stop");
+    }
+
     #[test]
     fn a_clear_retires_the_running_pass_without_lifting_the_stop() {
         let dir = scratch("cleared");
