@@ -11132,6 +11132,36 @@ impl Agent {
                     // `call_started` above because that one exists only when the debug sink is
                     // installed, and the arm may not be a function of a log flag.
                     let stall_call_started = Instant::now();
+                    // #1050: the call's START, before it is dispatched. Until this existed a call
+                    // was logged only once it was DONE, so a round that stood still could not say
+                    // in which call: 1 run in 20 stopped for 248 s right after a `TodoWrite` end
+                    // line, and the log then held no tool call at all and no next request — the
+                    // hung call was invisible precisely because it had not returned. The row is the
+                    // same shortened, redacted input as the end line, from the same helper, so the
+                    // two halves of one call read alike.
+                    //
+                    // The `tool-wait` row beside it names a call that blocks by design — on a
+                    // person or on a background thing — so a long stand-still there is not mistaken
+                    // for a hang.
+                    //
+                    // It is `tool-wait` and NOT `tool-call` on purpose: `tool-call name=` is what
+                    // every reader in the repo greps for a FINISHED call (an `outcome=` and a
+                    // `duration_ms=` behind it), so a `tool-call … waiting for` row would be counted
+                    // as a call that finished with no outcome. Its own prefix keeps the class of
+                    // row self-evident.
+                    if let Some(_started) = call_started {
+                        let input_fields = log_input_field(&name, &input);
+                        jack_provider::debug::log(&format!(
+                            "tool-start name={name} call_id={id} agent={}{input_fields}",
+                            self.config.agent_id.as_deref().unwrap_or("main"),
+                        ));
+                        if let Some(waits) = waiting_on(&name) {
+                            jack_provider::debug::log(&format!(
+                                "tool-wait name={name} call_id={id} agent={} for={waits}",
+                                self.config.agent_id.as_deref().unwrap_or("main"),
+                            ));
+                        }
+                    }
                     // #1019: a call the classifier cannot name is LOOKED at, not guessed about. The
                     // workspace picture is taken here, before anything runs, and only for an
                     // `Unknown` call whose work is the project's own code (see [`disk_root_for`]) —
@@ -23716,8 +23746,36 @@ fn log_input_field(name: &str, input: &Value) -> String {
     fields
 }
 
-/// One ` key=<value>` field for an input STRING, redacted, or `""` when the input carries none.
+/// #1050: what a call of this NAME blocks on by design, or `None` when it blocks on nothing.
 ///
+/// The point is not completeness — it is that a stand-still in these calls is expected and a
+/// stand-still in any OTHER call is the thing #1050 is hunting. So the list is drawn from the
+/// tools whose wait has a named ending:
+///
+/// - `AskUserQuestion`, `ExitPlanMode` — a PERSON: the wait ends on the operator's answer.
+/// - `EnterPlanMode` — ends on the next reply, which is the plan.
+/// - `TaskOutput`, `WatchOutput` — a background thing: ends when the log/condition lands or the
+///   watch's own budget expires.
+/// - `Agent` — a child: ends when the child reports or is stopped.
+///
+/// Deliberately NOT here: `Bash`/`Monitor` (they run a command with its own timeout), `SendMessage`
+/// and the plan/graph tools (they return without waiting on anyone). `TodoWrite` in particular is
+/// the row the #1050 incident ended on, and it is the fastest call there is — a stand-still behind
+/// it is exactly the shape being hunted, so it must stay off this list.
+#[must_use]
+fn waiting_on(name: &str) -> Option<&'static str> {
+    match name {
+        "AskUserQuestion" => Some("a person's answer"),
+        "ExitPlanMode" => Some("a person's approval"),
+        "EnterPlanMode" => Some("the next reply"),
+        "TaskOutput" => Some("a background task"),
+        "WatchOutput" => Some("a watched condition"),
+        "Agent" => Some("a child's report"),
+        _ => None,
+    }
+}
+
+/// One ` key=<value>` field for an input STRING, redacted, or `""` when the input carries none.
 /// An absent key and an empty string both yield no field: neither names anything, and a bare
 /// `path=` would read as a real (empty) path rather than as "the caller sent none".
 fn log_text_field(key: &str, value: Option<&Value>) -> String {
