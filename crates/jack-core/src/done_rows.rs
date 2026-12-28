@@ -337,6 +337,11 @@ fn spill(dir: &Path, id: &str, report: &str) -> Option<PathBuf> {
     let mut file = jack_config::open_private_truncate(&path).ok()?;
     use std::io::Write as _;
     file.write_all(report.as_bytes()).ok()?;
+    // #981: the hand-out. The caller prints this path to the lead in place of the cut report, so it
+    // joins the session's handed-out set and the lead's `Read` opens it with the gate closed — the
+    // journal sits outside every workspace. Recorded after the write, so a path that is not on disk
+    // is never admitted.
+    jack_tools::record_handed_out(&jack_tools::session_handed_out(), &path);
     Some(path)
 }
 

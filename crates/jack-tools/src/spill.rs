@@ -86,6 +86,11 @@ fn spill_to(dir: &Path, name: &str, tool: &str, text: &str) -> Option<String> {
     let path = dir.join(format!("{}.log", safe_stem(name)));
     let mut file = jack_config::open_private_truncate(&path).ok()?;
     file.write_all(text.as_bytes()).ok()?;
+    // #981: this is the hand-out. The marker below is about to name `path` to the model, so the
+    // path joins the session's handed-out set and the `Read` that follows it is admitted with the
+    // gate closed. Recorded only AFTER the write succeeded: a path that is not on disk is not
+    // something the model can be sent to.
+    crate::ledger::record_handed_out(&crate::ledger::session_handed_out(), &path);
     let preview = prefix_bytes(text, SPILL_PREVIEW_BYTES);
     Some(format!(
         "[{tool} output truncated: {} bytes captured, showing the first {}. The full output is \

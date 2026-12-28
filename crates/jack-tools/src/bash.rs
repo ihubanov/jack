@@ -2449,6 +2449,10 @@ fn spawn_background(
     if let Some(note) = sandbox_note {
         content = format!("{note}\n{content}");
     }
+    // #981: the hand-out. The line above names the log to the model, so the log joins the session's
+    // handed-out set and `Read` opens it with the gate closed. Recorded here, after the create
+    // succeeded, so a path that is not on disk is never admitted.
+    crate::ledger::record_handed_out(&crate::ledger::session_handed_out(), &output_path);
     Outcome::Ok {
         content,
         data: Some(json!({
