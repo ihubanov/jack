@@ -11785,8 +11785,8 @@ mod parked_marker_on_resume_977 {
             parked_marker_for(&graph, "todo-a").is_some(),
             "the fixture must start parked"
         );
-        let before =
-            jack_core::done_rows::render(&graph, &["todo-a".to_string()], None).expect("a block");
+        let before = jack_core::done_rows::render(&graph, &["todo-a".to_string()], None, None)
+            .expect("a block");
         assert!(
             before.contains("[running in the background] todo-a"),
             "the fixture must start out reading as running: {before}"
@@ -11810,8 +11810,8 @@ mod parked_marker_on_resume_977 {
             Some(NodeState::Paused),
             "the row must stay paused, which is what has to be decided"
         );
-        let text =
-            jack_core::done_rows::render(&after, &["todo-a".to_string()], None).expect("a block");
+        let text = jack_core::done_rows::render(&after, &["todo-a".to_string()], None, None)
+            .expect("a block");
         assert!(
             !text.contains("running in the background"),
             "a departed child must not be reported as running: {text}"

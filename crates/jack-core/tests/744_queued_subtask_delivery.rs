@@ -462,8 +462,15 @@ async fn a_run_that_ends_mid_round_still_accounts_for_the_round_and_clears_the_w
     const SUBTASK_HOLD: Duration = Duration::from_millis(700);
 
     let dir = scratch("account");
+    // Three scripts for one ending, for the same reason as the join row below: the run reaches its
+    // `EndTurn` exit while the round is still in flight, that exit folds the round (#1007) and spends
+    // a further model call before it may return. Without the third the stub runs dry and the run ends
+    // on a transport failure instead of on a reply, which is what this asserts.
     let provider = SharedStub::new(
-        StubProvider::new(Quirks::VANILLA).with_script(text_turn("the gate rejects stale locks")),
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("the gate rejects stale locks"))
+            .with_script(text_turn("both notes say the same"))
+            .with_script(text_turn("that is what the notes say")),
     );
 
     let queue = PromptQueue::new();
@@ -568,8 +575,16 @@ async fn a_run_that_ends_mid_round_joins_the_thread_and_claims_no_further_row() 
     const SUBTASK_HOLD: Duration = Duration::from_millis(350);
 
     let dir = scratch("join");
+    // THREE scripts for one ending: the third row here is left open when the lead's reply arrives, so
+    // the `EndTurn` exit (#1007) folds a round over it and spends a further model call before the run
+    // may really end. Two would be the fold's continuation and its answer; the third is slack, so a
+    // missing script cannot be mistaken for the count under test (a stub that runs dry ends the run
+    // on a transport failure, not on a reply).
     let provider = SharedStub::new(
-        StubProvider::new(Quirks::VANILLA).with_script(text_turn("the gate rejects stale locks")),
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(text_turn("the gate rejects stale locks"))
+            .with_script(text_turn("the third gate note says the same"))
+            .with_script(text_turn("that is what the notes say")),
     );
 
     let queue = PromptQueue::new();
@@ -660,9 +675,15 @@ async fn a_run_that_ends_mid_round_joins_the_thread_and_claims_no_further_row() 
         "#744 finding 2: a cancelled round must claim no further row — {after} subtask(s) were \
          claimed and executed after the run returned (total executions={execs}, rows=3, width=2)"
     );
+    // THREE is now right, and only three: the round the run yielded on claims s0 and s1, the run
+    // reaches its `EndTurn` exit, and that exit's own round claims s2 — before the return, which is
+    // the point of #1007. The `after` assert above still says nothing is claimed once it returned, so
+    // the bound is "each of the three rows at most once, none of them late"; a fourth execution would
+    // be a row run twice.
     assert!(
-        (1..=2).contains(&execs),
-        "only the rows claimed before the run ended may have run, got {execs} executions"
+        (1..=3).contains(&execs),
+        "only the rows of the plan may run, and only before the run ends; got {execs} executions \
+         over its 3 rows"
     );
 
     witness(&format!(
