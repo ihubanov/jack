@@ -2295,6 +2295,9 @@ mod tests {
     /// so the tool verb does not flicker; clearing it restores the turn's own verb.
     #[test]
     fn a_running_tool_call_renames_the_verb_and_keeps_it_stable() {
+        // The spinner style is process-global and a neighbour row sets it: two redraws only match while
+        // nobody switches it in between.
+        let _env = spinner_env_guard();
         let metrics = TurnMetrics {
             elapsed_ms: 3_036_000, // the issue's `50m36s`
             last_token_at_ms: Some(0),
