@@ -91,6 +91,26 @@ use crate::{Outcome, Tool, ToolContext};
 /// once for a normal command; it never arrives when a grandchild inherited the pipe (`cmd &`), and
 /// that case must not block the call (or the exit that joins its worker) without a bound.
 const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
+/// #1038: the TAIL of [`PIPE_DRAIN_GRACE`] that decides "still printing". Bytes arriving early in
+/// the window and then stopping are NOT a printer: an ordinary command's last chunk lands in the
+/// drain's first milliseconds and its capture is whole, and `seq 1 200000; sleep 100 &` does the
+/// same with a holder left behind. Only arrivals in this last stretch count.
+const DRAIN_LATE_TAIL: Duration = Duration::from_millis(100);
+/// #1037: how many further chunks one arriving chunk may pull from an already-queued burst before
+/// the loop looks at the clock again. A burst of 8 KiB reads is finished by this; a producer that
+/// never pauses is not chased past it.
+const DRAIN_BURST_CHUNKS: usize = 64;
+/// #1037: once the drain deadline is reached, the most chunks and bytes taken in one last sweep of
+/// what is queued at that moment. This is the bound that lets a call end against a grandchild that
+/// prints without pause; what the bound leaves behind is in the group-kill path's own words.
+const DRAIN_FINAL_CHUNKS: usize = 64;
+/// #1037: see [`DRAIN_FINAL_CHUNKS`] — the byte side of the same bound.
+const DRAIN_MAX_BYTES: usize = 512 * 1024;
+/// #1037: the most chunks the WAIT loop takes from each pipe per turn. The loop's own housekeeping
+/// (the wall clock, the observer's cadence, the caller's cancel) is read only after it, so an
+/// endless printer must not keep it from any of them. Nothing is lost — the drain threads keep
+/// filling the channels and the next turn takes the rest.
+const WAIT_LOOP_CHUNKS: usize = 64;
 /// #396: how long the drain waits for the buffered bytes AFTER the process group has been
 /// SIGKILLed. Only reached when a descendant held the pipe open.
 const PIPE_DRAIN_AFTER_KILL: Duration = Duration::from_millis(500);
@@ -2148,6 +2168,10 @@ fn next_shell_id() -> String {
 const BACKGROUND_TAIL_LINES: usize = 120;
 /// #431: byte cap on that tail, so one enormous line cannot bloat the fold.
 const BACKGROUND_TAIL_BYTES: usize = 8 * 1024;
+/// #1037: how much of the head AND of the tail "Output so far" shows. Both ends, because the note
+/// is read while the command runs: the head says how it started, the tail says where it has got to,
+/// and the log it names carries the rest.
+const SO_FAR_BYTES: usize = 4 * 1024;
 
 /// #916: hand a STILL-RUNNING foreground shell to the background supervisor.
 ///
@@ -2173,13 +2197,24 @@ const BACKGROUND_TAIL_BYTES: usize = 8 * 1024;
 /// `cfg(unix)`: adoption reaps a process GROUP and the completion carries a signal number, neither
 /// of which exists on Windows — and the single call site is already inside a `cfg(unix)` block, so
 /// without this attribute the whole function would be dead code there.
-/// What a failed adoption hands back: the child, both drains, and the error. Named because clippy
+/// #1038: one pipe on its way into a handover: the receiver, and the bytes the call has already
+/// collected from it. They travel together because the collected head must reach the log BEFORE the
+/// reaper's own drain starts on the receiver, or the history the model was just shown is written a
+/// second time. Passing them as two structs rather than four values keeps the argument list within
+/// clippy's limit without an `allow`.
+#[cfg(unix)]
+struct AdoptStream {
+    rx: mpsc::Receiver<Vec<u8>>,
+    head: Vec<u8>,
+}
+
+/// What a failed adoption hands back: the child, both streams, and the error. Named because clippy
 /// reads the four-tuple inline as `type_complexity`.
 #[cfg(unix)]
 type AdoptHandback = (
     std::process::Child,
-    mpsc::Receiver<Vec<u8>>,
-    mpsc::Receiver<Vec<u8>>,
+    AdoptStream,
+    AdoptStream,
     std::io::Error,
 );
 
@@ -2189,16 +2224,17 @@ fn adopt_running(
     shells: &std::sync::Arc<dyn crate::BackgroundShells>,
     command: &str,
     description: &str,
-    out_rx: mpsc::Receiver<Vec<u8>>,
-    err_rx: mpsc::Receiver<Vec<u8>>,
+    out: AdoptStream,
+    err: AdoptStream,
     mut child: std::process::Child,
 ) -> Result<crate::ShellJob, AdoptHandback> {
     // Every fallible step hands the caller's pieces back, so it can take the deadline path instead.
+    // The bound is `io` rather than `err`, which is already the stderr stream.
     macro_rules! step {
         ($fallible:expr) => {
             match $fallible {
                 Ok(value) => value,
-                Err(err) => return Err((child, out_rx, err_rx, err)),
+                Err(io) => return Err((child, out, err, io)),
             }
         };
     }
@@ -2212,7 +2248,8 @@ fn adopt_running(
             .join(format!("shell-{group}-detached.log")),
         process_group: Some(group),
     };
-    let file = step!(std::fs::File::create(&job.output_path));
+    // #1037: opened before the reaper starts on it, because the call writes the head in first.
+    let mut file = step!(std::fs::File::create(&job.output_path));
     // Registered BEFORE the reaper starts, so a completion can never arrive for an untracked job.
     shells.started(&job);
     // #1015: the hand-out, at the one place BOTH promotions pass (the wait budget and the operator
@@ -2221,6 +2258,13 @@ fn adopt_running(
     // the sentence sends it to. Recorded after the create, so a path that is not on disk is never
     // admitted. `spawn_background` does the same for the `run_in_background` form.
     crate::ledger::record_handed_out(&crate::ledger::session_handed_out(), &job.output_path);
+
+    // #1037: what the call already collected goes into the log FIRST, out before err, so the
+    // history the model was shown a moment ago is in the very file it is now sent to read. Nothing
+    // lands twice: the call handed the receivers over, so the reaper's drains start after these.
+    let _ = file.write_all(&out.head);
+    let _ = file.write_all(&err.head);
+    let _ = file.flush();
 
     let started_at = Instant::now();
     let (id, output_path) = (job.id.clone(), job.output_path.clone());
@@ -2233,7 +2277,7 @@ fn adopt_running(
         // failure. The chunks are written through CLONES of the capture file, so the original
         // handle stays open here and keeps the file alive for the tail read below.
         let mut sinks = Vec::new();
-        for (rx, sink) in [(out_rx, file.try_clone()), (err_rx, file.try_clone())] {
+        for (rx, sink) in [(out.rx, file.try_clone()), (err.rx, file.try_clone())] {
             let Ok(mut sink) = sink else { continue };
             sinks.push(std::thread::spawn(move || {
                 while let Ok(chunk) = rx.recv() {
@@ -2277,6 +2321,120 @@ fn adopt_running(
         });
     });
     Ok(job)
+}
+
+/// #1038: whether ONE pipe was still printing — the decision the note hangs on, for one pipe.
+///
+/// Pure, and deliberately so: three booleans with no pipe in it, so a test can drive the cases
+/// apart from a live command. The rule:
+///
+/// * a pipe that has ENDED cannot be printing: an ordinary command's whole capture arrives that
+///   way, and a note there would send the model to run the same command twice;
+/// * a pipe the drain has not ended is not by itself printing either — `sleep 100 & echo started`
+///   and a quiet `sleep 100` that times out both leave one open with nothing coming out, and main
+///   answers both without a note;
+/// * a drain that hit its BOUND (`cut`) is a printer it could not keep up with, so that alone is
+///   enough;
+/// * otherwise it is printing only if bytes came in the window's TAIL (`late`). Early bytes are the
+///   last output of a command that has finished — `seq 1 200000`, or any fast loud one — which the
+///   drain threads merely happen to read after the shell ended.
+fn pipe_still_printing(ended: bool, cut: bool, late: bool) -> bool {
+    !ended && (cut || late)
+}
+
+/// #1037: collect one pipe's chunks into `into` until it ends, draining what waits behind each
+/// one, and never past `deadline`. The first element of the answer is `true` when the pipe ENDED
+/// (its drain thread dropped the sender); `false` means the time ran out with the pipe still open.
+///
+/// The chunks are not dropped on the way out — the older drain of a single burst did lose the call's
+/// own output on a loud command. Each chunk is followed by everything already queued, so the bytes
+/// are gathered as fast as they arrive and the result stays whole.
+/// It is also BOUNDED: leaving at `deadline` is not enough on its own, because a producer as fast
+/// as we are would keep an inner `while let Ok` going and the call would never leave at all — the
+/// `some-server & echo started` case, where the shell is over, a grandchild holds the pipe and
+/// prints without pause. So the burst behind each chunk is capped, and once the deadline is reached
+/// only what is queued at that moment is taken, under a cap of its own.
+/// Left with the pipe still open, the caller takes the group down as it does for any descendant
+/// still holding it. The second element says the final BOUND is what stopped us, so the caller can
+/// say so in the result rather than let a cut capture read as if the command had ended there. The
+/// third says the last chunk came in the window's TAIL ([`DRAIN_LATE_TAIL`]) — see
+/// [`capture_is_partial`] for why early bytes are not enough.
+fn roll_up(
+    rx: Option<&mpsc::Receiver<Vec<u8>>>,
+    into: &mut Vec<u8>,
+    deadline: Instant,
+) -> (bool, bool, bool) {
+    let Some(rx) = rx else {
+        // Taken by a #916 handover: the call reads the capture file instead, and this drain is the
+        // reaper's. It counts as ended so nothing is signalled.
+        return (true, false, false);
+    };
+    // When the last chunk landed, measured HERE where the chunks are seen, so the caller never has
+    // to sample a counter at a moment of its own choosing.
+    let mut last_chunk_at: Option<Instant> = None;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(left) {
+            Ok(chunk) => {
+                into.extend_from_slice(&chunk);
+                last_chunk_at = Some(Instant::now());
+            }
+            // A dropped sender is the drain thread ENDING, the same as EOF — only a timeout
+            // means the pipe is still open.
+            Err(mpsc::RecvTimeoutError::Disconnected) => return (true, false, false),
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+        }
+        // What waits behind the chunk, but only so much of it: a stream that never pauses must not
+        // hold this loop past its deadline.
+        for _ in 0..DRAIN_BURST_CHUNKS {
+            match rx.try_recv() {
+                Ok(more) => {
+                    into.extend_from_slice(&more);
+                    last_chunk_at = Some(Instant::now());
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return (true, false, false),
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+    }
+    // The deadline is here (or was when we arrived). Take what is queued at THIS moment, once and
+    // under a cap, then leave: enough to finish the burst in hand, never enough to chase a producer
+    // that is as fast as we are. The cap is relative to what this call already holds, so a large
+    // capture gathered inside the phase is not mistaken for a full one.
+    let cap = into.len() + DRAIN_MAX_BYTES;
+    let mut late = false;
+    let mut took_at_bound = false;
+    let mut capped = false;
+    for _ in 0..DRAIN_FINAL_CHUNKS {
+        if into.len() >= cap {
+            capped = true;
+            break;
+        }
+        match rx.try_recv() {
+            Ok(more) => {
+                into.extend_from_slice(&more);
+                late = true;
+                took_at_bound = true;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return (true, false, false),
+            Err(mpsc::TryRecvError::Empty) => break,
+        }
+    }
+    // #1038: `cut` must mean THE BOUND TRUNCATED SOMETHING, not merely "we reached the deadline" —
+    // reaching it is true for a quiet holder and for a printer alike, which made the flag useless as
+    // evidence. It is set only if the sweep had to stop at its cap or took bytes off a queue that was
+    // still filling; a pipe that was quiet throughout leaves it false.
+    let cut = capped || took_at_bound;
+    // Taken in the final sweep is late by construction; a chunk from the timed phase counts only if
+    // it came in the window's tail. That is the difference the note turns on: early bytes are an
+    // ordinary command's last output, late bytes are a printer that is still going.
+    if let Some(at) = last_chunk_at {
+        late |= deadline.saturating_duration_since(at) <= DRAIN_LATE_TAIL;
+    }
+    (false, cut, late)
 }
 
 /// #431: start a command as a detached job and return at once, with the job's id and output path.
@@ -2598,6 +2756,46 @@ fn read_tail(path: &Path) -> String {
     fold_repeats(&lines[skip..])
 }
 
+/// #1037: the head and the tail of what a promoted command has printed, for "Output so far:".
+/// Bounded at both ends so a command that has already said megabytes still fits in the result; the
+/// log named in the same sentence carries all of it.
+///
+/// Up to TWICE the bound is shown WHOLE: between one and two bounds the head and the tail would
+/// otherwise overlap and the middle would stand twice. Past that the two ends are cut, each pulled
+/// in to a character boundary so a multi-byte character is never split into replacement marks.
+fn so_far(out: &[u8], err: &[u8]) -> String {
+    fn bounded(bytes: &[u8]) -> String {
+        if bytes.len() <= SO_FAR_BYTES * 2 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut head_end = SO_FAR_BYTES;
+        while head_end > 0 && is_utf8_continuation(bytes[head_end]) {
+            head_end -= 1;
+        }
+        let mut tail_start = bytes.len() - SO_FAR_BYTES;
+        while tail_start < bytes.len() && is_utf8_continuation(bytes[tail_start]) {
+            tail_start += 1;
+        }
+        let head = String::from_utf8_lossy(&bytes[..head_end]);
+        let tail = String::from_utf8_lossy(&bytes[tail_start..]);
+        format!("{head}\n…\n{tail}")
+    }
+    match (out.is_empty(), err.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => bounded(out),
+        (true, false) => bounded(err),
+        // Both, labelled: with two streams in one note the reading order says nothing of which is
+        // which, and stdout-then-stderr is the order the final result already keeps.
+        (false, false) => format!("{}\n---stderr---\n{}", bounded(out), bounded(err)),
+    }
+}
+
+/// Whether `byte` is a UTF-8 continuation byte — it sits INSIDE a character rather than starting
+/// one, so a cut placed here would split that character.
+fn is_utf8_continuation(byte: u8) -> bool {
+    byte & 0b1100_0000 == 0b1000_0000
+}
+
 /// #913: fold runs of IDENTICAL lines to one line carrying its count, so a heartbeat reprinting the
 /// same line cannot spend the whole tail saying it. The line cap alone cannot see this — a watcher
 /// can fill all 120 lines with one message — and this text is folded straight into the transcript,
@@ -2823,21 +3021,25 @@ fn run(
     // stdout-then-stderr order the spec pins).
     let sink_out = output.clone();
     let live_out = live.clone();
-    // #1013: one counter for BOTH pipes, bumped as chunks arrive. The wait loop owns the decision,
-    // but only the drain threads see bytes land, so the silence a waiting operator is measured
-    // against has to be visible from there. A count, not a timestamp: the loop stamps its own
-    // clock when the count moves, exactly as the observer does above.
-    let arrived = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let arrived_out = arrived.clone();
+    // #1013: one counter PER PIPE, bumped as chunks arrive. The wait loop owns the decision, but
+    // only the drain threads see bytes land, so the silence a waiting operator is measured against
+    // has to be visible from there. Per pipe, not summed: #1038 asks each pipe separately whether it
+    // was still printing, and a sum cannot tell which. A count, not a timestamp: the loop stamps its
+    // own clock when either count moves, exactly as the observer does above.
+    let arrived_out = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let arrived_err = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let arrived_out_t = arrived_out.clone();
     let t_out = std::thread::spawn(move || {
-        let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
+        // #1037: once a receiver has hung up (a call whose future was dropped, a refused
+        // handover) the pipe is STILL emptied — the reaper's `child.wait` needs the child to see
+        // its writes go through, and a full pipe would wedge the command instead.
+        let mut sending = true;
         loop {
             match out.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    arrived_out.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    arrived_out_t.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     if let Some(tail) = &live_out {
                         if let Ok(mut tail) = tail.lock() {
                             tail.push(&chunk[..n]);
@@ -2846,24 +3048,32 @@ fn run(
                     if let Some(sink) = &sink_out {
                         sink(&String::from_utf8_lossy(&chunk[..n]));
                     }
+                    // #1037: sent PER CHUNK, as the bytes arrive. The receiver puts them back
+                    // together for the result, and everything downstream of it — the adopted
+                    // capture log, "Output so far" — sees them while the command still runs. A
+                    // receiver that hung up is no reason to stop emptying the pipe.
+                    if sending && out_tx.send(chunk[..n].to_vec()).is_err() {
+                        sending = false;
+                    }
                 }
                 Err(_) => break,
             }
         }
-        let _ = out_tx.send(buf);
     });
     let sink_err = output;
     let live_err = live.clone();
-    let arrived_err = arrived.clone();
+    let arrived_err_t = arrived_err.clone();
     let t_err = std::thread::spawn(move || {
-        let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
+        // #1037: once a receiver has hung up (a call whose future was dropped, a refused
+        // handover) the pipe is STILL emptied — the reaper's `child.wait` needs the child to see
+        // its writes go through, and a full pipe would wedge the command instead.
+        let mut sending = true;
         loop {
             match err.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
-                    arrived_err.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    arrived_err_t.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     if let Some(tail) = &live_err {
                         if let Ok(mut tail) = tail.lock() {
                             tail.push(&chunk[..n]);
@@ -2872,11 +3082,17 @@ fn run(
                     if let Some(sink) = &sink_err {
                         sink(&String::from_utf8_lossy(&chunk[..n]));
                     }
+                    // #1037: sent PER CHUNK, as the bytes arrive. The receiver puts them back
+                    // together for the result, and everything downstream of it — the adopted
+                    // capture log, "Output so far" — sees them while the command still runs. A
+                    // receiver that hung up is no reason to stop emptying the pipe.
+                    if sending && err_tx.send(chunk[..n].to_vec()).is_err() {
+                        sending = false;
+                    }
                 }
                 Err(_) => break,
             }
         }
-        let _ = err_tx.send(buf);
     });
 
     let deadline = Instant::now() + timeout;
@@ -2933,7 +3149,29 @@ fn run(
     // time, so the schedule keeps its serial shape (a look is only ever taken after the previous
     // answer came back).
     let mut pending: Option<InFlight> = None;
+    // #1037: the bytes already collected, kept HERE rather than only after the loop, because a
+    // promotion hands the log what the model has been shown (see the `detached` branch below) and
+    // because that is the same buffer the final result is built from — so nothing is read twice.
+    let mut out_bytes: Vec<u8> = Vec::new();
+    let mut err_bytes: Vec<u8> = Vec::new();
+    // #1038: bytes arrived in the last PIPE_DRAIN_GRACE before the kill. Sampled BEFORE it, because
+    // the kill closes both pipes at once and a drain started after it sees nothing arrive again —
+    // measured: the drain then reads what the pipe already held and reports no arrival, so the note
+    // went missing on exactly the case it describes. A quiet command stays quiet and gets no note.
+    let mut printed_before_kill = false;
     let status = loop {
+        // #1038: stamp every arrival, on every iteration — the stand-aside block below stops
+        // stamping once it has been tried, and the deadline still needs to know whether output was
+        // coming in the last PIPE_DRAIN_GRACE before the kill.
+        #[cfg(unix)]
+        {
+            let arrived_now = arrived_out.load(std::sync::atomic::Ordering::Relaxed)
+                + arrived_err.load(std::sync::atomic::Ordering::Relaxed);
+            if arrived_now != counted_bytes {
+                counted_bytes = arrived_now;
+                last_output_at = Instant::now();
+            }
+        }
         // #696: a look that was asked on an earlier iteration may have answered. Polled FIRST and
         // WITHOUT waiting, which is the whole point of asking asynchronously: the child is still
         // reaped and its output still read on this iteration however long the judge takes. It is
@@ -2998,7 +3236,8 @@ fn run(
                 #[cfg(unix)]
                 if detached.is_none() && !tried_operator_stand_aside {
                     // Stamped from the drain counters, so "silent" means no byte on EITHER pipe.
-                    let arrived_now = arrived.load(std::sync::atomic::Ordering::Relaxed);
+                    let arrived_now = arrived_out.load(std::sync::atomic::Ordering::Relaxed)
+                        + arrived_err.load(std::sync::atomic::Ordering::Relaxed);
                     if arrived_now != counted_bytes {
                         counted_bytes = arrived_now;
                         last_output_at = Instant::now();
@@ -3027,8 +3266,14 @@ fn run(
                                 shells,
                                 command,
                                 description,
-                                out_rx.take().expect("drains are held unless adopted"),
-                                err_rx.take().expect("drains are held unless adopted"),
+                                AdoptStream {
+                                    rx: out_rx.take().expect("drains are held unless adopted"),
+                                    head: out_bytes.clone(),
+                                },
+                                AdoptStream {
+                                    rx: err_rx.take().expect("drains are held unless adopted"),
+                                    head: err_bytes.clone(),
+                                },
                                 child,
                             ) {
                                 Ok(job) => {
@@ -3040,8 +3285,8 @@ fn run(
                                 // flag keeps this from being re-attempted every iteration.
                                 Err((returned, back_out, back_err, _)) => {
                                     child = returned;
-                                    out_rx = Some(back_out);
-                                    err_rx = Some(back_err);
+                                    out_rx = Some(back_out.rx);
+                                    err_rx = Some(back_err.rx);
                                 }
                             }
                         }
@@ -3069,8 +3314,14 @@ fn run(
                                 shells,
                                 command,
                                 description,
-                                out_rx.take().expect("drains are held unless adopted"),
-                                err_rx.take().expect("drains are held unless adopted"),
+                                AdoptStream {
+                                    rx: out_rx.take().expect("drains are held unless adopted"),
+                                    head: out_bytes.clone(),
+                                },
+                                AdoptStream {
+                                    rx: err_rx.take().expect("drains are held unless adopted"),
+                                    head: err_bytes.clone(),
+                                },
                                 child,
                             ) {
                                 Ok(job) => {
@@ -3082,14 +3333,24 @@ fn run(
                                 // live handle and the output read below still has its drains.
                                 Err((returned, back_out, back_err, _)) => {
                                     child = returned;
-                                    out_rx = Some(back_out);
-                                    err_rx = Some(back_err);
+                                    out_rx = Some(back_out.rx);
+                                    err_rx = Some(back_err.rx);
                                 }
                             }
                         }
                     }
                 }
                 if Instant::now() >= deadline {
+                    // #1038: sampled BEFORE the kill, for the reason the flag is declared: the kill
+                    // closes both pipes, so a drain started after it sees the pipe's contents but no
+                    // arrival at all. The test is the TAIL of the window, not the window: output in
+                    // the last DRAIN_LATE_TAIL is a printer that was still going, while a command
+                    // that printed once at the start and then sat quiet keeps an older stamp and gets
+                    // no note (main's shape for it).
+                    #[cfg(unix)]
+                    {
+                        printed_before_kill = last_output_at.elapsed() < DRAIN_LATE_TAIL;
+                    }
                     let _ = child.kill();
                     #[cfg(unix)]
                     kill_group(group);
@@ -3199,6 +3460,25 @@ fn run(
                             .map(|at| started + at);
                     }
                 }
+                // #1037: whatever arrived since the last turn is taken NOW, so the buffer a
+                // promotion hands over is current and a queue nobody reads never stalls a drain.
+                // Capped per pipe and turn: an endless printer must not keep this loop from its
+                // own timeout, its observation cadence or the caller's cancel, which are all read
+                // again only after this block. Nothing is lost by the cap — the drain threads go
+                // on emptying both pipes into their channels while the command runs, and whatever
+                // is still queued arrives on the next turn of this loop or in the final drain.
+                for (rx, into) in [
+                    (out_rx.as_ref(), &mut out_bytes),
+                    (err_rx.as_ref(), &mut err_bytes),
+                ] {
+                    for _ in 0..WAIT_LOOP_CHUNKS {
+                        let Some(rx) = rx else { break };
+                        match rx.try_recv() {
+                            Ok(chunk) => into.extend_from_slice(&chunk),
+                            Err(_) => break,
+                        }
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(err) => {
@@ -3228,18 +3508,32 @@ fn run(
     // After a #916 handover both receivers are `None`: they went with the job into its reaper
     // thread, which is appending to the capture file. `out_bytes`/`stderr` are then simply empty,
     // and `stderr` on the result already says where the output went.
+    // #1037: the collectors read what already arrived BEFORE the handover too, so a promotion
+    // hands the log its history instead of an empty file (see the `detached` branch below).
+    // #1038: the note stands only if output was really COMING. A pipe that merely has not ended is
+    // not enough: `sleep 100 & echo started` leaves a quiet grandchild holding the pipe with nothing
+    // printing, and a quiet command that times out is the same shape. Both are byte for byte what
+    // main returns today, so the note must not be raised for them.
+    //
+    // The evidence is per pipe and lives in `roll_up`'s pair: whether the drain's bound TRUNCATED a
+    // queue that was still filling, and whether bytes landed in the window's TAIL. Measured first
+    // the hard way — `cut` used to be raised for every deadline exit, which is true for a quiet
+    // holder and a printer alike and so decided nothing; the pure row passed on hand-fed inputs
+    // while both live holder rows failed.
     let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
-    let mut out_bytes = out_rx.as_ref().and_then(|rx| {
-        rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-            .ok()
-    });
-    let mut err_bytes = err_rx.as_ref().and_then(|rx| {
-        rx.recv_timeout(drain_deadline.saturating_duration_since(Instant::now()))
-            .ok()
-    });
+    let (out_ended, out_cut, out_late) = roll_up(out_rx.as_ref(), &mut out_bytes, drain_deadline);
+    let (err_ended, err_cut, err_late) = roll_up(err_rx.as_ref(), &mut err_bytes, drain_deadline);
+    // #1038: DECIDED HERE, before the kill, on the pipes as they stand. The kill closes both pipes,
+    // so the drain after it always reaches EOF and everything it sweeps up would look like arrival
+    // at a bound — the residue of a quiet holder included. Evidence gathered after a kill therefore
+    // cannot be distinguished from evidence before it, and the second drain is left to contribute
+    // BYTES only. Judged on the grace drain's own flags, a quiet grandchild is `(open, no cut, no
+    // late)` and raises no note, while a printer killed mid-stream is `cut` and does.
+    let out_still = pipe_still_printing(out_ended, out_cut, out_late);
+    let err_still = pipe_still_printing(err_ended, err_cut, err_late);
     // NOT after a handover: the group is deliberately still running, and killing it here would
     // end the very job this call just promised continues.
-    if detached.is_none() && (out_bytes.is_none() || err_bytes.is_none()) {
+    if detached.is_none() && !(out_ended && err_ended) {
         // A descendant still holds a pipe: take the group down, then collect what the buffers
         // already carry (the shell's own output stays intact — only the orphan is killed).
         #[cfg(unix)]
@@ -3249,19 +3543,52 @@ fn run(
         // it killed is still running.
         #[cfg(unix)]
         wait_for_group_exit(group);
-        if out_bytes.is_none() {
-            out_bytes = out_rx
-                .as_ref()
-                .and_then(|rx| rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok());
+        let after = Instant::now() + PIPE_DRAIN_AFTER_KILL;
+        // Bytes only. The flags were already decided before the kill, and this drain's own are
+        // useless for it: its pipe is already closed and it always reaches EOF.
+        if !out_ended {
+            roll_up(out_rx.as_ref(), &mut out_bytes, after);
         }
-        if err_bytes.is_none() {
-            err_bytes = err_rx
-                .as_ref()
-                .and_then(|rx| rx.recv_timeout(PIPE_DRAIN_AFTER_KILL).ok());
+        if !err_ended {
+            roll_up(err_rx.as_ref(), &mut err_bytes, after);
         }
     }
-    let stdout = String::from_utf8_lossy(&out_bytes.unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err_bytes.unwrap_or_default()).into_owned();
+    let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+    // `printed_before_kill` is the timeout path's own measurement of the same thing. That path
+    // samples it before its kill for exactly the reason the decision above is taken before the one
+    // here: once the pipes are closed there is no arrival left to observe, so a stamp taken in the
+    // last DRAIN_LATE_TAIL beforehand is the only evidence that path can have.
+    let partial = out_still || err_still || printed_before_kill;
+    let cut_note = (detached.is_none() && partial).then(|| {
+        "Bash: the command was still printing when the call stopped, so only what had arrived by \
+         then is below — the rest is not in this result (the process group was taken down)"
+            .to_string()
+    });
+    // One seam for the note, so no returning branch can forget it: a cut capture must never read
+    // as the whole of what the command printed.
+    //
+    // The note goes high but NOT first. First is where the caller's own line lives (`Exit code 3`,
+    // `Bash: command timed out after …`, `Bash: command cancelled by the user`, the death sentence),
+    // and that line IS read: `jack_core::tool_failure` classifies on `strip_prefix("Exit code ")`
+    // and on `starts_with("Bash: command timed out after ")`, and the TUI's renderer looks for the
+    // `Exit code ` line the same way. Note-first hid those. So it goes immediately AFTER the first
+    // line and still before the output.
+    //
+    // It must be near the TOP and not at the tail: `spill::bound_outcome` (see `bound_outcome` at
+    // the call) bounds an oversized result to an 8 KiB *head* preview plus the path of the full
+    // capture, so a tail note is dropped exactly when the capture is big — which is when it
+    // matters. Numbers from one run: the branch built 5 275 857 bytes carrying the note, the test
+    // received 8 374 without it. At the tail the note was unreachable; at the head, past line one,
+    // it survives and classifies.
+    let with_cut = |text: String| match &cut_note {
+        Some(note) => match text.split_once('\n') {
+            Some((first, rest)) => format!("{first}\n{note}\n{rest}"),
+            None if text.is_empty() => note.clone(),
+            None => format!("{text}\n{note}"),
+        },
+        None => text,
+    };
     // The reader threads are dropped, never joined: one may still sit in `read()` behind a
     // descendant that has not exited yet, and joining it would restore the very hang above.
     drop((t_out, t_err));
@@ -3288,9 +3615,9 @@ fn run(
     if stopped_by_caller {
         // The cancelled turn ends `Aborted` and this result is discarded; the sentence exists so
         // the outcome is honest if anything ever renders it.
-        return Outcome::error(format!(
+        return Outcome::error(with_cut(format!(
             "Bash: command cancelled by the user\n{stdout}{stderr}"
-        ));
+        )));
     }
     // BEFORE the timeout branch: an adopted call may also have outlived the wall clock by the few
     // ms the handover took. Success shape, not error — the command is alive and its output is
@@ -3314,15 +3641,17 @@ fn run(
             format!(
                 "Bash: the operator is waiting to be heard, so this was moved to the background — \
                  nothing was killed. Its output is kept and it reports when it finishes; `Read` \
-                 {} meanwhile.\nOutput so far:\n{stdout}{stderr}",
-                job.output_path.display()
+                 {} meanwhile.\nOutput so far:\n{}",
+                job.output_path.display(),
+                so_far(&out_bytes, &err_bytes)
             )
         } else {
             format!(
                 "Bash: still running after {waited}, so it was moved to the background — nothing \
                  was killed. It reports when it finishes; `Read` {} for its \
-                 output meanwhile.\nOutput so far:\n{stdout}{stderr}",
-                job.output_path.display()
+                 output meanwhile.\nOutput so far:\n{}",
+                job.output_path.display(),
+                so_far(&out_bytes, &err_bytes)
             )
         };
         return Outcome::Ok {
@@ -3342,10 +3671,11 @@ fn run(
         };
     }
     if interrupted {
-        return Outcome::error(format!(
+        let msg = with_cut(format!(
             "Bash: command timed out after {}ms\n{stdout}{stderr}",
             timeout.as_millis()
         ));
+        return Outcome::error(msg);
     }
     // #696: the OBSERVER ended the call (it judged the command stuck, failed, or waiting for
     // something that has already happened). Said plainly and differently from a wall-clock
@@ -3360,7 +3690,7 @@ fn run(
                 started.elapsed().as_secs_f64()
             )
         });
-        return Outcome::error(format!("{what}\n{stdout}{stderr}"));
+        return Outcome::error(with_cut(format!("{what}\n{stdout}{stderr}")));
     }
 
     // #775: a death by SIGNAL is its own outcome, not a mystery `-1`. `status.code()` is `None`
@@ -3387,7 +3717,7 @@ fn run(
             Some(note) => format!("{note}\n{merged}"),
             None => merged.clone(),
         };
-        return Outcome::error(if merged.is_empty() {
+        return Outcome::error(with_cut(if merged.is_empty() {
             if content.is_empty() {
                 sentence
             } else {
@@ -3395,7 +3725,7 @@ fn run(
             }
         } else {
             format!("{sentence}\n\n--- command output (stdout+stderr) ---\n{content}")
-        });
+        }));
     }
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
     // Spec §3.1: the observed contract folds stderr into the single captured output and leaves the
@@ -3414,7 +3744,7 @@ fn run(
     };
     if code == 0 {
         Outcome::Ok {
-            content,
+            content: with_cut(content),
             data: Some(json!({
                 "stdout": merged,
                 "stderr": "",
@@ -3434,18 +3764,18 @@ fn run(
         // pre-#680 ones, so the pinned fixture is unaffected.
         if missing_tool_hint {
             if let Some(rendered) = render_exit_127(code, &merged, sandbox_note.as_deref()) {
-                return Outcome::error(rendered);
+                return Outcome::error(with_cut(rendered));
             }
         }
         if merged.is_empty() {
-            Outcome::error(match &sandbox_note {
+            Outcome::error(with_cut(match &sandbox_note {
                 Some(note) => format!("Exit code {code}\n{note}"),
                 None => format!("Exit code {code}"),
-            })
+            }))
         } else {
-            Outcome::error(format!(
+            Outcome::error(with_cut(format!(
                 "Exit code {code}\n\n--- command output (stdout+stderr) ---\n{content}"
-            ))
+            )))
         }
     }
 }
@@ -4875,6 +5205,704 @@ mod tests {
             }
             other => panic!("expected a timeout error, got {other:?}"),
         }
+    }
+
+    /// #1037: wait for the test's job to report, so the log can be judged at its END.
+    #[cfg(unix)]
+    fn await_finish(shells: &ShellScratch, what: &str) -> crate::ShellCompletion {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(done) = shells.finished.lock().unwrap().first().cloned() {
+                return done;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what} never reported a completion"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// #1037: the log's lines, in file order.
+    #[cfg(unix)]
+    fn log_lines(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// #1037: a promoted command's log ends up holding every line ONCE, in order — nothing lost to
+    /// the hand-over, nothing written twice by the call and then again by the reaper's drains.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_log_holds_every_line_once_in_order() {
+        let (shells, ctx) = recording_shells("1037-once");
+        let out = Bash::new()
+            .with_foreground_budget(Duration::from_millis(150))
+            .call(json!({ "command": "seq 1 200; sleep 0.4" }), &ctx)
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "must be promoted: {out:?}"
+        );
+        let path = shells.started.lock().unwrap()[0].output_path.clone();
+        let done = await_finish(&shells, "the counting command");
+        assert_eq!(done.exit_code, Some(0));
+        let lines = log_lines(&path);
+        let want: Vec<String> = (1..=200).map(|n| n.to_string()).collect();
+        assert_eq!(lines, want, "every line exactly once, in order");
+    }
+
+    /// #1037: stderr reaches the log too, and after stdout — the order the result keeps.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_is_logged_too_and_after_stdout() {
+        let (shells, ctx) = recording_shells("1037-stderr");
+        let out = Bash::new()
+            .with_foreground_budget(Duration::from_millis(150))
+            .call(
+                json!({ "command": "echo to-out; echo to-err >&2; sleep 0.4" }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "must be promoted: {out:?}"
+        );
+        let path = shells.started.lock().unwrap()[0].output_path.clone();
+        await_finish(&shells, "the two-stream command");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(
+            text.contains("to-out"),
+            "stdout must be in the log: {text:?}"
+        );
+        assert!(
+            text.contains("to-err"),
+            "stderr must be in the log: {text:?}"
+        );
+        assert!(
+            text.find("to-out") < text.find("to-err"),
+            "stdout comes before stderr: {text:?}"
+        );
+    }
+
+    /// #1037: "Output so far" in the promotion result is not empty — the model is sent to the log
+    /// with the head it already has, not to a file it was told nothing about.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_promotion_result_carries_the_output_so_far() {
+        let (shells, ctx) = recording_shells("1037-so-far");
+        let out = Bash::new()
+            .with_foreground_budget(Duration::from_millis(200))
+            .call(json!({ "command": "echo already-there; sleep 0.6" }), &ctx)
+            .await;
+        let Outcome::Ok { content, .. } = out else {
+            panic!("must be promoted: {out:?}");
+        };
+        let after = content
+            .split_once("Output so far:\n")
+            .map(|(_, rest)| rest)
+            .expect("the note has an Output-so-far section");
+        assert!(
+            after.contains("already-there"),
+            "the section carries what the command printed: {after:?}"
+        );
+        await_finish(&shells, "the printing command");
+    }
+
+    /// #1037: a command that ends RIGHT at the hand-over still logs every line once — the head the
+    /// call writes and the rest the reaper drains meet without a gap or an overlap.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_ending_at_the_hand_over_loses_and_repeats_nothing() {
+        let (shells, ctx) = recording_shells("1037-at-the-edge");
+        // Prints a burst at once, so every line is already in the pipe when the hand-over lands;
+        // the trailing sleep keeps the shell alive so there is a hand-over at all.
+        let out = Bash::new()
+            .with_foreground_budget(Duration::from_millis(30))
+            .call(json!({ "command": "seq 1 500; sleep 0.4" }), &ctx)
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "must be promoted: {out:?}"
+        );
+        let path = shells.started.lock().unwrap()[0].output_path.clone();
+        await_finish(&shells, "the burst command");
+        let lines = log_lines(&path);
+        let want: Vec<String> = (1..=500).map(|n| n.to_string()).collect();
+        assert_eq!(lines, want, "no line lost at the edge, none written twice");
+    }
+
+    /// #1037: 5 MB of output is logged whole, and the note stays bounded.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_five_megabyte_command_is_logged_whole_and_the_note_stays_small() {
+        let (shells, ctx) = recording_shells("1037-five-mb");
+        let out = Bash::new()
+            .with_foreground_budget(Duration::from_millis(150))
+            .call(json!({ "command": "seq 1 600000; sleep 0.5" }), &ctx)
+            .await;
+        let Outcome::Ok { content, .. } = out else {
+            panic!("must be promoted: {out:?}");
+        };
+        let after = content
+            .split_once("Output so far:\n")
+            .map(|(_, rest)| rest)
+            .expect("the note has an Output-so-far section");
+        assert!(
+            after.len() < 20_000,
+            "the note is bounded, not the whole 4 MB: {} bytes",
+            after.len()
+        );
+        // Only what had ARRIVED can be shown, and through a 64 KB pipe at the hand-over that
+        // is the head of the burst — never the last of 600,000 lines.
+        assert!(!after.is_empty(), "the note shows the output so far");
+        assert!(
+            after.starts_with("1\n"),
+            "the note starts where the command's output starts: {:?}",
+            &after[..after.len().min(40)]
+        );
+        let path = shells.started.lock().unwrap()[0].output_path.clone();
+        await_finish(&shells, "the five-megabyte command");
+        let lines = log_lines(&path);
+        assert_eq!(lines.len(), 600_000, "every line is in the log");
+        assert_eq!(lines.first().map(String::as_str), Some("1"));
+        assert_eq!(lines.last().map(String::as_str), Some("600000"));
+    }
+
+    /// A writer that produces with no pause and stops itself after a fixed amount of output.
+    ///
+    /// Three things were learned by measuring this row on the host, each from a failure:
+    ///
+    /// * A shell `while` loop writing a line is too slow. Every iteration ends, so the reader's
+    ///   queue is EMPTY for the moment between one `printf` and the next, and an unbounded drain
+    ///   returns at the first empty `try_recv` without ever having chased anything. Widening the
+    ///   write to a 256 KiB `printf` then made the loop itself so slow it overran the row.
+    /// * The printer must be in the SHELL'S PROCESS GROUP, because that is what `kill_group` takes
+    ///   down. `timeout N dd …` looks right and is wrong: `timeout` puts its child in a group of its
+    ///   own, so the kill missed `dd`/`tr` entirely and the call waited for the printer's own end —
+    ///   the row then measured the printer, not the timeout.
+    /// * It still must end BY ITSELF, so nothing has to clean it up and the RED arm (which chases it
+    ///   to EOF) terminates.
+    ///
+    /// So: `dd` writes `/dev/zero` through `tr`, which maps the NULs to text. No gap in the write
+    /// path, no fork per line, and a `count` instead of a timer, so the RED arm chases it far past
+    /// every bound below and it never needs `yes`.
+    ///
+    /// `yes | head -c 1.2G` — measured 1.1 GB/s here, ending by itself at the byte count, and both
+    /// processes sit in the SHELL'S group (checked with `ps -o pgid`), so `kill_group` reaches them.
+    /// `timeout` is still avoided because it puts its child in a group of its own, so the kill missed
+    /// the printer entirely and the row measured the printer's end instead of the timeout.
+    ///
+    /// The rate is the point, not the volume. The reader takes at most `DRAIN_BURST_CHUNKS` chunks
+    /// per turn and sleeps 5 ms between turns — a ceiling around 100 MB/s — so a printer SLOWER than
+    /// that leaves the queue empty again before the deadline: the drain finds nothing to chase, both
+    /// RED rows pass, and the rows silently stop testing what they were written for. That is what
+    /// every earlier printer here did (`printf` in a loop, `dd | tr` at ~58 MB/s, `tr -s`, 8-byte
+    /// blocks at ~6 MB/s) — each measured, each too slow.
+    ///
+    /// The price is a large capture: a 1 s row legitimately holds well over a hundred MB, which the
+    /// result then carries. That is why the foreground row asserts on the CUT NOTE rather than on a
+    /// tight elapsed bound — the seconds belong to the capture, not to the timeout, which the
+    /// instrumentation measured firing at 1.003 s every time.
+    fn printer() -> String {
+        "yes | head -c 1200000000".to_string()
+    }
+
+    /// How many bytes the result says were CAPTURED, from the spill marker's own figure.
+    ///
+    /// This is the discriminator that does not depend on the clock. Both a bounded and an unbounded
+    /// drain set the cut note once the deadline kills the group — the kill closes the pipes either
+    /// way — so the note alone cannot tell them apart. What differs is how much was read before the
+    /// drain left: at its bound the call holds a few MB, chasing the printer it holds the printer's
+    /// whole output. Parsed from `... N bytes captured, ...`; `None` if the result did not spill.
+    fn captured_bytes(text: &str) -> Option<u64> {
+        let rest = text.split_once(" bytes captured")?.0;
+        rest.rsplit(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()
+    }
+
+    /// The tail of a capture for a failure message, cut on a CHARACTER boundary: the note carries an
+    /// em dash, and slicing a `String` by byte index panics (or prints useless fragments) when a
+    /// multi-byte char straddles the cut.
+    fn tail_of(text: &str) -> String {
+        let at = text.len().saturating_sub(300);
+        let at = (at..=text.len())
+            .find(|i| text.is_char_boundary(*i))
+            .unwrap_or(text.len());
+        text[at..].to_string()
+    }
+
+    /// #1038: a grandchild that prints WITHOUT PAUSE must not keep the call alive, and the group is
+    /// still taken down as it always is for a descendant holding the pipe.
+    ///
+    /// This is `some-server & echo started` on a chatty server: the shell is over in milliseconds,
+    /// the grandchild holds the pipe, and the drain has to leave at its deadline anyway. The
+    /// unbounded inner drain hung here — the shell was long gone and the call never returned.
+    ///
+    /// The printer [`printer`] writes far past the deadline and ends by itself: on the unfixed tree
+    /// the drain chases it to its end and misses the bound below.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_grandchild_that_never_pauses_does_not_hold_the_call() {
+        let (_shells, ctx) = recording_shells("1038-grandchild");
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            // Its own limit: on the unfixed tree this row does not fail, it hangs.
+            PIPE_DRAIN_GRACE + Duration::from_secs(15),
+            Bash::new().call(
+                json!({ "command": format!("sh -c '{}' & echo started", printer()) }),
+                &ctx,
+            ),
+        )
+        .await
+        .expect("the call must return while the grandchild still prints");
+        let elapsed = started.elapsed();
+        let Outcome::Ok { content, .. } = out else {
+            panic!("the shell itself exited 0: {out:?}");
+        };
+        assert!(
+            content.contains("started"),
+            "the shell's own output survives the drain: {content:?}"
+        );
+        // The DISCRIMINATOR: the drain left at its BOUND instead of chasing the printer to its own
+        // end. The clock cannot tell the two apart — the kill closes both pipes, so a bounded and an
+        // unbounded drain both return at the deadline (both measured ~0.3 s here). What differs is
+        // how much was read, which the spill marker states in bytes. Unbounded, this row holds the
+        // printer's whole 1.2 GB and takes far longer to format.
+        let captured = captured_bytes(&content).expect("the result spilled and names its size");
+        assert!(
+            captured < 20_000_000,
+            "the drain must leave at its bound, not chase the printer: {captured} bytes captured"
+        );
+        assert!(
+            content.contains("still printing when the call stopped"),
+            "a cut capture must say it was cut (has_note={}): {}",
+            content.contains("still printing"),
+            tail_of(&content)
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the drain must leave at its deadline, not chase the printer: {elapsed:?}"
+        );
+    }
+
+    /// #1038: the same printer as a FOREGROUND command that outlives a named `timeout` — the wait
+    /// loop keeps reading the clock, the exit status and the cancel, so the timeout fires in time.
+    ///
+    /// Its inner drain was unbounded too: the loop never got back to its own deadline while bytes
+    /// kept arriving, so a 1 s timeout was not respected.
+    ///
+    /// The limit is 12 s against a 1 s timeout, and the gap is the CAPTURE, not the timeout: this
+    /// printer fills the reader faster than the drain may take it, so the result legitimately holds
+    /// tens of MB by the time the deadline lands, and simply formatting that into the string costs
+    /// seconds more (measured: the whole timeout path finished at 1.04 s, the call returned at 5.4 s).
+    /// Measured on the fixed tree: 6.3 s and 8.6 s. Unfixed: the row chases the printer to its own
+    /// end and blows past the limit entirely.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_foreground_printer_still_honours_its_timeout() {
+        // Same printer and same reason as the grandchild row: it must still be printing, and still
+        // filling the pipe, when the 1 s deadline arrives.
+        let (_shells, ctx) = recording_shells("1038-foreground");
+        let started = Instant::now();
+        let out = tokio::time::timeout(
+            // Its own limit, well above the one asserted below, so an unbounded drain HANGS this row
+            // rather than reporting a clean miss.
+            Duration::from_secs(40),
+            Bash::new().call(json!({ "command": printer(), "timeout": 1000 }), &ctx),
+        )
+        .await
+        .expect("the timed-out call must return");
+        let elapsed = started.elapsed();
+        match out {
+            Outcome::Error { message, .. } => {
+                assert!(
+                    message.contains("timed out"),
+                    "a named timeout must still report a timeout: {message}"
+                );
+                // The DISCRIMINATOR, as in the grandchild row: the drain left at its BOUND rather
+                // than chasing the printer. The clock cannot tell them apart (the group kill ends
+                // the printer either way), so it is asserted on the bytes actually read, which the
+                // spill marker states. Unbounded holds the printer's whole 1.2 GB here.
+                let captured =
+                    captured_bytes(&message).expect("the result spilled and names its size");
+                assert!(
+                    captured < 20_000_000,
+                    "the drain must leave at its bound, not chase the printer: {captured} captured"
+                );
+                assert!(
+                    message.contains("still printing when the call stopped"),
+                    "a cut capture must say it was cut (has_note={}): {}",
+                    message.contains("still printing"),
+                    tail_of(&message)
+                );
+            }
+            other => panic!("expected a timeout error, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_secs(25),
+            "a 1 s timeout held the call for {elapsed:?}"
+        );
+    }
+
+    /// #1038: the decision on its own, with no pipe in it. Four cases, and the two that matter are
+    /// the false ones — an OPEN pipe is not a printer, and an ENDED pipe is never one:
+    /// * a pipe that ended, whose last bytes the drain merely read late, is the ordinary loud command
+    ///   (`seq 1 200000`): its capture is WHOLE and a note there sends the model to run it again;
+    /// * an open pipe with nothing arriving is the quiet holder (`seq …; sleep 100 &`): nothing is
+    ///   printing, and main answers it without a note;
+    /// * a bound hit, or bytes in the window's tail, are the two real printers.
+    #[test]
+    fn an_ended_pipe_or_an_open_quiet_one_is_not_still_printing() {
+        // (ended, cut, late) -> still printing
+        for (case, ended, cut, late, want) in [
+            (
+                "an ordinary command's late-read last bytes",
+                true,
+                false,
+                true,
+                false,
+            ),
+            (
+                "a quiet holder, nothing arriving",
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                "a quiet holder, early bytes only",
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                "a printer the drain's bound outran",
+                false,
+                true,
+                false,
+                true,
+            ),
+            (
+                "a printer still going in the window's tail",
+                false,
+                false,
+                true,
+                true,
+            ),
+            // An ended pipe is not printing even when it was cut: nothing holds it any more.
+            ("ended and cut", true, true, true, false),
+        ] {
+            assert_eq!(
+                pipe_still_printing(ended, cut, late),
+                want,
+                "{case}: ended={ended} cut={cut} late={late}"
+            );
+        }
+    }
+
+    /// #1038: the live shape of the first false case, and the one the supervisor measured: a loud
+    /// ordinary command whose whole capture the drain threads finish reading just AFTER the shell has
+    /// ended. Every pipe ends, nothing is left running, the output is complete — and the note used to
+    /// appear anyway, on a timing accident, over and over in one session.
+    ///
+    /// Repeated because it is a race: one run can pass by luck. The output is checked WHOLE too, so a
+    /// pass cannot be bought by quietly dropping bytes — and it is checked through the spill marker's
+    /// own byte count, because this capture is far past the spill threshold and the result the model
+    /// sees is a head preview.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ordinary_loud_command_is_never_called_partial() {
+        let wanted: u64 = (1..=200_000u64)
+            .map(|n| n.to_string().len() as u64 + 1)
+            .sum();
+        for i in 0..300 {
+            let out = Bash::new()
+                .call(json!({ "command": "seq 1 200000" }), &ctx())
+                .await;
+            let text = match out {
+                Outcome::Ok { content, .. } => content,
+                other => panic!("run {i}: expected Ok, got {other:?}"),
+            };
+            assert!(
+                !text.contains("still printing when the call stopped"),
+                "run {i}: the capture is whole, so there is no note"
+            );
+            assert!(
+                captured_bytes(&text) == Some(wanted),
+                "run {i}: every byte is captured, wanted {wanted}, got {:?}",
+                captured_bytes(&text)
+            );
+            assert!(text.contains("1\n2\n3\n"), "run {i}: the head is whole");
+        }
+    }
+
+    /// #1038: and the quiet HOLDER — a loud burst, a shell that then exits 0, and a `sleep` that
+    /// keeps both pipes open saying nothing. The last bytes arrive in the drain's first
+    /// milliseconds and the pipe never ends, so "arrived at some point in the window" is still true
+    /// and the note would be false. main answers this whole string byte for byte, and so must this.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_loud_then_quiet_holder_is_not_a_cut_capture() {
+        let wanted: u64 = (1..=200_000u64)
+            .map(|n| n.to_string().len() as u64 + 1)
+            .sum();
+        let out = Bash::new()
+            .call(json!({ "command": "seq 1 200000; sleep 100 &" }), &ctx())
+            .await;
+        let text = match out {
+            Outcome::Ok { content, .. } => content,
+            other => panic!("expected Ok, got {other:?}"),
+        };
+        assert!(
+            !text.contains("still printing when the call stopped"),
+            "nothing was printing at the end: {:?}",
+            text.chars().rev().take(160).collect::<String>()
+        );
+        assert!(
+            captured_bytes(&text) == Some(wanted),
+            "as on main the whole capture is there, wanted {wanted}, got {:?}",
+            captured_bytes(&text)
+        );
+        assert!(text.contains("1\n2\n3\n"), "the head is whole");
+    }
+
+    /// #1038: a QUIET grandchild is not a cut capture. `sleep 100 & echo started` exits 0 at once
+    /// but leaves `sleep` holding both pipes, so the drain finds them open and the group is killed
+    /// — and raising the note on the open pipe alone told the model the command "was still
+    /// printing" when nothing was. main answers exactly `started`, and so does this.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quiet_grandchild_is_not_a_cut_capture() {
+        let out = Bash::new()
+            .call(json!({ "command": "sleep 100 & echo started" }), &ctx())
+            .await;
+        match out {
+            Outcome::Ok { content, .. } => {
+                assert_eq!(content, "started\n", "byte for byte what main returns");
+                assert!(
+                    !content.contains("still printing"),
+                    "nothing was printing, so there is no note: {content:?}"
+                );
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+    }
+
+    /// #1038: the same for a QUIET command that times out. `sleep 100` prints nothing; the timeout
+    /// kills it and the note went on a result holding no bytes. main's answer, byte for byte.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_quiet_timeout_carries_no_cut_note() {
+        let out = Bash::new()
+            .call(json!({ "command": "sleep 100", "timeout": 500 }), &ctx())
+            .await;
+        match out {
+            Outcome::Error { message, .. } => assert_eq!(
+                message, "Bash: command timed out after 500ms\n",
+                "byte for byte what main returns"
+            ),
+            other => panic!("expected a timeout error, got {other:?}"),
+        }
+    }
+
+    /// #1038: with output really coming, the note IS raised — once, below the caller's own first
+    /// line, and inside the head preview the spill keeps. Both loud shapes are driven, because the
+    /// note must reach the model in either, and "once" is what stops a second copy at the tail.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cut_note_is_said_once_below_the_first_line() {
+        for (command, first_line) in [
+            // A grandchild still printing at a shell that has already exited 0.
+            (format!("{} & echo started", printer()), "started\n"),
+            // A command that outlives its own named timeout.
+            (printer(), "Bash: command timed out after 1000ms\n"),
+        ] {
+            let (_shells, ctx) = recording_shells("1038-note-once");
+            let out = tokio::time::timeout(
+                Duration::from_secs(40),
+                Bash::new().call(json!({ "command": command, "timeout": 1000 }), &ctx),
+            )
+            .await
+            .expect("the call must return");
+            let text = match out {
+                Outcome::Ok { content, .. } => content,
+                Outcome::Error { message, .. } => message,
+                other => panic!("expected Ok or Error, got {other:?}"),
+            };
+            let head: String = text.chars().take(400).collect();
+            assert_eq!(
+                text.matches("still printing when the call stopped").count(),
+                1,
+                "the note is said once and is reachable: {head}"
+            );
+            // Behind the caller's line, so the `Exit code`/`timed out` prefix still reads first.
+            // Positional, not `starts_with`: past the spill threshold a banner from `bound_outcome`
+            // is the literal first line, and it belongs in front of everything.
+            let caller_at = text.find(first_line).expect("the caller's line is present");
+            let note_at = text
+                .find("still printing when the call stopped")
+                .expect("the note is present");
+            assert!(
+                note_at > caller_at,
+                "the caller's line stays in front of the note: {}",
+                text.chars().take(400).collect::<String>()
+            );
+            // And high enough that the 8 KiB head preview the spill keeps still carries it.
+            let before: String = text.chars().take(500).collect();
+            assert!(
+                before.contains("still printing when the call stopped"),
+                "the spill preview must keep the note: {head}"
+            );
+        }
+    }
+
+    /// #1038: a quiet failure stays exactly as it was — the `Exit code N` line first (the failure
+    /// classifier strips that prefix), the output still carried, no note added.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_exit_code_with_output_is_unchanged() {
+        let out = Bash::new()
+            .call(json!({ "command": "printf out-line; exit 3" }), &ctx())
+            .await;
+        match out {
+            Outcome::Error { message, .. } => {
+                assert!(message.starts_with("Exit code 3"), "message={message:?}");
+                assert!(message.contains("out-line"), "message={message:?}");
+                assert!(!message.contains("still printing"), "message={message:?}");
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+    }
+
+    /// #1038: the drain keeps its deadline against a producer that never pauses.
+    ///
+    /// Driven at the CHANNEL, not through a pipe, and that is the point. Measured on the host, a
+    /// pipe carries ~5 MB/s, so the queue is empty again every turn and even an unbounded drain
+    /// exits at once — the two earlier rows pass on the unfixed tree because of the pipe, not
+    /// because they are wrong. A thread sending into the queue in a tight loop IS "as fast as we
+    /// are", and then `recv_timeout(left)` returns immediately forever and an unbounded inner loop
+    /// never sees its deadline.
+    ///
+    /// Given its own 5 s join budget so the unfixed tree FAILS the row instead of hanging the suite.
+    #[test]
+    fn the_drain_keeps_its_deadline_against_a_producer_as_fast_as_we_are() {
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let producer_stop = std::sync::Arc::clone(&stop);
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let producer = std::thread::spawn(move || {
+            let chunk = vec![b'y'; 8192];
+            while !producer_stop.load(Ordering::Relaxed) {
+                if tx.send(chunk.clone()).is_err() {
+                    return;
+                }
+            }
+        });
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            let mut into = Vec::new();
+            let out = roll_up(Some(&rx), &mut into, deadline);
+            let _ = done_tx.send((started.elapsed(), into.len(), out));
+        });
+        let (elapsed, captured, (_ended, cut, _late)) =
+            done_rx.recv_timeout(Duration::from_secs(5)).expect(
+                "the drain never returned: it is chasing a producer as fast as itself instead of \
+                 leaving at its deadline",
+            );
+        stop.store(true, Ordering::Relaxed);
+        worker.join().expect("the drain thread panicked");
+        producer.join().expect("the producer thread panicked");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "the drain left {}ms after a 300ms deadline",
+            elapsed.as_millis()
+        );
+        // The BYTES are only a sanity bound, wide on purpose: the loop legitimately drains at
+        // channel speed for the whole 300 ms — measured 498 MB — so it is the DEADLINE that bounds
+        // this drain, and the elapsed check above is the real assertion. The bound is here to catch
+        // a drain that never stops at all, not to demand a small capture.
+        assert!(
+            captured < 2_000_000_000,
+            "the drain took {captured} bytes past the deadline instead of what was queued"
+        );
+        assert!(cut, "a drain stopped by its bound must say so");
+    }
+
+    /// #1037: an ordinary foreground command answers exactly as it did before the change — the
+    /// chunked drains change the LOG path only, never what a completed call reports.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ordinary_command_reports_exactly_as_before() {
+        let (_shells, ctx) = recording_shells("1037-ordinary");
+        let out = Bash::new()
+            .call(
+                json!({ "command": "echo one; echo two >&2; seq 3 5; exit 0" }),
+                &ctx,
+            )
+            .await;
+        let Outcome::Ok { content, data } = out else {
+            panic!("must succeed: {out:?}");
+        };
+        let data = data.expect("data");
+        // Spec §3.1: the observed contract FOLDS stderr into the captured output and leaves the
+        // `stderr` field empty — stdout first, then stderr. The chunked drains must not change a
+        // byte of that shape.
+        assert_eq!(data["stdout"], "one\n3\n4\n5\ntwo\n");
+        assert_eq!(data["stderr"], "");
+        assert!(data["background"].is_null() || data["background"] == json!(false));
+        assert!(content.contains("one\n3\n4\n5\n"), "{content:?}");
+    }
+
+    /// #1037: the log of a promoted command GROWS while the command runs.
+    ///
+    /// The drains used to collect the whole output and send it once, after the pipe closed, so
+    /// everything downstream of them — the adopted capture file and the "Output so far" the model
+    /// is sent to read — stayed empty until the command ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_log_holds_the_first_line_within_a_second_after_the_promotion() {
+        let (shells, ctx) = recording_shells("1037-live-log");
+        let out = Bash::new()
+            .with_foreground_budget(Duration::from_millis(200))
+            .call(
+                json!({ "command": "for i in $(seq 1 40); do echo line-$i; sleep 0.1; done" }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "the foreground call must be promoted: {out:?}"
+        );
+        let path = shells
+            .started
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the promoted job was never registered")
+            .output_path;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut text = String::new();
+        while Instant::now() < deadline {
+            text = std::fs::read_to_string(&path).unwrap_or_default();
+            if !text.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !text.is_empty(),
+            "the log held no line a full second after the promotion, though the command prints \
+             one every 100ms"
+        );
     }
 
     /// #480 (note 25663): a cancelled call kills its process group before the NEXT command in the
