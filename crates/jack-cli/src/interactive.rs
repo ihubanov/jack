@@ -5253,6 +5253,12 @@ pub async fn run_interactive(
             }
         }
     } else {
+        // #1028: no store is opened here, so `open_handed_out_store` — the single reset — never runs
+        // and the previous session's paths would outlive it. This is the ONE route that must clear
+        // the pair itself: the set alone would keep admitting a path the perm mirror had forgotten
+        // (the read passes the ledger check and the rule refuses it), so `clear_handed_out` empties
+        // the two together, exactly as the open does.
+        jack_tools::clear_handed_out();
         None
     };
     crate::startup_overlap::log_step("session-open", "end", Some(session_open_step.elapsed()));
