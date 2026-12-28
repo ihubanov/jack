@@ -318,6 +318,7 @@ impl PrivateDisplay {
         display_cmd.args(&cmd.args);
         // #385: the private display is a tool child of WebSearch, so it inherits no session secret.
         crate::child_env::apply_child_env_scrub(&mut display_cmd);
+        crate::child_oom::apply_oom_adj(&mut display_cmd);
         // #857: Xvfb's own stderr was thrown away (`Stdio::null`), so a display that refused to
         // start said why to nobody and the caller only ever saw a timeout. Send it to a file in the
         // private auth directory, which is ours and outlives the spawn long enough to quote.

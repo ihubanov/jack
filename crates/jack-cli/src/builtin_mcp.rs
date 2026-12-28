@@ -522,6 +522,7 @@ fn npm_command(
     let mut command = std::process::Command::new(npm_program(env)?);
     command.args(args);
     jack_tools::child_env::apply_child_env_scrub(&mut command);
+    jack_tools::child_oom::apply_oom_adj(&mut command);
     if let Some(path) = env.get("PATH") {
         command.env("PATH", path);
     }
@@ -776,6 +777,7 @@ fn ensure_node_floor_with_env(
     // declares still reaches the probe (#842 keeps probe and launch on the same env) — the
     // same order the MCP stdio spawn uses.
     jack_tools::child_env::apply_child_env_scrub(&mut probe);
+    jack_tools::child_oom::apply_oom_adj(&mut probe);
     probe.envs(env);
     let output = probe.output().map_err(|err| {
         format!(

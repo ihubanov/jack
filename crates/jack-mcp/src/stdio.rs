@@ -393,6 +393,10 @@ fn spawn_child(
     for name in jack_tools::child_env::child_env_scrub_names() {
         command.env_remove(name);
     }
+    // #1042: a server is a child too, so it is demoted in the OOM ranking; a server that grows
+    // takes the kernel's attention before Jack does. `as_std_mut` because the hook is a
+    // between-fork-and-exec function on the STD command tokio wraps, not a tokio setting.
+    jack_tools::child_oom::apply_oom_adj(command.as_std_mut());
     command
         .args(args)
         .envs(env)

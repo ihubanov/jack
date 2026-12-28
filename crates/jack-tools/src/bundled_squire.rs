@@ -378,6 +378,7 @@ fn session_path_with(shell: &str) -> Option<String> {
         .stderr(Stdio::null());
     // #385: the profile-sourcing probe is a tool child like any other.
     crate::child_env::apply_child_env_scrub(&mut command);
+    crate::child_oom::apply_oom_adj(&mut command);
     #[cfg(unix)]
     crate::bash::apply_own_session(&mut command);
     let output = output_retrying(&mut command).ok()?;
@@ -398,6 +399,7 @@ fn node_version_on(path: Option<&str>) -> Option<String> {
         .stderr(Stdio::null());
     // #385: the version probe is a tool child too.
     crate::child_env::apply_child_env_scrub(&mut command);
+    crate::child_oom::apply_oom_adj(&mut command);
     if let Some(path) = path {
         command.env("PATH", path);
     }
@@ -833,6 +835,7 @@ fn npm_command(path: Option<&str>, args: &[&str]) -> Command {
     let mut command = Command::new(npm_program(path));
     command.args(args);
     crate::child_env::apply_child_env_scrub(&mut command);
+    crate::child_oom::apply_oom_adj(&mut command);
     if let Some(path) = path {
         command.env("PATH", path);
     }
@@ -1024,6 +1027,7 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
     // seeing the session's credentials. Applied BEFORE the explicit env overrides below, so
     // TMPDIR/PATH/DISPLAY still reach it.
     crate::child_env::apply_child_env_scrub(&mut command);
+    crate::child_oom::apply_oom_adj(&mut command);
     apply_squire_tmpdir(&mut command, &tmpdir);
     if let Some(path) = &path {
         command.env("PATH", path);
