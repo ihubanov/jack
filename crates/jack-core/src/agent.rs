@@ -2247,7 +2247,11 @@ impl PromptQueue {
         // `jack-tools` (the `TodoWrite` tool), which cannot see this agent, so the hold is what they
         // ask whether the read has happened. Both callers are the LEAD's — a child folding the
         // operator's words is not the lead having read them, so it must not arm the gate.
-        crate::graph_workers::note_pool_read(seq);
+        //
+        // #953: the QUEUE is what writes this, and a queue does not know the agent, so the mirror
+        // goes to the process cell. That is the cell the operator's key presses and the one an agent
+        // with no own cell asks, so the lift still lines up.
+        jack_graph::workers::process_hold().note_read(seq);
     }
 
     /// #932: an operator message OPENED this turn, so the lead read it before any tool round and
@@ -4976,6 +4980,18 @@ pub struct Agent {
     /// presented at the same fold seam as the queued prompts, each shown once and marked
     /// `answered` by the reply that closes it.
     peer_inbox: Option<crate::peer_inbox::PeerInboxState>,
+    /// #953: the stop/answer cell THIS agent asks. `None` is the process-wide one — the program's
+    /// case, and what [`Self::hold`] falls back to.
+    ///
+    /// The process cell is right for the program (one keyboard, one session) and wrong for a test
+    /// binary, where every row shares it: a key pressed in one row answered the calls of a wholly
+    /// unrelated row running in another thread (`tool_runner_receives_the_assembled_call_id` saw
+    /// `["call_a"]` for its own two calls — 2 reds in 30 runs — and a budget row read `stopped by
+    /// the operator` with no key in it). A row that presses the key builds its agent with a cell of
+    /// its own ([`Self::with_hold`]) and presses THAT, so the press reaches its own agent and
+    /// nothing else. The operator's own agent keeps the process cell: `jack-cli` presses it and must
+    /// go on pressing it.
+    hold: Option<Arc<jack_graph::workers::PoolHold>>,
     prompts: Option<PromptQueue>,
     /// #220: the dynmem fold's recall source (the transcript tier). `None` until [`Self::with_dynmem`]
     /// arms it, which keeps every request byte-identical to today (fail-open, invariant 3).
@@ -5864,9 +5880,48 @@ struct CountPending<'a> {
     heads: Vec<PendingCount>,
     /// The model ended the turn itself, so still-waiting heads fold `stop` rather than nothing.
     ended: bool,
+    /// #957 acting half: the advice handed at a failure and still waiting for the call it is to be
+    /// read against. One at a time — settled by the next call, then the slot is cleared.
+    advised: Option<PendingAdvice>,
+    /// The count rows read once for the run, so the seam does no file read per failure. `None`
+    /// until the first failure asks; both arms read, so the A/B is not two different costs.
+    rows: Option<Vec<crate::reasoning::CountRecord>>,
+}
+
+/// A handed advice line, waiting for the call that answers it (#957 acting half).
+///
+/// A copy of the FAILED call travels with it, so the answering call can be placed against it by the
+/// same `kind_of` the count uses — the advice is settled from the call's kind, never from prose.
+struct PendingAdvice {
+    /// The kind the line was written about — the repeat the model was about to make.
+    repeated: crate::call_kind::Kind,
+    /// The kind the line offered instead.
+    better: crate::call_kind::Kind,
+    /// The failed call the line was about, for the comparison.
+    tool: String,
+    input: serde_json::Value,
+    class: crate::tool_failure::FailureClass,
 }
 
 impl CountPending<'_> {
+    /// The run's count rows, read once at the first failure that asks (#957 acting half).
+    ///
+    /// A read fault is the shipped silence — an advice that cannot be read is not an advice — and it
+    /// is cached as an empty list so a dead store is not re-read on every failure after it.
+    fn rows(&mut self) -> &[crate::reasoning::CountRecord] {
+        if self.rows.is_none() {
+            let scope = crate::reasoning::count_scope();
+            let read = self
+                .window
+                .map(|window| window.lesson_store().counts(&scope))
+                .transpose()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            self.rows = Some(read);
+        }
+        self.rows.as_deref().unwrap_or_default()
+    }
     /// Fold `kind` for `head`, with `blocked` from the follow-up's OWN result.
     fn fold(
         &mut self,
@@ -5920,6 +5975,16 @@ impl Agent {
             reports: None,
             report_fold: ReportFold::default(),
             peer_inbox: None,
+            // #953: a fresh cell per agent under `cfg(test)`, so no row can hear a neighbour's key.
+            // The PRODUCT keeps the process cell, which is what `jack-cli` presses — a row that
+            // pins that default cannot run here, because `cfg!(test)` is on for the lib tests; it
+            // lives in `crates/jack-core/tests/953_the_process_hold_is_the_default.rs`. A row that
+            // presses the process key itself asks for it back with `on_the_process_hold()`.
+            hold: if cfg!(test) {
+                Some(Arc::new(jack_graph::workers::PoolHold::new()))
+            } else {
+                None
+            },
             prompts: None,
             recall: None,
             fold_cache: Mutex::new(jack_dynmem::FoldCache::new()),
@@ -6064,6 +6129,37 @@ impl Agent {
     #[must_use]
     pub fn with_memory_capture(mut self, capture: MemoryCapture) -> Self {
         self.memory = Some(capture);
+        self
+    }
+
+    /// #953: give this agent the stop/answer cell it should ask. Default is the process-wide cell
+    /// (see [`Self::hold`]); a test row that presses the key passes its own so the press cannot
+    /// reach any other row's agent.
+    #[must_use]
+    pub fn with_hold(mut self, hold: Arc<jack_graph::workers::PoolHold>) -> Self {
+        self.hold = Some(hold);
+        self
+    }
+
+    /// #953: the cell this agent asks for the stop and the answer-stop counter — its own when one
+    /// was given, else the process-wide cell the operator's key presses.
+    fn hold(&self) -> &jack_graph::workers::PoolHold {
+        // `match` rather than `unwrap_or_else`: the process cell is `&'static` while an own cell
+        // borrows `self`, and the chain would unify to `'static`.
+        match &self.hold {
+            Some(own) => own,
+            None => jack_graph::workers::process_hold(),
+        }
+    }
+
+    /// #953: drop the agent's own cell and ask the process-wide one instead — the PRODUCT default,
+    /// which under `cfg(test)` is no longer the automatic one. For the rows that PRESS the key
+    /// themselves: they press `process_hold()`, so their agent has to read it, and they keep the
+    /// lock (`pool_serial`/`pool_hold_cell`) that keeps other rows out meanwhile.
+    #[cfg(test)]
+    #[must_use]
+    pub fn on_the_process_hold(mut self) -> Self {
+        self.hold = None;
         self
     }
 
@@ -6423,8 +6519,13 @@ impl Agent {
         // this would read `Operator` on an untrusted turn and lose the taint silently, exactly the
         // bug being fixed. The guard drops on return; the capture has already taken its copy.
         let _origin = self.enter_tool_origin_scope();
-        let report =
-            crate::graph_workers::run_graph_workers(journal, claims.clone(), execute.as_ref()).ok();
+        let report = crate::graph_workers::run_graph_workers_held(
+            journal,
+            claims.clone(),
+            execute.as_ref(),
+            self.hold(),
+        )
+        .ok();
         self.note_pool_report(report.as_ref());
         report
     }
@@ -6442,7 +6543,7 @@ impl Agent {
     /// `await_graph_pool` SPAWNS one whenever a prompt queue is armed — which in the CLI is always.
     /// When only the synchronous path gated, the stop was never consulted on the real path.
     fn pool_may_dispatch(&self) -> bool {
-        let stopped_at = crate::graph_workers::pool_stopped_at();
+        let stopped_at = self.hold().stopped_at();
         if stopped_at == 0 {
             return true;
         }
@@ -6493,6 +6594,7 @@ impl Agent {
             journal.clone(),
             claims.clone(),
             std::sync::Arc::clone(execute),
+            self.hold.clone(),
         ))
     }
 
@@ -8170,6 +8272,8 @@ impl Agent {
             session: self.config.session_id.clone(),
             heads: Vec::new(),
             ended: false,
+            advised: None,
+            rows: None,
         };
         // #318: the tries this RUN has watched fail on a signature the store's own counts do not
         // carry. The store's only writer is a clear, so a pick that was retried and failed again
@@ -8576,7 +8680,7 @@ impl Agent {
             if jack_provider::debug::enabled() {
                 jack_provider::debug::log(&format!(
                     "gate932: LOOPTOP now={}",
-                    jack_graph::workers::answer_stop_generation()
+                    self.hold().answer_stop_generation()
                 ));
             }
             // #306 S2: a cancel requested between model calls ends the turn before the next
@@ -8997,11 +9101,11 @@ impl Agent {
             // retry loop rather than inside it (twice-checked row: a key during the retry pause
             // leaves the answer's `Bash` unrun). A request assembled AFTER the key carries the stop
             // line and its calls run.
-            let round_stop_seen = jack_graph::workers::answer_stop_generation();
+            let round_stop_seen = self.hold().answer_stop_generation();
             if jack_provider::debug::enabled() {
                 jack_provider::debug::log(&format!(
                     "gate932: SEND round={round_stop_seen} now={}",
-                    jack_graph::workers::answer_stop_generation()
+                    self.hold().answer_stop_generation()
                 ));
             }
             // #290: the primary call is first retried in place on TRANSIENT failures (502/503/504
@@ -10778,12 +10882,21 @@ impl Agent {
                 // reasoning agent answered with a pick, so a clean round carries no extra block and a
                 // run with the gate off cannot reach the consult at all.
                 let mut recovery_line: Option<String> = None;
+                // #957 acting half (#1018 review 4): the situations this TURN has already been
+                // advised on. A long turn with twenty failed searches would otherwise carry the same
+                // sentence twenty times — the situation is the unit, not the failure. Declared beside
+                // `recovery_line`, so it is cleared at the same place: the turn boundary.
+                let mut count_advised_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                // #957 acting half: the count advice handed at this round's first failure, kept so
+                // the NEXT call can be logged against it. Taken out of the slot and put back empty,
+                // so at most one call per line is measured — the one the line was written for.
+                let mut count_advice_pending = std::mem::take(&mut count_pending.advised);
                 // #942: the keyed round's own calls are admitted by the dispatch gate — it exists
                 // to answer the key, so a `Agent` call in it may hand off (measured: without this
                 // the round ran and every dispatch was refused, `agent refused, stop in force`).
                 // False for a round that began before the key, whose calls stay refused.
-                let round_began_after_key =
-                    !jack_graph::workers::answer_was_stopped(round_stop_seen);
+                let round_began_after_key = !self.hold().answer_was_stopped(round_stop_seen);
                 // #957 D: every failure still waiting when this reply ARRIVED, taken out of the slot
                 // before the loop so only the FIRST call of the reply can answer them. Calls standing
                 // in one reply were all written before any of their results was known, so the second
@@ -10801,11 +10914,11 @@ impl Agent {
                     // Read per call and not once per round: the key can land anywhere inside it.
                     // A call skipped here never ran, so it answers no waiting failure (#957 D): the heads in
                     // `answering` are not taken, and the operator's stop is not the model ending the turn.
-                    if jack_graph::workers::answer_was_stopped(round_stop_seen) {
+                    if self.hold().answer_was_stopped(round_stop_seen) {
                         if jack_provider::debug::enabled() {
                             jack_provider::debug::log(&format!(
                                 "gate932: SKIP {name} round={round_stop_seen} now={}",
-                                jack_graph::workers::answer_stop_generation()
+                                self.hold().answer_stop_generation()
                             ));
                         }
                         results.push(ContentBlock::ToolResult {
@@ -10853,6 +10966,7 @@ impl Agent {
                     }
                     // #229: report the call the instant it is assembled, BEFORE it executes — so a
                     // long-running tool does not hide its own call until the turn ends.
+                    //
                     if let Some(obs) = observer {
                         obs.tool_call(&id, &name, &input);
                     }
@@ -11198,12 +11312,12 @@ impl Agent {
                         if let Some(window) =
                             self.reasoning.as_ref().filter(|w| w.settings().is_on())
                         {
-                            let failure = crate::tool_failure::classify_result(
+                            let failure_class = crate::tool_failure::classify_result(
                                 &out.content,
                                 out.harness_authored,
                                 out.refusal,
-                            )
-                            .tag();
+                            );
+                            let failure = failure_class.tag();
                             // #206: this call is one of the round's failures, and whether it was
                             // REFUSED rather than judged and failed is the distinction the steer
                             // turns on — a refusal says nothing about the task, a failure is the
@@ -11233,6 +11347,45 @@ impl Agent {
                                 situation_key: situation_key.as_deref().unwrap_or_default(),
                             };
                             let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
+                            // #957 acting half: ONE code-derived line, and only when the counts say
+                            // the unchanged repeat is over the bar as bad. Placed before the
+                            // consult so the numbers are in hand even for a round the reasoning
+                            // agent answers nothing on, and after the key is stamped so it names
+                            // the situation the failure is really in.
+                            //
+                            // Both arms read the rows; only this line is behind the switch, so the
+                            // A/B compares two runs that paid the same price.
+                            //
+                            // Once per situation and turn (#1018 review 4): a long turn with twenty
+                            // failed searches would otherwise carry the same sentence twenty times.
+                            // The situation is the unit, and the whole sentence is the situation's —
+                            // repeated failures of the same key add nothing.
+                            if window.settings().counts_act {
+                                let rows = count_pending.rows().to_vec();
+                                if let Some(advice) = situation_key.as_deref().and_then(|key| {
+                                    crate::count_advice::advise_once(
+                                        &rows,
+                                        key,
+                                        crate::call_kind::Kind::Retry,
+                                        &mut count_advised_keys,
+                                    )
+                                }) {
+                                    recovery_line = append_directive(recovery_line, &advice.line);
+                                    jack_provider::debug::log(&format!(
+                                        "counts-act: advised key={} repeated={} better={}",
+                                        situation_key.as_deref().unwrap_or_default(),
+                                        advice.repeated.as_str(),
+                                        advice.better.as_str(),
+                                    ));
+                                    count_advice_pending = Some(PendingAdvice {
+                                        repeated: advice.repeated,
+                                        better: advice.better,
+                                        tool: name.clone(),
+                                        input: input.clone(),
+                                        class: failure_class.clone(),
+                                    });
+                                }
+                            }
                             if let Some(consultation) = window.consult_recovery(seq, &state) {
                                 // The verdict is honoured by naming the option's KIND to the model,
                                 // never by taking an action itself: the harness cannot retry a call
@@ -11713,6 +11866,10 @@ impl Agent {
                     // exclusion, in the one place it can be applied.
                     if let Some((next_name, next_input)) = answer_to {
                         let next = crate::call_kind::Call::new(&next_name, &next_input);
+                        // #957 acting half: the kind THIS call took vs. the one the advice named.
+                        // Taken from the first head that places the call — they all compare against
+                        // the same next call, so the answer is the same for every one of them.
+                        let mut took: Option<crate::call_kind::Kind> = None;
                         for head in std::mem::take(&mut answered) {
                             let failed = crate::call_kind::Call::new(&head.tool, &head.input);
                             let kind = crate::call_kind::kind_of(
@@ -11725,6 +11882,9 @@ impl Agent {
                                 Some(kind) => {
                                     let guard =
                                         crate::call_kind::around_guard(failed, &head.class, next);
+                                    if took.is_none() {
+                                        took = Some(kind);
+                                    }
                                     count_pending.fold(head, kind, call_failed, guard);
                                 }
                                 // The refused follow-up never ran, so it says nothing about the
@@ -11732,6 +11892,25 @@ impl Agent {
                                 None => count_pending.heads.push(head),
                             }
                         }
+                    }
+                    // #957 acting half: settle the advisory against what THIS call actually did,
+                    // and log both facts — whether it was followed and whether it failed — so the
+                    // A/B reads from the logs alone. The call's kind is `kind_of`'s, the same
+                    // function the count uses, against the advice's own failed call.
+                    if let Some(advice) = count_advice_pending.take() {
+                        let failed = crate::call_kind::Call::new(&advice.tool, &advice.input);
+                        let took = crate::call_kind::kind_of(
+                            failed,
+                            &advice.class,
+                            Some(crate::call_kind::Call::new(&name, &input)),
+                            failure_class.as_ref(),
+                        );
+                        jack_provider::debug::log(&crate::count_advice::outcome_line(
+                            advice.repeated,
+                            advice.better,
+                            took,
+                            call_failed,
+                        ));
                     }
                     // The old heads are folded by now, so only here may this call take its place.
                     if let Some(armed) = armed.take() {
@@ -15402,7 +15581,7 @@ impl Agent {
     /// the stop then excuses nothing. A stop the lead has already been released from (it read a
     /// newer operator message) is lifted and this is inert.
     fn stopped_end_reason(&self) -> Option<String> {
-        if !jack_graph::workers::pool_is_stopped() || jack_graph::workers::pool_may_lift_stop() {
+        if !self.hold().is_stopped() || self.hold().has_read_past_stop() {
             return None;
         }
         // The UNTRUNCATED count (#942 review F-1): the cap is on the titles, so `open.len()` after
@@ -15540,8 +15719,8 @@ impl Agent {
         // a ctrl+k exactly as the lead's `TodoWrite` does. Reached only once the plan was journaled,
         // so a plan the journal refused (and the declines above) lift nothing. Same read condition:
         // a split made before the lead read the message is a split for text still sitting queued.
-        if crate::graph_workers::pool_may_lift_stop() {
-            crate::graph_workers::resume_pool();
+        if self.hold().has_read_past_stop() {
+            self.hold().resume();
         }
         let mut text = String::from("The plan was re-decomposed into these subtasks:\n");
         for (index, node) in decomposition.nodes.iter().enumerate() {
@@ -17394,10 +17573,10 @@ impl Agent {
     /// stop yet (#932 review). So the guard is `delivered > stopped_at`, not merely "a message was
     /// ever delivered".
     fn append_stop_line(&self, out: &mut Vec<Message>) {
-        if self.config.agent_id.is_some() || !jack_graph::workers::pool_is_stopped() {
+        if self.config.agent_id.is_some() || !self.hold().is_stopped() {
             return;
         }
-        let stopped_at = jack_graph::workers::pool_stopped_at();
+        let stopped_at = self.hold().stopped_at();
         let seq = self
             .prompts
             .as_ref()
@@ -21000,6 +21179,10 @@ impl Agent {
         // child this same text is the parent's instruction handed down, not the operator arriving.
         if owner == LEAD_OWNER && folded_operator_seq > 0 {
             queue.note_operator_read(folded_operator_seq);
+            // #953: and into THIS agent's own cell, which is what its asks read once it has one.
+            // The queue cannot do it — it has no agent — so it is done at the seam that owns both.
+            // Harmless with no own cell: it is then the same process cell the queue just wrote.
+            self.hold().note_read(folded_operator_seq);
         }
         for (rank, (prompt_origin, batch)) in buckets {
             let texts: Vec<String> = batch.iter().map(|(text, _, _)| text.clone()).collect();
@@ -27389,6 +27572,9 @@ mod tests {
         )
         .with_graph_journal(Some(journal))
         .with_graph_workers(execute, claims_dir)
+        // Its callers press the process-wide key, so the agent has to read it; they hold
+        // `pool_hold_cell()` for the duration, so no other row can disturb them meanwhile.
+        .on_the_process_hold()
     }
 
     /// #977 item 5, the load-bearing row: **a done row's report is in the lead's NEXT request.**
@@ -28062,6 +28248,8 @@ mod tests {
         .with_criteria_deriver(Some(
             Arc::new(FixedDeriver(criteria)) as Arc<dyn crate::verify::CriteriaDeriver>
         ))
+        // Its callers press the process-wide key and hold `pool_hold_cell()` meanwhile.
+        .on_the_process_hold()
     }
 
     /// An open (`None`-state) subtask, as the key leaves it behind.
@@ -35330,6 +35518,101 @@ mod tests {
         );
     }
 
+    /// #953: a key pressed in ANOTHER conversation must not skip this agent's calls. The press lands
+    /// on the process cell (hold A — what a neighbour row, or another session in this process, holds)
+    /// while this agent asks a cell of its own (hold B), exactly as a row that presses the key builds
+    /// one.
+    ///
+    /// The defect is that EVERY ask read the process cell, so a neighbour's key ended this agent's
+    /// answer too: its second call was answered `stopped by the operator` and never ran. The press is
+    /// made INSIDE the first call, so the second one is assembled and executed after it — a change to
+    /// the counter is unavoidable for a reader of hold A, and ignorable only for a reader of hold B.
+    ///
+    /// Deterministic, no statistics: one press, two calls, one order.
+    #[tokio::test]
+    async fn a_press_on_another_cell_does_not_end_this_agents_answer() {
+        // A THIRD cell: neither the agent's own nor the process-wide one, so the row needs no lock.
+        // A lock is owed only by a row that presses the process cell that other rows read.
+        let neighbour = std::sync::Arc::new(jack_graph::workers::PoolHold::new());
+        struct Presser(
+            std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+            std::sync::Arc<jack_graph::workers::PoolHold>,
+        );
+
+        #[async_trait]
+        impl ToolRunner for Presser {
+            async fn run(&self, call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+                self.0.lock_ok().push(call_id.to_string());
+                // The neighbour's key, on its own third cell, while this answer is between calls.
+                self.1.stop(1);
+                ToolOutput {
+                    refusal: None,
+                    harness_authored: false,
+                    floor_refused: false,
+                    guard_refused: false,
+                    content: "ok".into(),
+                    blocks: None,
+                    transcript: None,
+                    is_error: false,
+                    outcome: None,
+                }
+            }
+        }
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = two_read_file_calls_then_a_close();
+        // Its OWN cell (hold B), fresh, so a previous row's press is not the change this row measures.
+        let own = std::sync::Arc::new(jack_graph::workers::PoolHold::new());
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(Presser(seen.clone(), neighbour)),
+        )
+        .with_hold(own);
+        agent.run(vec![]).await.expect("stub turn runs");
+        assert!(
+            seen.lock_ok().contains(&"call_b".to_string()),
+            "a key pressed on ANOTHER cell (hold A) ended this agent's answer: its second call was \
+             answered `stopped by the operator` and never ran. An agent asks the cell it holds, so \
+             only that cell's press may end its answer. saw {:?}",
+            seen.lock_ok()
+        );
+    }
+
+    /// `read_file` call A, call B, then a closing text round — the shape the rows below drive.
+    fn two_read_file_calls_then_a_close() -> StubProvider {
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "call_a".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::ToolCallDelta {
+                    id: "call_b".into(),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(vec![
+                Event::TextDelta {
+                    text: "done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])
+    }
+
     // ---- #942 point A: the key ends the ANSWER it lands in -------------------------------
     //
     // The reported shape: an answer with two `Bash` calls, ctrl+k pressed during the first. The
@@ -35425,7 +35708,10 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_tools(vec![bash_tool()], Box::new(StoppingRunner(seen.clone())));
+        .with_tools(vec![bash_tool()], Box::new(StoppingRunner(seen.clone())))
+        // It presses the process-wide key from inside the call, so it must read that cell; the
+        // row holds `pool_serial()` for the duration.
+        .on_the_process_hold();
 
         let result = agent.run(vec![]).await.expect("stub turn runs");
 
@@ -35484,7 +35770,10 @@ mod tests {
                 ..Default::default()
             },
         )
-        .with_tools(vec![bash_tool()], Box::new(StoppingRunner(seen.clone())));
+        .with_tools(vec![bash_tool()], Box::new(StoppingRunner(seen.clone())))
+        // It presses the process-wide key from inside the call, so it must read that cell; the
+        // row holds `pool_serial()` for the duration.
+        .on_the_process_hold();
 
         let result = agent.run(vec![]).await.expect("stub turn runs");
         // Prefix, not equality: the loop may append a hint to a call's own output, and the point

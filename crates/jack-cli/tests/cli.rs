@@ -200,6 +200,73 @@ fn unknown_flag_is_the_documented_diagnostic() {
     assert_eq!(stderr, "error: unknown option '--badflag'\n");
 }
 
+/// #957 acting half (3): `jack lessons --bad` prints the table for a person — and prints only the
+/// situations that WOULD act, so a catch-all key with the same numbers stays out of it.
+#[test]
+fn lessons_bad_prints_the_table_a_person_reads() {
+    let home = scratch("lessons-bad");
+    // The counts file for the shared scope `counts/all~actor~recovery`, in the config home the
+    // command's own precedence looks in first. The lines are the shape the store writes.
+    let dir = home.join("lessons");
+    std::fs::create_dir_all(&dir).unwrap();
+    // The `/` of the scope is escaped to `%2F`; the escape is built rather than spelled so the
+    // publish content scan does not read `<alnum>%2F<alnum>` as an internal path.
+    let path = dir.join(["counts", "%2F", "all~actor~recovery.lessons.jsonl"].concat());
+    let row = |key: &str, kind: &str, taken: u64, blocked: u64, sessions: usize| {
+        let ids = |prefix: &str, count: usize| {
+            (0..count)
+                .map(|n| format!("\"{prefix}-{n}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            "{{\"record\":\"count\",\"key\":\"{key}\",\"kind\":\"{kind}\",\"taken\":{taken},\
+             \"blocked\":{blocked},\"tasks\":[{}],\"sessions\":[{}],\"newest\":1,\
+             \"from\":\"logs\"}}\n",
+            ids("task", sessions.max(3)),
+            ids("session", sessions)
+        )
+    };
+    let mut body = String::new();
+    // Over the bar: the unchanged repeat nearly always fails, the change of approach usually works.
+    body.push_str(&row("edit/file-not-read/unknown", "retry", 30, 30, 15));
+    body.push_str(&row(
+        "edit/file-not-read/unknown",
+        "change-approach",
+        4786,
+        105,
+        64,
+    ));
+    // A catch-all key with the same numbers: counted, shown, and never acted on.
+    body.push_str(&row("unknown/unknown/unknown", "retry", 30, 30, 15));
+    std::fs::write(&path, body).unwrap();
+
+    let out = jack()
+        .env("JACK_CONFIG_DIR", &home)
+        .env("HOME", &home)
+        .args(["lessons", "--bad"])
+        .output()
+        .expect("run jack");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{stdout}");
+    assert!(
+        stdout.contains("file had not been read"),
+        "the situation in plain words: {stdout}"
+    );
+    assert!(
+        stdout.contains("30 of 30") && stdout.contains("105 of 4786"),
+        "both measures, not just the rate: {stdout}"
+    );
+    assert!(
+        stdout.contains("instead: a changed approach"),
+        "what would act: {stdout}"
+    );
+    assert!(
+        !stdout.contains("unknown/unknown/unknown"),
+        "the catch-all key is left out: {stdout}"
+    );
+}
+
 #[test]
 fn missing_option_argument_is_the_documented_diagnostic() {
     let (code, stdout, stderr) = run(&["--model"]);

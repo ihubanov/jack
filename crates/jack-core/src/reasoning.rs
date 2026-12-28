@@ -478,6 +478,14 @@ pub struct ReasoningSettings {
     /// arms that compare those calls thinking off against on. The rewrite ladder is NOT affected:
     /// its per-rung modes stay as the ladder declares them.
     pub side_thinking: &'static str,
+    /// #957 acting half: hand ONE code-derived line at the recovery seam when the counts say the
+    /// unchanged repeat keeps failing ([`crate::count_advice::ENV_REASONING_COUNTS_ACT`]). Off by
+    /// default and shipped that way.
+    ///
+    /// The counting itself runs in BOTH arms — only the line is behind this switch — so the A/B
+    /// reads from the logs alone whether a line changed the next call's outcome. It changes what is
+    /// shown, never what is picked, so the pick stays the model's either way.
+    pub counts_act: bool,
 }
 
 impl Default for ReasoningSettings {
@@ -501,6 +509,7 @@ impl Default for ReasoningSettings {
             stops_swap: false,
             stops_force: false,
             side_thinking: SIDE_THINKING_DEFAULT,
+            counts_act: false,
         }
     }
 }
@@ -555,6 +564,11 @@ impl ReasoningSettings {
         }
         if let Some(value) = get(ENV_REASONING_SIDE_THINKING) {
             settings.side_thinking = side_thinking_or_default(&value);
+        }
+        // #957 acting half. Read through the advice module's own constant, beside the counting it
+        // switches: the count runs either way, only the line is behind it.
+        if let Some(value) = get(crate::count_advice::ENV_REASONING_COUNTS_ACT) {
+            settings.counts_act = truthy(&value);
         }
         // #318: the stop refusal and its swap sub-arm. The same `truthy` parser as their siblings,
         // so `0` is off and `1` is on rather than a third spelling of "off" existing here alone.
@@ -2834,6 +2848,15 @@ impl ReasoningWindow {
     #[must_use]
     pub fn decision_counters(&self) -> Arc<DecisionCounters> {
         Arc::clone(&self.counters)
+    }
+
+    /// #957 acting half: the store the count rows are READ back from at the seam.
+    ///
+    /// The seam holds its own copy in the window; the loop needs the same handle and no second one
+    /// is built, so an advice reads the rows its own run is writing to.
+    #[must_use]
+    pub fn lesson_store(&self) -> Arc<dyn LessonStorage> {
+        Arc::clone(&self.store)
     }
 
     /// #721: the model the directive and decision calls are made against.

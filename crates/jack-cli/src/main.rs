@@ -1236,6 +1236,15 @@ enum TopSubcommand {
         #[arg(long = "json", action = ArgAction::SetTrue)]
         json: bool,
     },
+    // (#957 acting half). Jack's OWN command: it ACTS — it reads the count rows and prints the table
+    // behind the recovery line. VISIBLE in `--help`, because an operator must be able to see what
+    // would act before switching the acting on.
+    /// Show what the counts say about calls that failed, and what would act on them
+    Lessons {
+        /// Only the situations whose bad kind is over the bar, worst first.
+        #[arg(long = "bad", action = ArgAction::SetTrue)]
+        bad: bool,
+    },
     // (#170, surface parity S8). Jack's OWN command: it ACTS (`mcp list` reports server health)
     // rather than refuses. VISIBLE in `--help` — `mcp` is advertised as a top-level command with its
     // own subtree, a core surface item, not a #155 refusal; see the dispatch in `run`.
@@ -1524,6 +1533,12 @@ fn refused_reason(cmd: &TopSubcommand) -> &'static str {
         TopSubcommand::Hooks { .. } => {
             // #739: `hooks` ACTS; same reasoning as `skills` above.
             unreachable!("`hooks` acts; refused_reason is never called with TopSubcommand::Hooks")
+        }
+        TopSubcommand::Lessons { .. } => {
+            // #957: `lessons` ACTS; same reasoning as `skills` above.
+            unreachable!(
+                "`lessons` acts; refused_reason is never called with TopSubcommand::Lessons"
+            )
         }
         #[cfg(feature = "live-transport")]
         TopSubcommand::Mcp { .. } => {
@@ -1875,7 +1890,43 @@ async fn run(mut cli: Cli) -> ExitCode {
         }
         return ExitCode::SUCCESS;
     }
-    // #172/#158/#280: a top-level COMMAND with `--plugin-dir` REFUSES — and this guard must sit
+    // #957 acting half: `lessons` ACTS too. It reads the count rows and prints the table behind the
+    // recovery line, so an operator can see what would act before switching the acting on.
+    if let Some(TopSubcommand::Lessons { bad }) = &cli.command {
+        use jack_core::reasoning::LessonStorage as _;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let home = vitals::config_home().unwrap_or_else(|| PathBuf::from("."));
+        // The same precedence `turn::run_lessons_root` applies, resolved here because that module is
+        // gated behind `live-transport` and this command must work in a default build.
+        let configured =
+            jack_config::lessons_setting(&jack_config::SettingsLayers::resolve(&cwd, &home));
+        let root = configured
+            .or_else(|| jack_config::env_first_set(jack_config::LESSONS_DIR_KEYS))
+            .map(PathBuf::from)
+            .map(|dir| {
+                if dir.is_relative() {
+                    cwd.join(dir)
+                } else {
+                    dir
+                }
+            })
+            .unwrap_or_else(|| home.join(jack_core::reasoning::LESSONS_DIR));
+        let store = jack_core::reasoning::LessonFileStore::open(root);
+        let scope = jack_core::reasoning::count_scope();
+        match store.counts(&scope) {
+            Ok(rows) if *bad => print!("{}", jack_core::count_advice::render(&rows)),
+            Ok(rows) => println!(
+                "{} count rows. Use --bad for the situations over the bar.",
+                rows.len()
+            ),
+            Err(error) => {
+                eprintln!("jack: lessons: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+    // #172/#158/#280: a top-level COMMAND with `--plugin-dir` REFUSES
     // ABOVE EVERY acting arm. `sage`, `mcp` and `plugin` each `return`, so a guard below any of
     // them silently discards the flag (measured: `--plugin-dir R sage wipe`, `--plugin-dir R mcp
     // list`, `--plugin-dir R plugin`). The first #280 pass put this above `mcp`/`plugin` but left

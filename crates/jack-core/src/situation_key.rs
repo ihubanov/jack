@@ -380,14 +380,25 @@ pub fn key_of(tool: &str, class: Option<&FailureClass>, command: Option<&str>) -
     class.map(|class| key(tool, class, command))
 }
 
-/// Whether a key is a catch-all: any part `unknown` or `other`, so it names no situation.
+/// Whether a key names no situation — the TOOL or the CLASS is `unknown`/`other`.
+///
+/// The family is deliberately not consulted. Only a `Bash` call has a command to read a family from;
+/// every other tool is keyed `…/family=unknown` BY CONSTRUCTION ([`key`]), so treating an unknown
+/// part as catch-all silently excluded `edit`, `read` and `write` from ever acting — including the
+/// measured row that must act (`edit/file-not-read/unknown`). A key with an unknown tool or an
+/// unknown class still names nothing and stays catch-all, `unknown/unknown/unknown` included.
 ///
 /// Such a row is COUNTED and only never ACTS — the threshold leaves it out, the writer does not. That
 /// is why the fill keeps it too: one decision in one place, so the live table and the filled history
 /// name the same situations and a reader can compare them.
 #[must_use]
 pub fn catch_all(key: &str) -> bool {
-    key.split('/').any(|part| part == UNKNOWN || part == OTHER)
+    let Some((tool, class, _family)) = key_parts(key) else {
+        return key.split('/').any(|part| part == UNKNOWN || part == OTHER);
+    };
+    [tool, class]
+        .iter()
+        .any(|part| *part == UNKNOWN || *part == OTHER)
 }
 
 /// Split a key into `(tool, class, family)` — from the RIGHT, because the tool part may itself hold
@@ -404,6 +415,28 @@ pub fn key_parts(key: &str) -> Option<(&str, &str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #957 acting half: the family part is `unknown` for every tool that carries no command, so it
+    /// must NOT make a key catch-all — the measured over-bar row is `edit/file-not-read/unknown`, and
+    /// reading the family as catch-all kept every `edit`/`read`/`write` situation from ever acting.
+    #[test]
+    fn a_family_of_unknown_is_not_by_itself_a_catch_all() {
+        assert!(
+            !catch_all("edit/file-not-read/unknown"),
+            "a real edit situation"
+        );
+        assert!(
+            !catch_all("read/nonzero-exit/unknown"),
+            "a real read situation"
+        );
+        assert!(!catch_all("bash/nonzero-exit/search"), "a family it has");
+        // The parts that DO name nothing still do, `unknown/unknown/unknown` included.
+        assert!(catch_all("unknown/unknown/unknown"));
+        assert!(catch_all("bash/unknown/search"), "no class placed");
+        assert!(catch_all("other/nonzero-exit/read"), "no tool placed");
+        // An unplaced family is like `unknown` here: the tool and the class still name the situation.
+        assert!(!catch_all("bash/nonzero-exit/other"));
+    }
 
     /// #957 A RED: a key is a FIELD of closed parts, never a sentence. Three failed calls in the
     /// same tool and class, from three different kinds of command, must give three different keys —
