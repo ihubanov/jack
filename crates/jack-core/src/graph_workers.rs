@@ -275,7 +275,7 @@ pub fn run_ready<F>(
 where
     F: Fn(&str) -> Result<Spent, Failure> + Sync,
 {
-    run_ready_with_cancel(journal, claims_dir, execute, None)
+    run_ready_with_cancel(journal, claims_dir, execute, None, None)
 }
 
 /// #744: [`run_ready`] with a cancel flag the caller can set to stop the pool claiming new rows.
@@ -288,6 +288,8 @@ fn run_ready_with_cancel<F>(
     claims_dir: impl Into<PathBuf>,
     execute: F,
     cancel: Option<&AtomicBool>,
+    // #953: the stop cell the round's workers ask — the agent's own, or `None` for the process one.
+    hold: Option<&jack_graph::workers::PoolHold>,
 ) -> Result<RunReport, PoolError>
 where
     F: Fn(&str) -> Result<Spent, Failure> + Sync,
@@ -346,7 +348,10 @@ where
             // production pool is built — a round reached through any caller is stopped by the same
             // key, and the cancel below still wins over a hold so a teardown is never kept waiting.
             // Nothing parks on it: a stopped round ENDS at its own claim seam and returns.
-            .with_hold(jack_graph::workers::process_hold());
+            .with_hold(match hold {
+                Some(own) => own,
+                None => jack_graph::workers::process_hold(),
+            });
         let pool = match cancel {
             Some(flag) => pool.with_cancel(flag),
             None => pool,
@@ -2078,6 +2083,7 @@ pub fn spawn_graph_workers(
     journal: Journal,
     claims_dir: PathBuf,
     execute: GraphExecute,
+    hold: Option<std::sync::Arc<jack_graph::workers::PoolHold>>,
 ) -> BackgroundRound {
     let captured_origin = jack_perm::peer_origin::capture();
     let state = std::sync::Arc::new(RoundState {
@@ -2097,6 +2103,7 @@ pub fn spawn_graph_workers(
             move |id, brief, writes, iso| execute(id, brief, writes, iso),
             Some(cancel),
             captured_origin,
+            hold.as_deref(),
         )
         .ok();
         *thread_state
@@ -2141,7 +2148,21 @@ pub fn run_graph_workers(
     // because that is where the turn's real scope is installed. `run_graph_workers` is synchronous,
     // so its caller is the thread that holds it.
     let captured = jack_perm::peer_origin::capture();
-    run_graph_workers_with_cancel(journal, claims_dir, execute, None, captured)
+    run_graph_workers_with_cancel(journal, claims_dir, execute, None, captured, None)
+}
+
+/// #953: [`run_graph_workers`] asking `hold` for the stop instead of the process-wide cell. The
+/// plain form above delegates with `None`, so its callers keep their signature and the program's
+/// behaviour is untouched.
+pub fn run_graph_workers_held(
+    journal: &Journal,
+    claims_dir: impl Into<PathBuf> + Send,
+    execute: impl Fn(&str, &str, Option<Vec<String>>, Option<crate::agents::Isolation>) -> SubtaskRun
+        + Sync,
+    hold: &jack_graph::workers::PoolHold,
+) -> Result<RunReport, PoolError> {
+    let captured = jack_perm::peer_origin::capture();
+    run_graph_workers_with_cancel(journal, claims_dir, execute, None, captured, Some(hold))
 }
 
 /// #744: [`run_graph_workers`] with a cancel flag the round's owner can set to stop new claims.
@@ -2165,6 +2186,8 @@ pub(crate) fn run_graph_workers_with_cancel(
         jack_perm::peer_origin::TurnOrigin,
         jack_perm::peer_origin::UntrustedText,
     )>,
+    // #953: the stop cell the round's workers ask — the agent's own, or `None` for the process one.
+    hold: Option<&jack_graph::workers::PoolHold>,
 ) -> Result<RunReport, PoolError> {
     let claims_dir: PathBuf = claims_dir.into();
     // #609: the width is decided per frontier inside `run_ready` (`safe_round`), never here.
@@ -2383,6 +2406,7 @@ pub(crate) fn run_graph_workers_with_cancel(
             })
         },
         cancel,
+        hold,
     )?;
     report.reasons = reasons.into_inner().unwrap_or_default();
     Ok(report)
@@ -4438,6 +4462,17 @@ mod tests {
 
     #[test]
     fn a_pooled_subtask_gets_its_prompt_and_yields_an_observation() {
+        // #953 follow-up: the brief is a process cell, so this row holds the same guard the rows
+        // that install or clear it hold, and installs a brief of its own — otherwise a concurrent
+        // setter lands in the prompt below, and with no brief at all the brief assertion is skipped
+        // and the row proves nothing on the point it exists for.
+        let _g = brief_guard();
+        set_session_brief(SessionBrief {
+            request: "the pooled thing in crates/jack-core".into(),
+            source: AskSource::Operator,
+            cwd: Some(PathBuf::from("/work/project")),
+            branch: None,
+        });
         let dir = scratch("pooled");
         let journal = Journal::new(dir.join("g.ndjson"));
         journal
@@ -4479,13 +4514,13 @@ mod tests {
             "the summary is the row's part: {:?}",
             sent[0]
         );
-        if let Some(brief) = session_brief() {
-            assert!(
-                sent[0].contains(&brief.request),
-                "the live brief is carried into the child: {:?}",
-                sent[0]
-            );
-        }
+        // Unconditional now: the row installed the brief above, so it can never be skipped.
+        let brief = session_brief().expect("the row installed its own brief");
+        assert!(
+            sent[0].contains(&brief.request),
+            "the live brief is carried into the child: {:?}",
+            sent[0]
+        );
         // #930: the rule, not the host's speed. The recorded time is the executor's own figure with
         // the measured one as a floor (#1229-1232), so an executor that takes longer than it admits
         // can only ever push the column UP. `== 7` held only while the host beat the reported 7;
