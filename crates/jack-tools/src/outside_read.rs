@@ -402,8 +402,7 @@ mod tests {
     /// Serialises the rows that install the hand-out RECORD. The store is one process-wide `static`,
     /// so two parallel rows would otherwise overwrite each other's record and assert across it.
     fn ledger_gate() -> std::sync::MutexGuard<'static, ()> {
-        static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        GATE.lock().unwrap_or_else(|e| e.into_inner())
+        crate::ledger::handed_out_gate()
     }
 
     /// A scratch config home WITH the four evidence folders, installed as this thread's home — and
@@ -598,6 +597,36 @@ mod tests {
         assert!(
             scope.admits(&ctx(root.path()), &own),
             "this session's own report must read with the gate closed: {}",
+            own.display()
+        );
+    }
+
+    /// #1015: a promoted foreground command's log is handed out, so it reads with the gate closed —
+    /// while another session's log of the same shape in the same folder does not.
+    ///
+    /// A promotion names its log to the model and the model reads it, and #996 lets a session read
+    /// exactly what it was handed — so a promotion that recorded nothing sends the model to a file
+    /// the closed gate refuses. The negative half matters: a folder rule alone cannot pass this row.
+    #[test]
+    fn a_promoted_commands_log_is_admitted_and_another_sessions_is_not() {
+        let root = scratch("promoted-root");
+        let (home, _homes, _record, _gate) = handed_home("promoted");
+        let jobs = home.path().join("cfg").join("jobs");
+        let foreign = jobs.join("shell-99-detached.log");
+        let own = jobs.join("shell-1-detached.log");
+        for path in [&foreign, &own] {
+            std::fs::write(path, b"x").expect("write");
+        }
+        let scope = SessionScope::new(ledger::new_created(), OutsideRead::closed());
+        assert!(
+            !scope.admits(&ctx(root.path()), &foreign),
+            "another session's promoted log must stay behind the closed gate: {}",
+            foreign.display()
+        );
+        ledger::record_handed_out(&ledger::session_handed_out(), &own);
+        assert!(
+            scope.admits(&ctx(root.path()), &own),
+            "the log of a command THIS session promoted must read with the gate closed: {}",
             own.display()
         );
     }

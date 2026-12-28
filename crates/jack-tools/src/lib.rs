@@ -33,6 +33,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -177,6 +178,19 @@ pub trait BackgroundShells: Send + Sync {
 
     /// A job has reached a terminal state: deposit its report and close its record.
     fn finished(&self, completion: ShellCompletion);
+
+    /// #1013: how long the operator's own oldest message has been waiting for this turn, or `None`
+    /// when nothing waits.
+    ///
+    /// A foreground call BLOCKS its thread, so with a silent command the operator's words sit
+    /// unseen until it ends — 41 of 569 measured messages waited over five minutes. The session
+    /// owns the queue and the tool cannot (the seam stays a leaf), so this is how the tool learns
+    /// to stand aside: with exactly the same `adopt_running` handover the wait budget already uses.
+    ///
+    /// The default is `None`, so a seam with no queue keeps every pre-#1013 path as it was.
+    fn prompt_wait(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// The execution context handed to every [`Tool::call`].
