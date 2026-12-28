@@ -8546,14 +8546,246 @@ fn arm_watcher_for_attach_with(home: &Path, bin: &Path) {
     if jack_core::scratch::watcher_is_live(home, home) {
         return;
     }
-    if read_sentinel_json(home).is_none() {
-        // The record is what says which node and which unit to guard. Without it a watcher could
-        // only guess, and a watcher that stops the wrong thing is worse than one that is late.
-        return;
-    }
-    let unit = scope_unit_of(home);
-    let node_pid = read_sentinel_json(home).as_ref().and_then(pid_of);
+    // The record says which node and which unit to guard, and is the normal answer.
+    let from_record = read_sentinel_json(home);
+    let (unit, node_pid) = match from_record {
+        Some(v) => (scope_unit_of(home), pid_of(&v)),
+        // #923 (5): NO record. The home is still here, so nothing removed it, and a node whose
+        // sentinel was lost — an older build never wrote one, a crash between the spawn and the
+        // write, an operator clearing the file — was unreachable for ever: the record lives INSIDE
+        // the home, so both this arm and the watcher's own-gone test read "gone" from the same
+        // absence, and no watcher was ever armed to end it. Take the node's identity from the
+        // PROCESS instead: the live `sage-gui serve` that names this home. With no such process
+        // there is nothing to guard.
+        // #923 (7): a lost record does NOT stop the arm any more. It used to: a node with a client
+        // was "in use", so nothing was armed. But "in use" is measured at one instant, and Jack
+        // talks in short requests — between two of them there is no connection although the node is
+        // in full use. Arming is cheap and the WATCHER is now the thing that decides, on all three
+        // signals held for [`NODE_IDLE_QUIET`], so this may arm in every case. With no node of ours
+        // there is still nothing to guard.
+        None => {
+            let Some(pid) = node_pid_for_home(home) else {
+                return;
+            };
+            (scope_unit_of(home), Some(pid))
+        }
+    };
     spawn_watchdog_with(home, unit.as_deref(), node_pid, bin);
+}
+
+/// The config home a process carries, by the same rule a session itself resolves (#923 (7)).
+///
+/// Lifted out of the environment like [`config_home_from`], so a session that spells its home as a
+/// bare `JACK_CONFIG_DIR` and one that only has `HOME` both answer, and both answer the way the
+/// session's own resolution would.
+#[cfg(unix)]
+fn config_home_of(pid: u64) -> Option<PathBuf> {
+    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let mut dir = None;
+    let mut home = None;
+    for entry in raw.split(|byte| *byte == 0) {
+        if let Some(value) = entry.strip_prefix(b"JACK_CONFIG_DIR=") {
+            dir = Some(String::from_utf8_lossy(value).into_owned());
+        } else if let Some(value) = entry.strip_prefix(b"HOME=") {
+            home = Some(PathBuf::from(String::from_utf8_lossy(value).into_owned()));
+        }
+    }
+    config_home_from(dir.as_deref(), home.as_deref())
+}
+
+/// Whether any live Jack session of ours keeps its state at the node home (or at the config home
+/// that contains it) (#923 (7)).
+///
+/// The counter-sign that survives a request gap: Jack talks to a node in SHORT requests, so five
+/// sessions using one node show no connection between two of them, while all five still wait here
+/// with this home as their own. Either spelling counts as the same session, because both are it —
+/// `~/.jack` *is* the config home whose `sage/` this is.
+///
+/// Our own pid is skipped: the watcher is not the session it guards. A zombie has no readable
+/// environ, so it stops counting the moment it can no longer use anything.
+#[cfg(unix)]
+fn jack_session_for_home(home: &Path) -> bool {
+    let Ok(target) = home.canonicalize() else {
+        return false;
+    };
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        if pid == u64::from(me) || !same_uid(pid) {
+            return false;
+        }
+        // It has to BE a Jack, not merely carry the variable: a shell that exported the same home
+        // is not a session.
+        if !proc_argv(pid)
+            .and_then(|argv| argv.first().cloned())
+            .is_some_and(|first| {
+                Path::new(&first)
+                    .file_name()
+                    .is_some_and(|name| name == "jack")
+            })
+        {
+            return false;
+        }
+        let Some(theirs) = config_home_of(pid) else {
+            return false;
+        };
+        let with_sage = theirs.join("sage");
+        [theirs.as_path(), with_sage.as_path()]
+            .iter()
+            .any(|candidate| {
+                candidate
+                    .canonicalize()
+                    .is_ok_and(|canonical| canonical == target)
+            })
+    })
+}
+
+#[cfg(not(unix))]
+fn jack_session_for_home(_home: &Path) -> bool {
+    false
+}
+
+/// The live `sage-gui serve` whose `SAGE_HOME` is `home`, if any (#923 (5)).
+///
+/// The fallback identity for a node with no sentinel. Same tests the leftover scan makes, minus the
+/// `gone` one: the home is present by assumption here, so only "is this a node of ours, for this
+/// home" has to be answered. Another uid's node is skipped for the same reason the scan spares it —
+/// we cannot signal what we do not own.
+#[cfg(unix)]
+fn node_pid_for_home(home: &Path) -> Option<u64> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    entries.flatten().find_map(|entry| {
+        let pid: u64 = entry.file_name().to_str()?.parse().ok()?;
+        let argv = proc_argv(pid)?;
+        if !looks_like_a_node(&argv) || !same_uid(pid) {
+            return None;
+        }
+        let named = sage_home_of(pid)?;
+        let named = if named.is_absolute() {
+            named
+        } else {
+            std::fs::read_link(format!("/proc/{pid}/cwd"))
+                .ok()?
+                .join(named)
+        };
+        // Compare on the CANONICAL home: the attaching session resolves its own, and the node was
+        // started with whatever spelling its owner had. A differently-spelled path to the same
+        // directory is the same node, or the arm is missed for a spelling.
+        (named.canonicalize().ok()? == home.canonicalize().ok()?).then_some(pid)
+    })
+}
+
+#[cfg(not(unix))]
+fn node_pid_for_home(_home: &Path) -> Option<u64> {
+    None
+}
+
+/// Whether any client still has an ESTABLISHED connection to a socket `pid` is LISTENING on
+/// (#923 (6)).
+///
+/// Jack attaches by the node's recorded ADDRESS, so a client is a peer on a listening port — which
+/// is also why nothing in its environment can be asked: a session carries no `SAGE_HOME`, it carries
+/// the URL. Solvable only on Linux; elsewhere the answer is "no client", which arms the watcher more
+/// eagerly but never wrongly (the watcher's grace still covers a mid-turn gap).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn has_live_client(pid: u64) -> bool {
+    let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    let mut mine = Vec::new();
+    for fd in fds.flatten() {
+        if let Ok(target) = std::fs::read_link(fd.path()) {
+            if let Some(inode) = target.to_str().and_then(|t| {
+                t.strip_prefix("socket:[")
+                    .and_then(|rest| rest.strip_suffix(']'))
+            }) {
+                mine.push(inode.to_string());
+            }
+        }
+    }
+    if mine.is_empty() {
+        return false;
+    }
+    let row_inodes = |path: &str, wanted_state: &str| -> Vec<String> {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .skip(1)
+            .filter_map(|line| {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                // Field 3 is the state (0A LISTEN, 01 ESTABLISHED), field 9 the inode.
+                (f.len() > 9 && f[3] == wanted_state && mine.iter().any(|m| m == f[9]))
+                    .then(|| f[9].to_string())
+            })
+            .collect()
+    };
+    // Our own listening sockets give the ADDRESSES a client could be on. A peer counts on one of
+    // them, so an unrelated connection — one this pid opened itself, or a stranger's on the same
+    // port NUMBER — is not read as a client.
+    let mut listening = Vec::new();
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        for inode in row_inodes(path, "0A") {
+            if let Some(endpoint) = listen_endpoint_of(&inode) {
+                listening.push(endpoint);
+            }
+        }
+    }
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|path| {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return false;
+        };
+        raw.lines().skip(1).any(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 10 || f[3] != "01" {
+                return false;
+            }
+            // An ACCEPTED connection is our own socket, so its inode is in this process or it is
+            // not ours: a stranger's row on the same port still carries a FOREIGN inode, which is
+            // the whole point. (`mine` holds only sockets this pid actually owns.)
+            if f[9] != "0" {
+                return mine.iter().any(|m| m == f[9]);
+            }
+            // Inode 0 is a connection still sitting in the backlog: the kernel has no server socket
+            // for it yet, so its row is the OPENER's and names our port as the REMOTE. Only the
+            // exact address counts there — 127.0.0.2:<the same port> is a different endpoint.
+            listening.iter().any(|endpoint| endpoint == f[2])
+        })
+    })
+}
+
+/// The `local_address` (address AND port) a listening socket's inode is bound to, as the raw
+/// `/proc/net/tcp` spelling — the exact endpoint a backlog connection must name to count as a peer.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn listen_endpoint_of(inode: &str) -> Option<String> {
+    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in raw.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            // Field 9 is the BARE inode; `/proc/<pid>/fd` shows it as `socket:[<inode>]`, which is
+            // why the caller has already stripped that down before getting here.
+            if f.len() > 9 && f[3] == "0A" && f[9] == inode {
+                return Some(f[1].to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn has_live_client(_pid: u64) -> bool {
+    false
 }
 
 /// The scope unit the node at `home` runs in, if the record names one (#923).
@@ -8571,6 +8803,19 @@ fn arm_watcher_for_attach(_home: &Path) {}
 /// not accumulate a node per case, and cheap enough that a long-lived node pays almost nothing: one
 /// `stat` of a directory and one read of a `/proc` file per tick.
 const WATCH_TICK: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a node with a LOST record must stay wholly quiet before it is ended (#923 (7)).
+///
+/// None of the three signals alone can answer "unused", and each fails in a way the others cover:
+/// "no record" is also true for the tick in which a healthy record is rewritten, and a connection
+/// is only an instant's fact because Jack talks to a node in short requests — between two of them
+/// there is no connection although five sessions use it. So all three must have held WITHOUT A
+/// BREAK for this long: no record, no connection seen in any tick, and no live Jack session of ours
+/// whose config home is this node's. One counter-sign starts the time again.
+///
+/// Thirty minutes rather than the 120 s grace: the grace answers a node nobody is looking at, this
+/// answers one that is merely between requests, and a fleet turn can be quiet for far longer than
+/// two minutes. Being late costs a little memory; being early kills a node mid-work.
+pub(crate) const NODE_IDLE_QUIET: std::time::Duration = std::time::Duration::from_secs(1800);
 /// How long an owned node tolerates having no owner before it is stopped (#903).
 ///
 /// Not zero, and the reason is the lifecycle this must not break: Jack DETACHES a node deliberately
@@ -8683,6 +8928,7 @@ pub(crate) fn watch(
     unit: Option<&str>,
     node_pid: Option<u64>,
     grace: std::time::Duration,
+    idle: std::time::Duration,
 ) -> std::process::ExitCode {
     use std::process::ExitCode;
     // The node THIS watchdog owns (#705): pid and starttime at spawn. `own_start` is read from the
@@ -8691,6 +8937,9 @@ pub(crate) fn watch(
     // back to the pre-#705 gate — the shared home + attachers — rather than exit on a guess.
     let own = node_pid.map(|p| (p, proc_starttime(p)));
     let mut gone_for: Option<std::time::Instant> = None;
+    // #923 (7): since when EVERY idle signal has held without a break, or `None` while one still
+    // countersigns. Separate from `gone_for`, which is the ordinary owner grace.
+    let mut idle_for: Option<std::time::Instant> = None;
     // #923: a watcher started by an ATTACH guards a node it did not start, so what it stops comes
     // from the node record, not from this process. Both are read once: the unit is a spawn-time
     // property and the record cannot name a different one later.
@@ -8746,15 +8995,49 @@ pub(crate) fn watch(
         // `stop_orphan` identity-checks, so a recycled pid is never signalled.
         if let Some((own_pid, own_start)) = own {
             if own_node_gone(home, own_pid, own_start) {
-                // #923 (4): a watcher whose node is long gone ends itself. The removed-home fast
+                // #923 (6): `own_node_gone` folds "no record" into "gone", which is right for a node
+                // that ENDED and wrong for one whose record was lost while it kept running — our
+                // own process is still the very one we were armed for.
+                let lost_record =
+                    read_sentinel_json(home).is_none() && process_matches(own_pid, own_start);
+                // #923 (7): a lost record alone does not end the node, and neither does one quiet
+                // tick. Three signals, ALL of which must hold WITHOUT A BREAK for `idle`: no
+                // record, no connection in ANY tick, and no live Jack session of ours keeping its
+                // state here. A `TcpStream` lasts milliseconds while five sessions use a node, and
+                // the record is absent for the instant it is rewritten, so each signal alone would
+                // end a node in full use. Any counter-sign starts the time over.
+                if lost_record {
+                    if has_live_client(own_pid) || jack_session_for_home(home) {
+                        idle_for = None;
+                    } else {
+                        let since = *idle_for.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= idle {
+                            stop_orphan(home, unit, own);
+                            jack_core::scratch::clear_watcher(home, me);
+                            return ExitCode::SUCCESS;
+                        }
+                    }
+                    // Guarded either way: the ordinary grace path below would reap a live node it
+                    // read as ownerless, and it must not run while we are still counting.
+                    std::thread::sleep(WATCH_TICK);
+                    continue;
+                }
+                // The record is back, so the ordinary way resumes and a later loss starts afresh
+                // (cleared below, after this branch). #923 (4): a watcher whose node is long gone
+                // ends itself. The removed-home fast
                 // path is a stop; with the home still here there is nothing left to guard, and a
                 // watcher that stayed would answer "a watcher lives" for a node that ended.
-                if !home.is_dir() {
+                if !home.is_dir() || lost_record {
                     stop_orphan(home, unit, own);
                 }
                 jack_core::scratch::clear_watcher(home, me);
                 return ExitCode::SUCCESS;
             }
+            // #923 (7): a record that is BACK is itself a counter-sign — the node is the ordinary
+            // shape again — so the quiet time starts over rather than resuming a stale count from
+            // before the loss. Without this the accumulator survived every healthy period and the
+            // next loss ended the node on its first quiet tick.
+            idle_for = None;
         }
         if owner_is_gone(home, parent_pid, parent_start) {
             // A REMOVED HOME stops at once, with no grace: the grace exists to excuse an owner that
@@ -14256,6 +14539,7 @@ mod tests {
                 None,
                 Some(REPLACED_NODE),
                 WATCH_ORPHAN_GRACE,
+                WATCH_ORPHAN_GRACE,
             ));
         });
         let exited = rx.recv_timeout(Duration::from_secs(20)).is_ok();
@@ -14298,6 +14582,7 @@ mod tests {
                 None,
                 None,
                 Some(node_pid),
+                WATCH_ORPHAN_GRACE,
                 WATCH_ORPHAN_GRACE,
             )
         });
@@ -14367,6 +14652,7 @@ mod tests {
                 None,
                 Some(node_pid),
                 WATCH_ORPHAN_GRACE,
+                WATCH_ORPHAN_GRACE,
             )
         });
 
@@ -14408,7 +14694,15 @@ mod tests {
         let thread_home = home.clone();
         // `None` for the node pid is the old-build shape.
         let watcher = std::thread::spawn(move || {
-            watch(&thread_home, std::process::id(), None, None, None, grace)
+            watch(
+                &thread_home,
+                std::process::id(),
+                None,
+                None,
+                None,
+                grace,
+                grace,
+            )
         });
 
         // Inside the grace: still waiting. This is what keeps a mid-rewrite record from stopping
@@ -14652,6 +14946,534 @@ mod tests {
         let _ = std::fs::remove_dir_all(&bare);
     }
 
+    /// A stand-in for the NODE itself: a live `sage-gui serve` naming `home` as its `SAGE_HOME`,
+    /// which is all [`node_pid_for_home`] has to recognise. `exec -a` needs bash (it is a bashism,
+    /// and `/bin/sh` is dash on Debian/Ubuntu); `sleep` keeps it alive to be found and signalled.
+    #[cfg(unix)]
+    fn stand_in_node(home: &Path) -> std::process::Child {
+        Command::new("bash")
+            .arg("-c")
+            .arg("exec -a 'sage-gui serve' sleep 300")
+            .env("SAGE_HOME", home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a stand-in node")
+    }
+
+    /// #923 (5), the RED row: the shape that stranded a node for 18 days on the host — the home is
+    /// still there, the node is alive, and the SENTINEL IS LOST. The record lives inside the home,
+    /// so the old arm read "gone" from that absence and armed nothing, and nothing else ever
+    /// reaps an idle node: `gc` needs the home gone, and the attach-armed watcher never existed.
+    ///
+    /// The identity must come from the PROCESS instead, and a watcher armed that way is what ends
+    /// the node once its last client leaves.
+    #[cfg(unix)]
+    #[test]
+    fn an_attach_arms_a_watcher_for_a_live_node_whose_sentinel_is_lost() {
+        let home = temp_home("923-lost-record");
+        let mut node = stand_in_node(&home);
+        // The stand-in is `bash -c "exec -a 'sage-gui serve' ..."`, so until that `exec` lands the
+        // process still carries BASH's argv and `/proc` shows no node — arming in that window reads
+        // "no node of ours" and arms nothing. A real binary needs no such wait: its argv is set by
+        // the kernel at exec, before it can answer a probe.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while node_pid_for_home(&home).is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in never presented itself as a node in this home"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let pid = u64::from(node.id());
+        let bin = watcher_bin(&home);
+        // Nothing but the node: no sentinel, no watcher record, no client.
+        assert!(
+            read_sentinel_json(&home).is_none(),
+            "the row is the no-record shape"
+        );
+        assert!(!has_live_client(pid), "and no client is attached");
+
+        arm_watcher_for_attach_with(&home, &bin);
+
+        // The watcher is armed from the node's own identity, not from a record that is not there.
+        let armed = jack_core::scratch::read_watcher(&home)
+            .expect("a node with no record must still be guarded, or nothing ever ends it");
+        assert!(
+            armed.pid.is_some_and(|w| w != std::process::id()),
+            "the record names the WATCHER process, not the attacher: {armed:?}"
+        );
+        assert!(
+            jack_core::scratch::watcher_is_live(&home, &home),
+            "what was armed is a live watcher of this home"
+        );
+
+        if let Some(w) = armed.pid {
+            unsafe { libc::kill(w as i32, libc::SIGKILL) };
+        }
+        let _ = node.kill();
+        let _ = node.wait();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A node stand-in that LISTENS, which [`has_live_client`] can then see a peer on: it publishes
+    /// its port in `<home>/port`, accepts, and HOLDs the connection without reading or closing, so
+    /// only the client's own departure ends the established state. `exec -a` for the same reason as
+    /// [`stand_in_node`], and so [`looks_like_a_node`] still accepts it.
+    #[cfg(unix)]
+    fn listening_stand_in_node(home: &Path) -> std::process::Child {
+        let script = home.join("node.py");
+        std::fs::write(
+            &script,
+            "import os, socket\n\
+             s = socket.socket()\n\
+             s.bind(('127.0.0.1', 0))\n\
+             s.listen(8)\n\
+             open(os.path.join(os.environ['SAGE_HOME'], 'port'), 'w').write(str(s.getsockname()[1]))\n\
+             held = []\n\
+             while True:\n\
+             \x20   held.append(s.accept())\n",
+        )
+        .expect("write the node stub");
+        Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "exec -a 'sage-gui serve' python3 '{}'",
+                script.display()
+            ))
+            .env("SAGE_HOME", home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a listening stand-in node")
+    }
+
+    /// #923 (6), the end itself — the half a stand-in cannot show. A node whose record was lost is
+    /// ended by its watcher once its LAST CLIENT is gone, and NOT while one is still attached.
+    ///
+    /// Both halves run the real [`watch`]: the arming row above shows a watcher now exists, and
+    /// arming one that then walks away would leave the node exactly as stranded as before.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_record_node_is_ended_once_its_last_client_leaves() {
+        let home = temp_home("923-lost-client");
+        let mut node = listening_stand_in_node(&home);
+        let pid = u64::from(node.id());
+        let port_file = home.join("port");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !port_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let port: u16 = std::fs::read_to_string(&port_file)
+            .expect("the stand-in publishes its port")
+            .trim()
+            .parse()
+            .expect("a port");
+
+        // One client attached, as a live session would be.
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("attach a client");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !has_live_client(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(has_live_client(pid), "the client is attached");
+
+        let thread_home = home.clone();
+        let parent = std::process::id();
+        let watcher = std::thread::spawn(move || {
+            watch(
+                &thread_home,
+                parent,
+                None,
+                None,
+                Some(pid),
+                WATCH_TICK * 2,
+                WATCH_TICK * 2,
+            )
+        });
+
+        // Served grace and all: while somebody is attached the node must stand, and the watcher
+        // must keep guarding rather than walk away from a node it cannot tell was ours.
+        std::thread::sleep(WATCH_TICK * 3);
+        assert!(
+            !watcher.is_finished(),
+            "with a client attached the watcher must keep guarding, not end the node"
+        );
+        assert!(
+            survived(&mut node, Duration::from_millis(500)),
+            "and the attached node must still be running after the grace was spent"
+        );
+
+        // The last client leaves. The record is still lost, so nothing but the watcher can act.
+        drop(client);
+        let deadline = Instant::now() + WATCH_TICK * 6 + Duration::from_secs(20);
+        let mut stopped = false;
+        while Instant::now() < deadline {
+            if node.try_wait().expect("probe the node").is_some() {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            stopped,
+            "the lost-record node must be ended once its last client is gone, or it is stranded \
+             exactly as the issue describes"
+        );
+        assert!(watcher.is_finished(), "and the watcher goes with it");
+        assert!(
+            jack_core::scratch::read_watcher(&home).is_none(),
+            "clearing its record so the next attach is not told a live watcher exists"
+        );
+        let _ = node.kill();
+        let _ = node.wait();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A node home under a config home, as a managed node has (`<config>/sage`), plus the config
+    /// home itself. Used by the rows that need a Jack session to point at the same node.
+    fn home_under_config(tag: &str) -> (PathBuf, PathBuf) {
+        let config = temp_home(tag);
+        let node_home = config.join("sage");
+        std::fs::create_dir_all(&node_home).expect("create the node home");
+        (config, node_home)
+    }
+
+    /// A stand-in Jack SESSION: a process named `jack` whose config home is `config`, so
+    /// [`jack_session_for_home`] counts it — with no connection to anything.
+    #[cfg(unix)]
+    fn stand_in_jack_session(config: &Path) -> Child {
+        Command::new("bash")
+            .arg("-c")
+            .arg("exec -a jack sleep 300")
+            .env("JACK_CONFIG_DIR", config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn a stand-in jack session")
+    }
+
+    /// #923 (7) row 1: a lost record with a client that reconnects in short bursts. Jack talks to a
+    /// node in short requests, so between two of them there is no connection at all — sampling one
+    /// instant would end a node five sessions are using. The node must live.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_record_node_with_a_reconnecting_client_lives() {
+        let home = temp_home("923-idle-bursts");
+        let mut node = listening_stand_in_node(&home);
+        let pid = u64::from(node.id());
+        let port_file = home.join("port");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !port_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let port: u16 = std::fs::read_to_string(&port_file)
+            .expect("the stand-in publishes its port")
+            .trim()
+            .parse()
+            .expect("a port");
+
+        // Short requests: held 50 ms, released, and made again — never one continuous connection.
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&stop);
+        let client = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Ok(held) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    drop(held);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        let thread_home = home.clone();
+        let idle = WATCH_TICK * 3;
+        let watcher = std::thread::spawn(move || {
+            watch(
+                &thread_home,
+                std::process::id(),
+                None,
+                None,
+                Some(pid),
+                WATCH_TICK,
+                idle,
+            )
+        });
+
+        // Well past the idle time: bursts keep starting the quiet clock over.
+        assert!(
+            survived(&mut node, idle * 2 + Duration::from_secs(2)),
+            "a node a client keeps asking something must survive a request gap"
+        );
+        assert!(!watcher.is_finished(), "and its watcher keeps guarding");
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = client.join();
+        let _ = node.kill();
+        let _ = node.wait();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #923 (7) row 2: a lost record and a live Jack session whose config home is this node's — and
+    /// NO connection at all, as between two of its requests. The session is the honest counter-sign,
+    /// so the node lives.
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_record_node_with_a_live_session_and_no_connection_lives() {
+        let (config, home) = home_under_config("923-idle-session");
+        let mut node = stand_in_node(&home);
+        let pid = u64::from(node.id());
+        let mut session = stand_in_jack_session(&config);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !jack_session_for_home(&home) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            jack_session_for_home(&home),
+            "the row needs the session counted, or it proves nothing: {:?}",
+            config
+        );
+
+        let thread_home = home.clone();
+        let idle = WATCH_TICK * 2;
+        let watcher = std::thread::spawn(move || {
+            watch(
+                &thread_home,
+                std::process::id(),
+                None,
+                None,
+                Some(pid),
+                WATCH_TICK,
+                idle,
+            )
+        });
+
+        assert!(
+            survived(&mut node, idle * 2 + Duration::from_secs(2)),
+            "a node a live session points at must not be ended for being quiet between requests"
+        );
+        assert!(!watcher.is_finished(), "and its watcher keeps guarding");
+
+        let _ = session.kill();
+        let _ = session.wait();
+        let _ = node.kill();
+        let _ = node.wait();
+        let _ = std::fs::remove_dir_all(&config);
+    }
+
+    /// #923 (7) row 3: the record is absent for ONE tick and comes back — the tick in which a
+    /// healthy record is rewritten. Nothing may end, and the quiet time must START OVER: the second
+    /// loss is only one tick old too, so a clock that merely survived would end the node here.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_away_for_one_tick_restarts_the_quiet_time() {
+        let home = temp_home("923-idle-rewrite");
+        let mut node = stand_in_node(&home);
+        let pid = u64::from(node.id());
+        let record = serde_json::json!({
+            "pid": pid,
+            "starttime": proc_starttime(pid),
+            "url": "127.0.0.1:8081",
+        });
+        write_sentinel_json(&home, &record).expect("write the sentinel");
+
+        let thread_home = home.clone();
+        let idle = WATCH_TICK * 4;
+        let watcher = std::thread::spawn(move || {
+            watch(
+                &thread_home,
+                std::process::id(),
+                None,
+                None,
+                Some(pid),
+                WATCH_TICK,
+                idle,
+            )
+        });
+
+        for _ in 0..2 {
+            std::fs::remove_file(sentinel(&home)).expect("take the record away");
+            std::thread::sleep(WATCH_TICK + WATCH_TICK / 2);
+            assert!(
+                survived(&mut node, Duration::from_millis(100)),
+                "one tick without a record is not enough to end a node"
+            );
+            assert!(
+                !watcher.is_finished(),
+                "and the watcher waits rather than exit"
+            );
+            write_sentinel_json(&home, &record).expect("put the record back");
+            std::thread::sleep(WATCH_TICK + WATCH_TICK / 2);
+        }
+
+        let _ = node.kill();
+        let _ = node.wait();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #923 (7) row 4: the end itself, on a short constant. All three signals quiet for the whole
+    /// time — no record, no connection, no session — and only then does the node go.
+    #[cfg(unix)]
+    #[test]
+    fn a_wholly_quiet_lost_record_node_is_ended() {
+        let home = temp_home("923-idle-end");
+        let mut node = stand_in_node(&home);
+        let pid = u64::from(node.id());
+        assert!(
+            read_sentinel_json(&home).is_none(),
+            "the row is the no-record shape"
+        );
+        assert!(!has_live_client(pid), "and nothing is connected");
+        assert!(
+            !jack_session_for_home(&home),
+            "and no session of ours points at it"
+        );
+
+        let thread_home = home.clone();
+        let idle = WATCH_TICK * 2;
+        let watcher = std::thread::spawn(move || {
+            watch(
+                &thread_home,
+                std::process::id(),
+                None,
+                None,
+                Some(pid),
+                WATCH_TICK,
+                idle,
+            )
+        });
+
+        let deadline = Instant::now() + idle * 3 + Duration::from_secs(10);
+        let mut stopped = false;
+        while Instant::now() < deadline {
+            if node.try_wait().expect("probe the node").is_some() {
+                stopped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            stopped,
+            "a node nothing records, nothing talks to and no session points at is stale and must go"
+        );
+        assert!(watcher.is_finished(), "and the watcher goes with it");
+        let _ = node.kill();
+        let _ = node.wait();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The control on the same predicate: a node somebody is STILL USING must read as used, so the
+    /// idle end never takes a node out from under a client. A bare listener is not a client.
+    ///
+    /// This is the stand-in NODE's own pid, not the test program's: the test has other threads with
+    /// connections of their own, so asking about its own pid measured those instead.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_client_counts_only_once_it_is_really_connected() {
+        let home = temp_home("923-live-client");
+        let mut node = listening_stand_in_node(&home);
+        let pid = u64::from(node.id());
+        let port = stand_in_port(&home);
+        assert!(
+            !has_live_client(pid),
+            "a listening socket with nobody on it is not a client"
+        );
+
+        let client =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect a stand-in client");
+        // The connect completes out of the listen backlog, so this is ESTABLISHED without an
+        // `accept` — exactly the state a live attached session is in.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !has_live_client(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            has_live_client(pid),
+            "an established peer on the node's own listening socket is a client"
+        );
+
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while has_live_client(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !has_live_client(pid),
+            "and once it leaves, nobody is attached"
+        );
+
+        let _ = node.kill();
+        let _ = node.wait();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// #1012, the second half: a STRANGER's connection on the same port NUMBER is not a client of
+    /// the node. `has_live_client` used to accept an established row whose local *or* remote port
+    /// merely equalled one of the node's — so anything on another address at that number kept an
+    /// idle node alive for ever. The address is the node's own and the port is the same; only the
+    /// owning socket differs.
+    #[cfg(unix)]
+    #[test]
+    fn a_stranger_connection_on_the_same_port_number_is_not_a_client() {
+        let home = temp_home("923-stranger-port");
+        let mut node = listening_stand_in_node(&home);
+        let pid = u64::from(node.id());
+        let port = stand_in_port(&home);
+
+        // The same port number on another loopback address, so only the port can match.
+        let stranger = std::net::TcpListener::bind(("127.0.0.2", port))
+            .expect("bind the node's port on another address");
+        let _stranger_client =
+            std::net::TcpStream::connect(("127.0.0.2", port)).expect("connect a stranger client");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while std::net::TcpStream::connect(("127.0.0.2", port)).is_err()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        // Give the kernel a moment to explain the connection, then insist it is not read as ours.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !has_live_client(pid),
+            "a stranger on the same port number is not attached to this node"
+        );
+
+        // And the node's OWN client still counts with the stranger sitting there.
+        let _client =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("attach a real client");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !has_live_client(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            has_live_client(pid),
+            "the node's own client is still seen next to the stranger"
+        );
+
+        drop(stranger);
+        let _ = node.kill();
+        let _ = node.wait();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The port a [`listening_stand_in_node`] published in its home, once it has.
+    #[cfg(unix)]
+    fn stand_in_port(home: &Path) -> u16 {
+        let port_file = home.join("port");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !port_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        std::fs::read_to_string(&port_file)
+            .expect("the stand-in publishes its port")
+            .trim()
+            .parse()
+            .expect("a port")
+    }
+
     /// A stand-in the spawn can use as the WATCHER binary (#923): it stays alive and carries
     /// `sage watch --home <home>` in its argv, so [`jack_core::scratch::watcher_is_live`] accepts it
     /// and a row can kill a watcher the way the host does. A full `watch()` run is the other rows'
@@ -14825,6 +15647,7 @@ mod tests {
                 parent_start.as_deref(),
                 None,
                 Some(pid),
+                WATCH_ORPHAN_GRACE,
                 WATCH_ORPHAN_GRACE,
             )
         });
