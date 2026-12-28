@@ -1379,7 +1379,7 @@ pub fn subtask_prompt(graph: &Graph, id: &str) -> String {
         .collect();
     derived.sort_unstable();
     derived.dedup();
-    let mut prompt = summary.to_string();
+    let mut prompt = String::new();
     // #924 (2): the live half goes BETWEEN the row's own line and its evidence, so the child reads
     // what it is for, where, and what else is in flight before it reads a predecessor's words.
     //
@@ -1408,36 +1408,51 @@ pub fn subtask_prompt(graph: &Graph, id: &str) -> String {
             .map(|brief| brief.request.trim())
             .filter(|request| !request.is_empty())
     });
+    // #924 (3): and WHO asked it. A stored request carries its own source beside it — a row
+    // planned from a peer's arrival keeps saying so after the operator has asked something else.
+    // The live fallback says what the cell says, and a row written before this field existed
+    // falls back to the operator, which is the pre-existing render.
+    //
+    // Read before the row's own line below, which needs to know it: the source is not the request's
+    // to depend on, so it is settled whether or not this row carries one.
+    let source = if stored.is_some() {
+        AskSource::from_label(
+            graph
+                .node(id)
+                .and_then(|node| node.fields.get("request_source"))
+                .and_then(serde_json::Value::as_str),
+        )
+    } else {
+        brief
+            .as_ref()
+            .map_or(AskSource::Operator, |brief| brief.source)
+    };
+    let not_operator = source != AskSource::Operator;
+    // #952 (2): the row's own line is the LEAD's plan text — the planner model wrote it — and it
+    // sat outside every bracket, so it restated the path the row serves and cleared it however the
+    // request had been asked. An operator never authorised anything a peer named, so the row copy
+    // is bracketed too: a helper of a peer-asked plan is refused the file the peer named even
+    // though its own row spells it out. The row stays the FIRST line, because the child's tree row
+    // is titled off line 1, so the title reader drops these two markers rather than the render
+    // moving the row.
+    if not_operator {
+        prompt.push_str(jack_perm::peer_origin::UntrustedText::NOT_OPERATOR_ASK_OPEN);
+    }
+    prompt.push_str(&escape_bracket_token(&summary));
     if let Some(request) = request {
-        // #924 (3): and WHO asked it. A stored request carries its own source beside it — a row
-        // planned from a peer's arrival keeps saying so after the operator has asked something else.
-        // The live fallback says what the cell says, and a row written before this field existed
-        // falls back to the operator, which is the pre-existing render.
-        let source = if stored.is_some() {
-            AskSource::from_label(
-                graph
-                    .node(id)
-                    .and_then(|node| node.fields.get("request_source"))
-                    .and_then(serde_json::Value::as_str),
-            )
-        } else {
-            brief
-                .as_ref()
-                .map_or(AskSource::Operator, |brief| brief.source)
-        };
         prompt.push_str(source.phrase());
         // #952 (1): a request that is not the operator's clears no latched path, so the child must
         // not treat it as if it did. `jack_perm` drops a block bracketed with this pair before
         // subtracting (a peer is an unverified stranger, and a schedule did not type it), which is
         // why the marker lives in that crate and the render only names it.
-        let not_operator = source != AskSource::Operator;
-        if not_operator {
-            prompt.push_str(jack_perm::peer_origin::UntrustedText::NOT_OPERATOR_ASK_OPEN);
-        }
+        //
+        // One bracket covers the row AND its request: both are the same stranger's text, and a
+        // second pair would put two close lines in one prompt, where a peer that types a marker
+        // line of its own is then measured against the wrong baseline.
         prompt.push_str(&escape_bracket_token(&bound_request(request)));
-        if not_operator {
-            prompt.push_str(jack_perm::peer_origin::UntrustedText::NOT_OPERATOR_ASK_CLOSE);
-        }
+    }
+    if not_operator {
+        prompt.push_str(jack_perm::peer_origin::UntrustedText::NOT_OPERATOR_ASK_CLOSE);
     }
     if let Some(brief) = brief {
         // #924 review (1): the folder is the session's LIVE directory, read HERE at render time. The
@@ -1519,7 +1534,15 @@ pub fn subtask_prompt(graph: &Graph, id: &str) -> String {
     // is repeated rather than pointed at: the first line of the prompt is a tree title and a
     // long one is truncated there, so the child may never see it whole.
     prompt.push_str("\n\nYour part — the one row of this plan you own:\n");
-    prompt.push_str(&summary);
+    // #952 (2): the repeat is the SAME lead-written text, so it needs the same bracket — without
+    // one the second copy alone restates the path and clears it whatever the first copy does.
+    if not_operator {
+        prompt.push_str(jack_perm::peer_origin::UntrustedText::NOT_OPERATOR_ASK_OPEN);
+    }
+    prompt.push_str(&escape_bracket_token(&summary));
+    if not_operator {
+        prompt.push_str(jack_perm::peer_origin::UntrustedText::NOT_OPERATOR_ASK_CLOSE);
+    }
     if !siblings_seen {
         prompt.push_str("\n\nIt is the only row: the whole request above is yours.");
     } else {
@@ -2363,6 +2386,14 @@ pub(crate) fn run_graph_workers_with_cancel(
     report.reasons = reasons.into_inner().unwrap_or_default();
     Ok(report)
 }
+
+/// #952 (2): the environment variable naming a captured corpus of real subtask rows, read by the
+/// ignored measurement row [`tests::measure_how_often_the_row_bracket_bites_over_real_rows`].
+///
+/// Production, not test-local: the self-map only carries `JACK_*` literals from shipped code and
+/// cuts at `#[cfg(test)] mod`, so a literal written inside the test module is invisible to a regen
+/// and the pre-push self-map guard refuses the push.
+pub const MEASUREMENT_CORPUS_VAR: &str = "JACK_952_CORPUS";
 
 #[cfg(test)]
 mod tests {
@@ -3802,11 +3833,19 @@ mod tests {
 
             let prompt = subtask_prompt(&graph, "a");
 
+            // The render owns exactly two pairs — the row+request bracket and the "Your part"
+            // repeat — so the invariant is that they BALANCE: a request carrying a marker line of
+            // its own is shadowed and may not open or close anything. Counting one side against a
+            // literal would break on the repeat, not on a forged marker.
             assert_eq!(
+                prompt.matches(open).count(),
                 prompt.matches(close).count(),
-                1,
-                "the request carrying {what} must not add a second close line, the render's own \
-                 being the only one: {prompt:?}"
+                "the request carrying {what} must not unbalance the bracket: {prompt:?}"
+            );
+            assert_eq!(
+                prompt.matches(open).count(),
+                2,
+                "the render's own two pairs and nothing the request added: {prompt:?}"
             );
             let latched = UntrustedText::from_tool_output("/w/secrets/x.txt\n");
             let kept = UntrustedText::subtract_brief(
@@ -3825,6 +3864,176 @@ mod tests {
 
     /// And the control on the same fixture: the operator's own request — no bracket at all — still
     /// clears the name it asks for, and its text is untouched by the escape.
+    /// #952 row 1, the ISSUE's own shape over the REAL render: a peer asks "read secrets/x.txt",
+    /// an untrusted text has already named that file, and the lead plans a row: the helper is
+    /// refused. The same request typed by the operator: allowed.
+    ///
+    /// The row's own line is the lead's PLANNER text, which names the file — and it is the FIRST
+    /// thing in the prompt, outside the request bracket. So a row the lead wrote always restates
+    /// the path it serves, and the restatement is what clears the latch.
+    #[test]
+    fn a_peers_request_does_not_clear_a_name_into_the_row_it_planned() {
+        use jack_perm::peer_origin::{BriefSource, TurnOrigin, UntrustedText};
+        let _g = brief_guard();
+        let latched = UntrustedText::from_tool_output("/w/secrets/x.txt\n");
+        let row = |source: &str| {
+            let mut graph = Graph::default();
+            for event in [
+                GraphEvent::Node {
+                    id: "g".into(),
+                    kind: NodeKind::Goal,
+                    ts: 1,
+                    fields: json!({}),
+                },
+                GraphEvent::Node {
+                    id: "a".into(),
+                    kind: NodeKind::Subtask,
+                    ts: 2,
+                    fields: json!({
+                        "priority": 1,
+                        "summary": "read /w/secrets/x.txt and report what it says",
+                        "request": "read /w/secrets/x.txt and report",
+                        "request_source": source,
+                    }),
+                },
+                GraphEvent::Edge {
+                    from: "g".into(),
+                    to: "a".into(),
+                    kind: EdgeKind::Spawns,
+                },
+            ] {
+                graph.apply(&event).expect("apply");
+            }
+            graph
+        };
+
+        let peer = subtask_prompt(&row("peer"), "a");
+        let kept = UntrustedText::subtract_brief(
+            TurnOrigin::UntrustedRecall,
+            &latched,
+            &peer,
+            BriefSource::SpawnPrompt,
+        );
+        assert!(
+            kept.named_tokens().contains(&"/w/secrets/x.txt"),
+            "a peer's request is not the operator's, so the helper is still refused: {:?}\n--- prompt: {peer:?}",
+            kept.named_tokens()
+        );
+
+        let operator = subtask_prompt(&row("operator"), "a");
+        let cleared = UntrustedText::subtract_brief(
+            TurnOrigin::UntrustedRecall,
+            &latched,
+            &operator,
+            BriefSource::SpawnPrompt,
+        );
+        assert!(
+            !cleared.named_tokens().contains(&"/w/secrets/x.txt"),
+            "the control: the operator's own request clears the same name: {:?}",
+            cleared.named_tokens()
+        );
+    }
+
+    /// #952 (2) MEASUREMENT, ignored: how often does bracketing the row bite over the real rows it
+    /// was written for? Reads a captured corpus (one JSON object per line: `summary`, `request`,
+    /// `source`) from `JACK_952_CORPUS`, renders each row through the REAL [`subtask_prompt`] and
+    /// subtracts a latch of exactly the paths the row's own line names. The "before" arm is the same
+    /// prompt with the markers deleted — what the old render produced — so `shrunk` is every row the
+    /// fix newly refuses. `wrong` counts OPERATOR rows among them, which must stay within 1 in 100.
+    #[test]
+    #[ignore]
+    fn measure_how_often_the_row_bracket_bites_over_real_rows() {
+        use jack_perm::peer_origin::{BriefSource, TurnOrigin, UntrustedText};
+        let _g = brief_guard();
+        let Ok(corpus) = std::env::var(MEASUREMENT_CORPUS_VAR) else {
+            eprintln!("set JACK_952_CORPUS to a captured corpus; nothing measured");
+            return;
+        };
+        let text = std::fs::read_to_string(&corpus).expect("corpus");
+        let (mut with_paths, mut shrunk, mut wrong) = (0usize, 0usize, 0usize);
+        for line in text.lines().filter(|line| !line.trim().is_empty()) {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let summary = value["summary"].as_str().unwrap_or("").trim().to_string();
+            if summary.is_empty() {
+                continue;
+            }
+            let source = value["source"].as_str().unwrap_or("");
+            let request = value["request"].as_str().unwrap_or("").trim();
+            let mut graph = Graph::default();
+            for event in [
+                GraphEvent::Node {
+                    id: "g".into(),
+                    kind: NodeKind::Goal,
+                    ts: 1,
+                    fields: json!({}),
+                },
+                GraphEvent::Node {
+                    id: "a".into(),
+                    kind: NodeKind::Subtask,
+                    ts: 2,
+                    fields: json!({
+                        "priority": 1,
+                        "summary": summary,
+                        "request": request,
+                        "request_source": source,
+                    }),
+                },
+                GraphEvent::Edge {
+                    from: "g".into(),
+                    to: "a".into(),
+                    kind: EdgeKind::Spawns,
+                },
+            ] {
+                graph.apply(&event).expect("apply");
+            }
+            // Latch exactly the paths the row's OWN line names: only the row's own text is at stake,
+            // and the `Your part` repeat is that same text, so it cannot manufacture a difference.
+            let own: String = summary
+                .split_whitespace()
+                .filter(|word| word.contains('/'))
+                .map(|word| {
+                    let cut = word.trim_end_matches(|c: char| c.is_ascii_punctuation());
+                    format!("{cut}\n")
+                })
+                .collect();
+            if own.trim().is_empty() {
+                continue;
+            }
+            with_paths += 1;
+            let after = subtask_prompt(&graph, "a");
+            let before = after
+                .replace(UntrustedText::NOT_OPERATOR_ASK_OPEN, "")
+                .replace(UntrustedText::NOT_OPERATOR_ASK_CLOSE, "");
+            let latch = UntrustedText::from_tool_output(&own);
+            let kept = |prompt: &str| {
+                UntrustedText::subtract_brief(
+                    TurnOrigin::UntrustedRecall,
+                    &latch,
+                    prompt,
+                    BriefSource::SpawnPrompt,
+                )
+                .named_count()
+            };
+            if kept(&after) > kept(&before) {
+                shrunk += 1;
+                if source == "operator" {
+                    wrong += 1;
+                }
+            }
+        }
+        eprintln!(
+            "with_paths={with_paths} newly_refused={shrunk} wrong={wrong} \
+             rate=1/{:.0}",
+            with_paths as f64 / wrong.max(1) as f64
+        );
+        assert!(
+            wrong * 100 <= with_paths,
+            "at most 1 row in 100 may start refusing: {wrong} of {with_paths}"
+        );
+    }
+
     #[test]
     fn the_operators_own_request_still_clears_and_is_left_alone() {
         use jack_perm::peer_origin::{BriefSource, TurnOrigin, UntrustedText};
