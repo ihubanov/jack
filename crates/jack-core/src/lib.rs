@@ -307,6 +307,10 @@ pub mod situation_key;
 // #957 D: the KIND of the call after a failure — the other half of the counted pair, and the reason
 // the count is not circular: the kind says what the agent did, the row counts that call's own result.
 pub mod call_kind;
+// #957 acting half: the counts TURNED INTO ONE LINE at the recovery seam — the bar, the plain
+// wording and the table behind `jack lessons --bad`. Arithmetic only, no model call, and off behind
+// its own switch so the A/B keeps both arms.
+pub mod count_advice;
 // #680: the terminating stall arm — a run whose rounds stop changing anything is ENDED rather
 // than left to loop. Deliberately separate from `planner`: a stall signal is not a planning
 // decision, and treating it as one is how #606's detector came to spend more calls instead of

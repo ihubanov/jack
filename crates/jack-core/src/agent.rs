@@ -5880,9 +5880,48 @@ struct CountPending<'a> {
     heads: Vec<PendingCount>,
     /// The model ended the turn itself, so still-waiting heads fold `stop` rather than nothing.
     ended: bool,
+    /// #957 acting half: the advice handed at a failure and still waiting for the call it is to be
+    /// read against. One at a time — settled by the next call, then the slot is cleared.
+    advised: Option<PendingAdvice>,
+    /// The count rows read once for the run, so the seam does no file read per failure. `None`
+    /// until the first failure asks; both arms read, so the A/B is not two different costs.
+    rows: Option<Vec<crate::reasoning::CountRecord>>,
+}
+
+/// A handed advice line, waiting for the call that answers it (#957 acting half).
+///
+/// A copy of the FAILED call travels with it, so the answering call can be placed against it by the
+/// same `kind_of` the count uses — the advice is settled from the call's kind, never from prose.
+struct PendingAdvice {
+    /// The kind the line was written about — the repeat the model was about to make.
+    repeated: crate::call_kind::Kind,
+    /// The kind the line offered instead.
+    better: crate::call_kind::Kind,
+    /// The failed call the line was about, for the comparison.
+    tool: String,
+    input: serde_json::Value,
+    class: crate::tool_failure::FailureClass,
 }
 
 impl CountPending<'_> {
+    /// The run's count rows, read once at the first failure that asks (#957 acting half).
+    ///
+    /// A read fault is the shipped silence — an advice that cannot be read is not an advice — and it
+    /// is cached as an empty list so a dead store is not re-read on every failure after it.
+    fn rows(&mut self) -> &[crate::reasoning::CountRecord] {
+        if self.rows.is_none() {
+            let scope = crate::reasoning::count_scope();
+            let read = self
+                .window
+                .map(|window| window.lesson_store().counts(&scope))
+                .transpose()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            self.rows = Some(read);
+        }
+        self.rows.as_deref().unwrap_or_default()
+    }
     /// Fold `kind` for `head`, with `blocked` from the follow-up's OWN result.
     fn fold(
         &mut self,
@@ -8233,6 +8272,8 @@ impl Agent {
             session: self.config.session_id.clone(),
             heads: Vec::new(),
             ended: false,
+            advised: None,
+            rows: None,
         };
         // #318: the tries this RUN has watched fail on a signature the store's own counts do not
         // carry. The store's only writer is a clear, so a pick that was retried and failed again
@@ -10841,6 +10882,16 @@ impl Agent {
                 // reasoning agent answered with a pick, so a clean round carries no extra block and a
                 // run with the gate off cannot reach the consult at all.
                 let mut recovery_line: Option<String> = None;
+                // #957 acting half (#1018 review 4): the situations this TURN has already been
+                // advised on. A long turn with twenty failed searches would otherwise carry the same
+                // sentence twenty times — the situation is the unit, not the failure. Declared beside
+                // `recovery_line`, so it is cleared at the same place: the turn boundary.
+                let mut count_advised_keys: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
+                // #957 acting half: the count advice handed at this round's first failure, kept so
+                // the NEXT call can be logged against it. Taken out of the slot and put back empty,
+                // so at most one call per line is measured — the one the line was written for.
+                let mut count_advice_pending = std::mem::take(&mut count_pending.advised);
                 // #942: the keyed round's own calls are admitted by the dispatch gate — it exists
                 // to answer the key, so a `Agent` call in it may hand off (measured: without this
                 // the round ran and every dispatch was refused, `agent refused, stop in force`).
@@ -10915,6 +10966,7 @@ impl Agent {
                     }
                     // #229: report the call the instant it is assembled, BEFORE it executes — so a
                     // long-running tool does not hide its own call until the turn ends.
+                    //
                     if let Some(obs) = observer {
                         obs.tool_call(&id, &name, &input);
                     }
@@ -11260,12 +11312,12 @@ impl Agent {
                         if let Some(window) =
                             self.reasoning.as_ref().filter(|w| w.settings().is_on())
                         {
-                            let failure = crate::tool_failure::classify_result(
+                            let failure_class = crate::tool_failure::classify_result(
                                 &out.content,
                                 out.harness_authored,
                                 out.refusal,
-                            )
-                            .tag();
+                            );
+                            let failure = failure_class.tag();
                             // #206: this call is one of the round's failures, and whether it was
                             // REFUSED rather than judged and failed is the distinction the steer
                             // turns on — a refusal says nothing about the task, a failure is the
@@ -11295,6 +11347,45 @@ impl Agent {
                                 situation_key: situation_key.as_deref().unwrap_or_default(),
                             };
                             let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
+                            // #957 acting half: ONE code-derived line, and only when the counts say
+                            // the unchanged repeat is over the bar as bad. Placed before the
+                            // consult so the numbers are in hand even for a round the reasoning
+                            // agent answers nothing on, and after the key is stamped so it names
+                            // the situation the failure is really in.
+                            //
+                            // Both arms read the rows; only this line is behind the switch, so the
+                            // A/B compares two runs that paid the same price.
+                            //
+                            // Once per situation and turn (#1018 review 4): a long turn with twenty
+                            // failed searches would otherwise carry the same sentence twenty times.
+                            // The situation is the unit, and the whole sentence is the situation's —
+                            // repeated failures of the same key add nothing.
+                            if window.settings().counts_act {
+                                let rows = count_pending.rows().to_vec();
+                                if let Some(advice) = situation_key.as_deref().and_then(|key| {
+                                    crate::count_advice::advise_once(
+                                        &rows,
+                                        key,
+                                        crate::call_kind::Kind::Retry,
+                                        &mut count_advised_keys,
+                                    )
+                                }) {
+                                    recovery_line = append_directive(recovery_line, &advice.line);
+                                    jack_provider::debug::log(&format!(
+                                        "counts-act: advised key={} repeated={} better={}",
+                                        situation_key.as_deref().unwrap_or_default(),
+                                        advice.repeated.as_str(),
+                                        advice.better.as_str(),
+                                    ));
+                                    count_advice_pending = Some(PendingAdvice {
+                                        repeated: advice.repeated,
+                                        better: advice.better,
+                                        tool: name.clone(),
+                                        input: input.clone(),
+                                        class: failure_class.clone(),
+                                    });
+                                }
+                            }
                             if let Some(consultation) = window.consult_recovery(seq, &state) {
                                 // The verdict is honoured by naming the option's KIND to the model,
                                 // never by taking an action itself: the harness cannot retry a call
@@ -11775,6 +11866,10 @@ impl Agent {
                     // exclusion, in the one place it can be applied.
                     if let Some((next_name, next_input)) = answer_to {
                         let next = crate::call_kind::Call::new(&next_name, &next_input);
+                        // #957 acting half: the kind THIS call took vs. the one the advice named.
+                        // Taken from the first head that places the call — they all compare against
+                        // the same next call, so the answer is the same for every one of them.
+                        let mut took: Option<crate::call_kind::Kind> = None;
                         for head in std::mem::take(&mut answered) {
                             let failed = crate::call_kind::Call::new(&head.tool, &head.input);
                             let kind = crate::call_kind::kind_of(
@@ -11787,6 +11882,9 @@ impl Agent {
                                 Some(kind) => {
                                     let guard =
                                         crate::call_kind::around_guard(failed, &head.class, next);
+                                    if took.is_none() {
+                                        took = Some(kind);
+                                    }
                                     count_pending.fold(head, kind, call_failed, guard);
                                 }
                                 // The refused follow-up never ran, so it says nothing about the
@@ -11794,6 +11892,25 @@ impl Agent {
                                 None => count_pending.heads.push(head),
                             }
                         }
+                    }
+                    // #957 acting half: settle the advisory against what THIS call actually did,
+                    // and log both facts — whether it was followed and whether it failed — so the
+                    // A/B reads from the logs alone. The call's kind is `kind_of`'s, the same
+                    // function the count uses, against the advice's own failed call.
+                    if let Some(advice) = count_advice_pending.take() {
+                        let failed = crate::call_kind::Call::new(&advice.tool, &advice.input);
+                        let took = crate::call_kind::kind_of(
+                            failed,
+                            &advice.class,
+                            Some(crate::call_kind::Call::new(&name, &input)),
+                            failure_class.as_ref(),
+                        );
+                        jack_provider::debug::log(&crate::count_advice::outcome_line(
+                            advice.repeated,
+                            advice.better,
+                            took,
+                            call_failed,
+                        ));
                     }
                     // The old heads are folded by now, so only here may this call take its place.
                     if let Some(armed) = armed.take() {
