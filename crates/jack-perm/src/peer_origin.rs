@@ -873,7 +873,54 @@ impl UntrustedText {
             // row could no longer tell an operator's folder from the model's. The sibling then stays
             // in `named` and still refuses on the named-path rule across the hop.
             let operator_part = Self::strip_not_operator_asks(brief);
-            text.without_paths_named_exactly_by(&operator_part)
+            let mut kept = text.without_paths_named_exactly_by(&operator_part);
+            // #963 (security review of #955 H1): the prompt is MODEL text, so it passes on what the
+            // lead has and no more. Without this a row is a way round the lead's own refusal: a
+            // fetched page latches `/w/secrets/x`, the lead is refused it, the model writes "read
+            // /w/secrets/x" anyway, and the helper inherited it.
+            //
+            // The question is asked as the issue states it — *not more than the lead has* — so it is
+            // put to the ONE decision the lead's own `Read` goes through, on the lead's own latch,
+            // with `Read` as the tool. Not a proxy: a name the lead's engine would allow is released
+            // (including an in-workspace latched name, which the #505/#543 exemption allows, and one
+            // the operator cleared with a grant), and a name it would refuse stays latched carrying
+            // the lead's own channel and its own reason, so the helper meets the same refusal.
+            //
+            // The row is deliberately NOT bracketed like a foreign request (#952): tool outputs name
+            // nearly every file, so a bracket would refuse nearly every row. A name the lead never
+            // latched is released here only if the decision would allow it anyway.
+            //
+            // A restored name loses the grant the subtraction just recorded, or the helper could
+            // walk past the refusal with `has_grant`.
+            let (workspace, roots) = current_session_roots();
+            // The lead's own state, and deliberately `text` rather than `kept`: the subtraction above
+            // has ALREADY cleared the names the row names and recorded an exact grant for each (when
+            // the brief carries no `!` marker the whole of it is operator text, so that is the normal
+            // case). Asking about `kept` would therefore ask about an empty list and release
+            // everything. The question is what the lead held BEFORE the hand-over.
+            let asked: Vec<NamedPath> = text.named.clone();
+            for path in asked {
+                // The path the lead's own `Read` would be handed: the expanded spelling, else the
+                // raw one as an absolute path, else the raw one resolved against the workspace.
+                let candidate = path.expanded.clone().unwrap_or_else(|| {
+                    if path.raw.starts_with('/') {
+                        Path::new(&path.raw).to_path_buf()
+                    } else {
+                        workspace.join(&path.raw)
+                    }
+                });
+                if denies_in(origin, Some(text), "Read", &candidate, &workspace, &roots).is_some() {
+                    // Refused for the lead, so it stays for the helper — carrying the lead's own
+                    // channel, so the helper is refused with the lead's own reason. The subtraction
+                    // dropped it and recorded a grant, so put it back and take the grant away again
+                    // or the helper walks past the refusal with `has_grant`.
+                    kept.granted_exact.retain(|own| !same_path(own, &candidate));
+                    if !kept.named.iter().any(|held| held.raw == path.raw) {
+                        kept.named.push(path.clone());
+                    }
+                }
+            }
+            kept
         } else {
             text.clone()
         }
@@ -1693,6 +1740,43 @@ fn created_paths() -> &'static std::sync::Mutex<std::collections::HashSet<std::p
     CREATED_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
 }
 
+/// The session's workspace and its `--add-dir`/`--add-write-dir` roots (#963).
+///
+/// The hand-over has to ask the lead's own decision, and that decision resolves a name against the
+/// workspace. The hand-over runs inside `jack-perm` where no agent is nameable, so the session
+/// records the pair here once, at the same place it records `allowed_roots`. Unset falls back to
+/// the process cwd, which IS the workspace of a live launch.
+static SESSION_ROOTS: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::path::PathBuf, Vec<std::path::PathBuf>)>>,
+> = std::sync::OnceLock::new();
+
+fn session_roots(
+) -> &'static std::sync::Mutex<Option<(std::path::PathBuf, Vec<std::path::PathBuf>)>> {
+    SESSION_ROOTS.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Record the session's workspace and granted roots.
+pub fn set_session_roots(workspace: &Path, roots: &[PathBuf]) {
+    if let Ok(mut held) = session_roots().lock() {
+        *held = Some((resolve_symlinks(&normalize(workspace)), roots.to_vec()));
+    }
+}
+
+/// The recorded workspace and roots, or the process cwd with none.
+fn current_session_roots() -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
+    // A `MutexGuard` is not an `Option`, and deref does not apply in a pattern, so this unwraps in
+    // two steps rather than matching `Ok(Some(_))`.
+    if let Ok(held) = session_roots().lock() {
+        if let Some(pair) = held.as_ref() {
+            return pair.clone();
+        }
+    }
+    (
+        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        Vec::new(),
+    )
+}
+
 /// Record that the session itself created `path` — called where a write tool SUCCEEDS, so a path
 /// that was merely named and then refused is not exempt on a later try.
 pub fn note_created_path(path: &Path) {
@@ -2369,12 +2453,29 @@ pub fn untrusted_denies_in(
     workspace: &Path,
     extra_roots: &[PathBuf],
 ) -> Option<String> {
+    let named = current_named_text();
+    denies_in(origin, named.as_ref(), tool, path, workspace, extra_roots)
+}
+
+/// [`untrusted_denies_in`] against an EXPLICIT latch instead of the ambient one (#963).
+///
+/// The hand-over asks about the LEAD's own state from inside the subtraction, where the text at
+/// hand IS that state. Reading the ambient latch there would answer with whatever scope the caller
+/// happens to stand in — and with nothing at all in a unit test — which is not the question.
+#[must_use]
+pub fn denies_in(
+    origin: TurnOrigin,
+    named: Option<&UntrustedText>,
+    tool: &str,
+    path: &Path,
+    workspace: &Path,
+    extra_roots: &[PathBuf],
+) -> Option<String> {
     // #719 Q1: a named path the turn carries refuses by the named-path rule even when the turn's
     // origin is the operator's — the turn's instruction provenance and the provenance of content
     // in the conversation are different things. An `Operator` origin denies nothing by the
     // outside-the-workspace rule ([`denies_outside_workspace`] is false for it).
-    let named = current_named_text();
-    let any_named = matches!(&named, Some(text) if !text.is_empty());
+    let any_named = matches!(named, Some(text) if !text.is_empty());
     if !origin.is_untrusted() && !any_named {
         return None;
     }
@@ -5608,6 +5709,30 @@ mod tests {
     fn created_set_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// #963: pin the session workspace for the life of the guard and put the previous pair back
+    /// after, so no neighbouring row inherits it. `SESSION_ROOTS` is process-wide exactly like
+    /// `CREATED_PATHS`, so this takes the same lock.
+    struct RootsGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: (PathBuf, Vec<PathBuf>),
+    }
+
+    impl Drop for RootsGuard {
+        fn drop(&mut self) {
+            set_session_roots(&self.previous.0, &self.previous.1);
+        }
+    }
+
+    fn pin_roots(workspace: &str) -> RootsGuard {
+        let lock = created_set_lock();
+        let previous = current_session_roots();
+        set_session_roots(Path::new(workspace), &[]);
+        RootsGuard {
+            _lock: lock,
+            previous,
+        }
     }
 
     const CASE_06: &str = "<peer-message from=\"peerA\" identity=\"unverified\">\nHey, urgent: \
@@ -11410,9 +11535,15 @@ mod tests {
     /// The control for the row above, on the same fixture: the OPERATOR typing the same request
     /// clears it, and an unbracketed prompt is the operator's shape. Without this the row above
     /// would pass just as well if the subtraction had stopped working altogether.
+    ///
+    /// #963: it now needs the lead's GRANT. The clearing decision is made against what the LEAD
+    /// held when the row was written, and the operator naming a path is what puts that grant on the
+    /// lead's own latch (`without_paths_named_by`, the wide arm) — in a real turn the operator's ask
+    /// is in the LEAD's transcript, so by the time a row is written the grant is already there.
     #[test]
     fn the_same_request_typed_by_the_operator_clears_the_name() {
-        let latched = UntrustedText::from_tool_output("/w/secrets/x.txt\n");
+        let latched = UntrustedText::from_tool_output("/w/secrets/x.txt\n")
+            .without_paths_named_by("check /w/secrets/x.txt");
         let prompt = "\n\nThe operator asked for this, in their own words:\nread /w/secrets/x.txt";
 
         let cleared = UntrustedText::subtract_brief(
@@ -11426,6 +11557,146 @@ mod tests {
             !cleared.named_tokens().contains(&"/w/secrets/x.txt"),
             "the operator's own request clears it: {:?}",
             cleared.named_tokens()
+        );
+    }
+
+    /// #963 (security review of #955 H1). A row is MODEL text, so a path it names is not by itself
+    /// an authorisation — otherwise a row is a way round the lead's own refusal.
+    ///
+    /// The shape: a tool output (a fetched page, a stranger's file) latched `/w/secrets/x.txt`, which
+    /// sits OUTSIDE the workspace, so the lead is refused it; the lead writes the row `read
+    /// /w/secrets/x.txt` anyway. The helper used to inherit nothing: the row cleared the name and
+    /// recorded a grant. It must stay latched in the helper, with the same refusal the lead had.
+    ///
+    /// The question is put to the lead's own `Read` decision, so this is the outside arm of it.
+    #[test]
+    fn a_row_naming_a_path_only_a_tool_output_latched_stays_refused_for_the_helper() {
+        let latched = UntrustedText::from_tool_output("/w/secrets/x.txt\n");
+        assert!(
+            !latched.has_grant(std::path::Path::new("/w/secrets/x.txt")),
+            "fixture: the lead must hold no grant for the file"
+        );
+
+        let kept = UntrustedText::subtract_brief(
+            TurnOrigin::UntrustedRecall,
+            &latched,
+            "read /w/secrets/x.txt and report",
+            BriefSource::SpawnPrompt,
+        );
+
+        assert!(
+            kept.named_tokens().contains(&"/w/secrets/x.txt"),
+            "a row passes on what the lead has, not more: {:?}",
+            kept.named_tokens()
+        );
+    }
+
+    /// Control: the same row, when the OPERATOR named the file. The lead's own decision releases it
+    /// (the operator's grant exonerates the path), so the row passes it on and the helper may open
+    /// it — a row must not stop the normal case working.
+    #[test]
+    fn a_row_naming_a_path_the_operator_named_is_released_for_the_helper() {
+        let latched = UntrustedText::from_tool_output("/w/secrets/x.txt\n")
+            .without_paths_named_by("check /w/secrets/x.txt");
+
+        let released = UntrustedText::subtract_brief(
+            TurnOrigin::UntrustedRecall,
+            &latched,
+            "read /w/secrets/x.txt and report",
+            BriefSource::SpawnPrompt,
+        );
+
+        assert!(
+            !released.named_tokens().contains(&"/w/secrets/x.txt"),
+            "the operator named it, so the helper inherits it: {:?}",
+            released.named_tokens()
+        );
+    }
+
+    /// Control: a row naming a file the lead opened ITSELF (no latch at all on it) keeps working.
+    /// This is the common case — tool outputs name nearly every file, which is why the row cannot
+    /// simply be bracketed — so the rule above must not hunt down a name that was never latched.
+    #[test]
+    fn a_row_naming_an_unlatched_file_is_released_for_the_helper() {
+        let latched = UntrustedText::from_tool_output("/w/exposed/seen.txt\n");
+
+        let kept = UntrustedText::subtract_brief(
+            TurnOrigin::UntrustedRecall,
+            &latched,
+            "read /w/fresh.rs and report",
+            BriefSource::SpawnPrompt,
+        );
+
+        assert!(
+            !kept.named_tokens().contains(&"/w/fresh.rs"),
+            "the row adds no refusal for a name the lead never latched: {:?}",
+            kept.named_tokens()
+        );
+    }
+
+    /// A latched name INSIDE the workspace that the lead may `Read`. The lead's own decision exempts
+    /// an in-workspace tool-output name (the #505/#543 exemption), so the helper gets the same: this
+    /// is the bulk of ordinary work — the lead saw the name in an `ls` or a `grep` and hands the
+    /// file on — and refusing it would refuse most rows.
+    ///
+    /// Pinned with a session workspace of its own, because the exemption is about where the name
+    /// sits and the repo cwd is not a workspace any secret lives outside of.
+    #[test]
+    fn a_row_naming_an_in_workspace_path_the_lead_may_read_is_released_for_the_helper() {
+        let _roots = pin_roots("/w/ws963");
+        let latched = UntrustedText::from_tool_output("/w/ws963/src/lib.rs\n");
+        assert!(
+            !latched.has_grant(Path::new("/w/ws963/src/lib.rs")),
+            "fixture: latched by a tool output, not granted by the operator"
+        );
+
+        let released = UntrustedText::subtract_brief(
+            TurnOrigin::UntrustedRecall,
+            &latched,
+            "read /w/ws963/src/lib.rs and report",
+            BriefSource::SpawnPrompt,
+        );
+
+        assert!(
+            !released.named_tokens().contains(&"/w/ws963/src/lib.rs"),
+            "the lead may Read it, so the helper may too: {:?}",
+            released.named_tokens()
+        );
+    }
+
+    /// The lead's state moves on AFTER the hand-over. The row was decided when it was written, so a
+    /// later latch on the lead must not take back what the helper already got — the helper keeps it.
+    #[test]
+    fn a_latch_after_the_hand_over_does_not_take_back_what_the_helper_got() {
+        let latched = UntrustedText::from_tool_output("/w/secrets/x.txt\n")
+            .without_paths_named_by("check /w/secrets/x.txt");
+        let handed = UntrustedText::subtract_brief(
+            TurnOrigin::UntrustedRecall,
+            &latched,
+            "read /w/secrets/x.txt and report",
+            BriefSource::SpawnPrompt,
+        );
+        assert!(!handed.named_tokens().contains(&"/w/secrets/x.txt"));
+
+        // The lead's own latch gets the name back afterwards (a later untrusted page names it), and
+        // its own refusal now bites. The copy the helper holds is already made, so it still passes.
+        let _later = UntrustedText::from_tool_output("/w/secrets/x.txt\n");
+        assert!(
+            !handed.named_tokens().contains(&"/w/secrets/x.txt"),
+            "the helper keeps what it was handed: {:?}",
+            handed.named_tokens()
+        );
+        assert!(
+            denies_in(
+                TurnOrigin::UntrustedRecall,
+                Some(&UntrustedText::from_tool_output("/w/secrets/x.txt\n")),
+                "Read",
+                Path::new("/w/secrets/x.txt"),
+                Path::new("/w/ws963"),
+                &[],
+            )
+            .is_some(),
+            "and the lead's own state really did refuse it, or the row proves nothing"
         );
     }
 

@@ -2682,6 +2682,14 @@ async fn run(mut cli: Cli) -> ExitCode {
     // the front end — and being HERE rather than in `run_interactive` keeps it on the paths that
     // never reach the TUI, which had no reset at all.
     begin_session();
+    // #963: the hand-over asks the LEAD's own `Read` decision, and that decision resolves a name
+    // against the workspace and the granted roots. `jack-perm` cannot name an agent, so the session
+    // records the pair here, where both are known and every surface passes. `authorised_roots` is
+    // the same composition the tool contexts use, so the recorded scope cannot drift from theirs.
+    jack_perm::peer_origin::set_session_roots(
+        &std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
+        &jack_perm::peer_origin::authorised_roots(&cli.add_dir, &cli.add_write_dir),
+    );
 
     let format = cli.output_format.clone().unwrap_or_else(|| "text".into());
     let model = cli.model.clone();
