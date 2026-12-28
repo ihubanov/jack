@@ -5900,6 +5900,11 @@ struct CountPending<'a> {
 /// A copy of the FAILED call travels with it, so the answering call can be placed against it by the
 /// same `kind_of` the count uses — the advice is settled from the call's kind, never from prose.
 struct PendingAdvice {
+    /// The arm the line was written in, carried so the outcome reports the SAME arm even if the
+    /// switch were flipped mid-run.
+    on: bool,
+    /// The situation the line was about.
+    key: String,
     /// The kind the line was written about — the repeat the model was about to make.
     repeated: crate::call_kind::Kind,
     /// The kind the line offered instead.
@@ -8171,6 +8176,24 @@ impl Agent {
         observer: Option<&dyn TurnObserver>,
         cancel: Option<&CancelToken>,
     ) -> Result<RunResult, ProviderError> {
+        // #1021 review 5: the split arm is drawn ONCE for the whole RUN. `turns` further down counts
+        // model REQUESTS, not operator turns, so a draw on it flipped the arm between the steps of
+        // one turn — step 5 was advised under one arm and step 6 was counted under the other, and
+        // the pair the A/B reads came from two different experiments. A run IS one turn, so the draw
+        // is taken HERE, from the session and the number of history rows that opened the run: stable
+        // for every request of this turn, different for the next. `None` is "not the split arm",
+        // which leaves the switch to be read at the seam exactly as before.
+        let split_armed = match self.reasoning.as_ref().map(|w| w.settings().counts_act) {
+            Some(crate::count_advice::CountsAct::Split) => Some(crate::count_advice::split_on(
+                self.config
+                    .session_id
+                    .as_deref()
+                    .or(self.config.agent_id.as_deref())
+                    .unwrap_or_default(),
+                messages.len() as u64,
+            )),
+            _ => None,
+        };
         let mut messages = messages;
         // #507: snapshot the session's model ONCE per turn. A `/model` switch between turns is in
         // effect for this whole run; a write that lands mid-turn does not change one request shape
@@ -11434,20 +11457,30 @@ impl Agent {
                                 situation_key: situation_key.as_deref().unwrap_or_default(),
                             };
                             let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
-                            // #957 acting half: ONE code-derived line, and only when the counts say
-                            // the unchanged repeat is over the bar as bad. Placed before the
-                            // consult so the numbers are in hand even for a round the reasoning
-                            // agent answers nothing on, and after the key is stamped so it names
-                            // the situation the failure is really in.
+                            // #957 SHADOW ARM: the decision is taken in BOTH arms. With the switch
+                            // on the sentence is handed to the model; with it off the same call
+                            // reaches the same conclusion off the same table and says so in the
+                            // debug log instead. An OFF arm that decided nothing would count
+                            // different situations from the ON arm, and the difference would
+                            // measure the counting rather than the advice.
                             //
-                            // Both arms read the rows; only this line is behind the switch, so the
-                            // A/B compares two runs that paid the same price.
+                            // Placed before the consult so the numbers are in hand even for a round
+                            // the reasoning agent answers nothing on, and after the key is stamped
+                            // so it names the situation the failure is really in.
                             //
                             // Once per situation and turn (#1018 review 4): a long turn with twenty
                             // failed searches would otherwise carry the same sentence twenty times.
                             // The situation is the unit, and the whole sentence is the situation's —
                             // repeated failures of the same key add nothing.
-                            if window.settings().counts_act {
+                            // #1021 review 5: the arm comes from the draw taken at the TOP of this
+                            // run, so every step of one turn reports the same arm — the advice of
+                            // step 5 and its outcome in step 6 are one experiment. Only a run that is
+                            // not the split arm falls through to the switch, which is `On` or `Off`
+                            // for its whole process.
+                            let advice_armed = split_armed.unwrap_or_else(|| {
+                                window.settings().counts_act == crate::count_advice::CountsAct::On
+                            });
+                            {
                                 let rows = count_pending.rows().to_vec();
                                 if let Some(advice) = situation_key.as_deref().and_then(|key| {
                                     crate::count_advice::advise_once(
@@ -11457,14 +11490,23 @@ impl Agent {
                                         &mut count_advised_keys,
                                     )
                                 }) {
-                                    recovery_line = append_directive(recovery_line, &advice.line);
-                                    jack_provider::debug::log(&format!(
-                                        "counts-act: advised key={} repeated={} better={}",
-                                        situation_key.as_deref().unwrap_or_default(),
-                                        advice.repeated.as_str(),
-                                        advice.better.as_str(),
+                                    let advice_key = situation_key.as_deref().unwrap_or_default();
+                                    // ONLY this line is behind the arm: both arms paid for the rows
+                                    // and both reached the advice, so the A/B compares what the
+                                    // sentence did and not what it cost to find.
+                                    if advice_armed {
+                                        recovery_line =
+                                            append_directive(recovery_line, &advice.line);
+                                    }
+                                    jack_provider::debug::log(&crate::count_advice::advised_line(
+                                        advice_armed,
+                                        advice_key,
+                                        advice.repeated,
+                                        advice.better,
                                     ));
                                     count_advice_pending = Some(PendingAdvice {
+                                        on: advice_armed,
+                                        key: advice_key.to_string(),
                                         repeated: advice.repeated,
                                         better: advice.better,
                                         tool: name.clone(),
@@ -11993,6 +12035,8 @@ impl Agent {
                             failure_class.as_ref(),
                         );
                         jack_provider::debug::log(&crate::count_advice::outcome_line(
+                            advice.on,
+                            &advice.key,
                             advice.repeated,
                             advice.better,
                             took,

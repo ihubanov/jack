@@ -27,8 +27,75 @@
 use crate::call_kind::Kind;
 use crate::reasoning::CountRecord;
 
+/// The switch's three values: the line is off, on, or drawn per turn.
+///
+/// `off` stays [`Default`], so a run that sets nothing is byte-for-byte the old run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CountsAct {
+    /// The shipped arm: the counting runs, the line is not shown.
+    #[default]
+    Off,
+    /// The line is always shown.
+    On,
+    /// The line is shown on a stable half of the turns ([`split_on`]).
+    Split,
+}
+
+impl CountsAct {
+    /// Whether this arm shows the line — `true` for `On` alone. `Split` is drawn per turn, so a
+    /// caller that has no turn in hand gets `false` rather than a guess.
+    #[must_use]
+    pub fn always(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
 /// The switch. Off and shipped that way: the note is an experiment until the A/B has run.
 pub const ENV_REASONING_COUNTS_ACT: &str = "JACK_REASONING_COUNTS_ACT";
+
+/// The switch's third value (#1021 review 4).
+///
+/// `on` and `off` set the arm for the whole PROCESS, so a comparison over them compares two lanes:
+/// their models, their tasks, their days. `split` draws the arm per TURN instead, so one session is
+/// its own control — the turns differ only by the draw.
+pub const VALUE_SPLIT: &str = "split";
+
+/// Whether `value` is the [`VALUE_SPLIT`] arm. Trimmed and case-insensitive, like [`truthy`].
+#[must_use]
+pub fn is_split(value: &str) -> bool {
+    value.trim().eq_ignore_ascii_case(VALUE_SPLIT)
+}
+
+/// The arm drawn for one `(session, turn)` pair: `true` is the ON arm.
+///
+/// A STABLE hash, hand written as FNV-1a rather than taken from `std`, because the draw has to
+/// survive a rebuild: `DefaultHasher`'s algorithm is not promised across Rust versions, and an arm
+/// that changes under an unchanged log cannot be read back. FNV-1a is a fixed, published function.
+///
+/// The low bit is the coin. The session is hashed first so two lanes with the same turn numbers do
+/// not draw in step, then the turn, so the turns of one session do not: each is a fresh byte run and
+/// the avalanche of the byte-at-a-time loop reaches the bit that is read.
+#[must_use]
+pub fn split_on(session: &str, turn: u64) -> bool {
+    const FNV_OFFSET: u64 = 0x0000_0000_cbf2_9ce4;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    // The turn is folded in through its decimal spelling rather than its bytes, so the hash does not
+    // depend on the platform's byte order.
+    let mut hash = FNV_OFFSET;
+    for byte in session.bytes().chain(*b"/").chain(turn.to_string().bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    // A FINALISER, and it is not decoration: FNV-1a's low bit is only the XOR parity of the input
+    // bytes, because the prime is odd and multiplying by an odd number preserves bit 0. Session and
+    // turn hold the same digits in the invented pairs, so the parity cancelled and every one of a
+    // thousand pairs drew the same way. These are the murmur3 avalanche steps, which spread the whole
+    // hash into the low bit.
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0x0000_0000_ff51_afd7);
+    hash ^= hash >> 29;
+    hash & 1 == 1
+}
 
 /// How many standard errors over the rest of the key a row must be. One-sided, not 1.96: the count
 /// asks "is this worse", never "is it different".
@@ -242,6 +309,33 @@ pub fn line(key: &str, repeated: Kind, bad: Share, better: &Share) -> String {
     )
 }
 
+/// The arm as a word. One spelling, used by both lines of the pair, so the A/B's reader and the log
+/// agree and neither line has to be told which run wrote it.
+fn arm_word(on: bool) -> &'static str {
+    if on {
+        "on"
+    } else {
+        "off"
+    }
+}
+
+/// **#957 shadow arm**: the advice line, written in BOTH arms.
+///
+/// With the switch on this is the situation the model is handed. With it off the SAME call reaches
+/// the same decision off the same table and states it here instead, so the two arms count the same
+/// situations by the same code and only the hand-over differs — which is what makes the A/B measure
+/// the sentence rather than the counting.
+#[must_use]
+pub fn advised_line(on: bool, key: &str, repeated: Kind, better: Kind) -> String {
+    format!(
+        "counts-act: advised arm={} key={} repeated={} better={}",
+        arm_word(on),
+        key,
+        repeated.as_str(),
+        better.as_str(),
+    )
+}
+
 /// **#957 acting half (4)**: the debug line that lets the A/B be read from the logs ALONE.
 ///
 /// Written for the one call the line was handed to. `took` is the kind that call actually was, and it
@@ -250,15 +344,24 @@ pub fn line(key: &str, repeated: Kind, bad: Share, better: &Share) -> String {
 /// repeating the same call is a `no`. `took` is beside it so the exact response can be read back
 /// rather than inferred. `None` (a call fitting no kind) is `unknown`, never a silent `no`, because a
 /// call the classifier could not place is not evidence against the line.
+///
+/// `on` is the arm, as on every other line of the pair: both arms write this line, and a reader must
+/// be able to tell them apart without knowing which run wrote the file. `key` is repeated here so a
+/// reader pairs the two lines by the SITUATION rather than by their order in a file that two
+/// interleaved runs may be writing.
 #[must_use]
 pub fn outcome_line(
+    on: bool,
+    key: &str,
     repeated: Kind,
     better: Kind,
     took: Option<Kind>,
     failed_again: bool,
 ) -> String {
     format!(
-        "counts-act-outcome repeated={} better={} took={} followed={} failed_again={}",
+        "counts-act-outcome arm={} key={} repeated={} better={} took={} followed={} failed_again={}",
+        arm_word(on),
+        key,
         repeated.as_str(),
         better.as_str(),
         took.map_or("unknown", Kind::as_str),
@@ -563,11 +666,72 @@ mod tests {
     #[test]
     fn the_switch_is_off_by_default() {
         let off = crate::reasoning::ReasoningSettings::from_get(|_| None);
-        assert!(!off.counts_act);
+        assert_eq!(off.counts_act, CountsAct::Off);
         let on = crate::reasoning::ReasoningSettings::from_get(|key| {
             (key == ENV_REASONING_COUNTS_ACT).then(|| "1".to_string())
         });
-        assert!(on.counts_act);
+        assert_eq!(on.counts_act, CountsAct::On);
+    }
+
+    /// #1021 review 4: `split` is a THIRD value and not a truthy spelling — `truthy` reads it as
+    /// off, because it is neither `1` nor `true`.
+    #[test]
+    fn split_is_its_own_value() {
+        for spelling in ["split", "SPLIT", " split "] {
+            let settings = crate::reasoning::ReasoningSettings::from_get(|key| {
+                (key == ENV_REASONING_COUNTS_ACT).then(|| (*spelling).to_string())
+            });
+            assert_eq!(
+                settings.counts_act,
+                CountsAct::Split,
+                "`{spelling}` must parse as the split arm, not fall through to off"
+            );
+        }
+        // The two documented spellings still mean what they meant, and `split` has no answer
+        // without a turn in hand, so it is not `always`.
+        assert!(!CountsAct::Off.always());
+        assert!(CountsAct::On.always());
+        assert!(!CountsAct::Split.always());
+    }
+
+    /// ROW 1 of review 4: the same session and turn give the same arm, every time.
+    #[test]
+    fn a_split_draw_is_stable_for_one_session_and_turn() {
+        for turn in 0..50 {
+            let first = split_on("6ab12217-0b63-4795-8c86-af40794cd82a", turn);
+            for _ in 0..5 {
+                assert_eq!(
+                    split_on("6ab12217-0b63-4795-8c86-af40794cd82a", turn),
+                    first,
+                    "turn {turn} drew {first} once and something else after"
+                );
+            }
+        }
+    }
+
+    /// ROW 2 of review 4: over invented pairs the draw is FAIR — 45 to 55 percent on.
+    #[test]
+    fn a_split_draw_is_about_half_on() {
+        let mut on = 0u32;
+        let total = 1000u32;
+        for pair in 0..total {
+            if split_on(&format!("session-{pair}"), u64::from(pair)) {
+                on += 1;
+            }
+        }
+        assert!(
+            (45..=55).contains(&(on * 100 / total)),
+            "{on} of {total} pairs drawn on: outside 45 to 55 percent"
+        );
+    }
+
+    /// The other half of row 2, and the point of the arm: one SESSION does not draw the same way
+    /// every turn — otherwise the split would be a per-process switch with extra steps.
+    #[test]
+    fn one_session_draws_both_ways_across_its_turns() {
+        let drawn: Vec<bool> = (0..40).map(|turn| split_on("one-session", turn)).collect();
+        assert!(drawn.iter().any(|on| *on), "never on: {drawn:?}");
+        assert!(drawn.iter().any(|on| !*on), "never off: {drawn:?}");
     }
 
     #[test]
@@ -694,41 +858,93 @@ mod tests {
     fn the_outcome_line_names_both_facts_for_the_next_call() {
         assert_eq!(
             outcome_line(
+                true,
+                NOT_READ,
                 Kind::Retry,
                 Kind::ChangeApproach,
                 Some(Kind::ChangeApproach),
                 false
             ),
-            "counts-act-outcome repeated=retry better=change-approach took=change-approach \
-             followed=yes failed_again=no"
+            "counts-act-outcome arm=on key=edit/file-not-read/unknown repeated=retry \
+             better=change-approach took=change-approach followed=yes failed_again=no"
         );
         assert_eq!(
             outcome_line(
+                true,
+                NOT_READ,
                 Kind::Retry,
                 Kind::ChangeApproach,
                 Some(Kind::ChangeApproach),
                 true
             ),
-            "counts-act-outcome repeated=retry better=change-approach took=change-approach \
-             followed=yes failed_again=yes"
+            "counts-act-outcome arm=on key=edit/file-not-read/unknown repeated=retry \
+             better=change-approach took=change-approach followed=yes failed_again=yes"
         );
         assert_eq!(
-            outcome_line(Kind::Retry, Kind::ChangeApproach, Some(Kind::Retry), true),
-            "counts-act-outcome repeated=retry better=change-approach took=retry followed=no \
-             failed_again=yes"
+            outcome_line(
+                true,
+                NOT_READ,
+                Kind::Retry,
+                Kind::ChangeApproach,
+                Some(Kind::Retry),
+                true
+            ),
+            "counts-act-outcome arm=on key=edit/file-not-read/unknown repeated=retry \
+             better=change-approach took=retry followed=no failed_again=yes"
         );
         // **#1018 review (3)**: a narrow is NOT the kind the advice named, and still counts as
         // followed — it is not the repeated call, which is all the sentence asks for.
         assert_eq!(
-            outcome_line(Kind::Retry, Kind::ChangeApproach, Some(Kind::Narrow), false),
-            "counts-act-outcome repeated=retry better=change-approach took=narrow followed=yes \
-             failed_again=no"
+            outcome_line(
+                true,
+                NOT_READ,
+                Kind::Retry,
+                Kind::ChangeApproach,
+                Some(Kind::Narrow),
+                false
+            ),
+            "counts-act-outcome arm=on key=edit/file-not-read/unknown repeated=retry \
+             better=change-approach took=narrow followed=yes failed_again=no"
         );
         assert_eq!(
-            outcome_line(Kind::Retry, Kind::ChangeApproach, None, false),
-            "counts-act-outcome repeated=retry better=change-approach took=unknown followed=unknown \
-             failed_again=no"
+            outcome_line(
+                true,
+                NOT_READ,
+                Kind::Retry,
+                Kind::ChangeApproach,
+                None,
+                false
+            ),
+            "counts-act-outcome arm=on key=edit/file-not-read/unknown repeated=retry \
+             better=change-approach took=unknown followed=unknown failed_again=no"
         );
+    }
+
+    /// **#957 shadow arm**: the OFF arm writes the same line, and says so — the two arms are told
+    /// apart by `arm=` ALONE, so a reader never has to know which run wrote the file, and the pair
+    /// of lines agrees even when the switch is flipped between them.
+    #[test]
+    fn the_off_arm_writes_the_same_lines_with_its_own_arm() {
+        assert_eq!(
+            advised_line(false, NOT_READ, Kind::Retry, Kind::ChangeApproach),
+            "counts-act: advised arm=off key=edit/file-not-read/unknown repeated=retry \
+             better=change-approach"
+        );
+        assert_eq!(
+            advised_line(true, NOT_READ, Kind::Retry, Kind::ChangeApproach),
+            "counts-act: advised arm=on key=edit/file-not-read/unknown repeated=retry \
+             better=change-approach"
+        );
+        // The outcome line carries the same arm word, so the pair cannot disagree.
+        assert!(outcome_line(
+            false,
+            NOT_READ,
+            Kind::Retry,
+            Kind::ChangeApproach,
+            None,
+            false
+        )
+        .contains("arm=off"));
     }
 
     #[test]
