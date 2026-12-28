@@ -53,6 +53,27 @@ pub enum TurnOutcome {
     /// that finished its work. The carried [`crate::child_bound::Bound`] is the counters at the
     /// boundary that tripped, so the lead-facing note can name them without re-deriving them.
     ChildBound(crate::child_bound::Bound),
+    /// #960: a **read-only** helper's own fence refused a `Bash` program for the second time, so it
+    /// was ended there instead of being left to try a third spelling.
+    ///
+    /// Distinct from [`Self::ChildBound`] because the cause and the cure are different: nothing was
+    /// spent and nothing stalled — this helper cannot run a program at all, and no different
+    /// spelling of the command will change that. The lead must read it as "not done, and the fix is
+    /// another type", which is exactly what the ending's note says. `refusals` is the fence's own
+    /// count, so the two are tellable apart from a single stray refusal that the helper worked
+    /// around.
+    ///
+    /// #960: the helper's own read-only fence refused EVERY call of three replies in a row, so
+    /// nothing was getting through and the run was ended. A single refusal, or two with successes
+    /// between them, is not this: for a reading word only the LINE is refused and the next spelling
+    /// usually works.
+    ///
+    /// The fence's refusals are **not** errors to repair: they are the fence working, which is why
+    /// this ending is not a harness failure and carries the report as it stands.
+    FenceEnded {
+        /// How many refusals the fence issued in total before the run was ended.
+        refusals: u8,
+    },
     /// §4.4 (#543): the reply was **degenerate** (unusable as an answer — the operator ruling's six
     /// classes), it was discarded and the turn retried once, and the retry was degenerate too. No
     /// compaction was involved: the reply was removed, not summarised. The carried class is the
@@ -202,6 +223,14 @@ impl TurnOutcome {
             TurnOutcome::ChildBound(bound) => Some(format!(
                 "the child hit the progress bound ({}) and was stopped; its report is partial",
                 bound.reason
+            )),
+            // #960: the fence refused twice and the helper was ended there. Named as the fence
+            // working — not a failure and not the helper's fault — and paired with the cure, so an
+            // operator reading it knows the next move is a different type rather than a retry.
+            TurnOutcome::FenceEnded { refusals } => Some(format!(
+                "the helper tried to run a program the read-only fence refused {refusals} times and \
+                 was stopped; a read-only helper runs no programs, so this work needs \
+                 general-purpose"
             )),
             // §4.4 (#543): the reply was discarded and retried once; the retry was unusable too. The
             // sentence says both halves — the second reply is the one whose class is carried — so

@@ -9291,6 +9291,10 @@ fn stop_reason(outcome: &TurnOutcome) -> StopReason {
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
         | TurnOutcome::ChildBound(_)
+        // #960: a helper whose own read-only fence refused every call of three replies running was
+        // ended there — it is read-only and cannot ever run a program. Same treatment: not a clean
+        // end, cause in `failure_detail`, and the report carries the fence note.
+        | TurnOutcome::FenceEnded { .. }
         // §4.4 (#543): the reply was discarded as degenerate and its one retry was too, so the turn
         // has no answer at all. The plain-English cause travels in `failure_detail`.
         | TurnOutcome::Degenerate(_)

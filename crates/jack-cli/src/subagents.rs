@@ -640,6 +640,12 @@ impl Completion {
                             );
                         Some(bound.note(&partial))
                     }
+                    // #960: the fence note rides the same out-of-report field, for the same
+                    // fold reason and to keep the report itself honest — `is_error` stays `false`
+                    // (the child did report), so the note is what says it is not finished.
+                    jack_core::TurnOutcome::FenceEnded { refusals } => {
+                        Some(jack_core::fence_note(*refusals))
+                    }
                     _ => None,
                 };
                 (report, bound_note, no_answer, cancelled)

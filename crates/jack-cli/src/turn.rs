@@ -6158,6 +6158,9 @@ fn stop_reason_of(outcome: &TurnOutcome) -> StopReason {
         | TurnOutcome::StopCondition(_)
         | TurnOutcome::StopGatePrevented
         | TurnOutcome::ChildBound(_)
+        // #960: a helper ended by its own read-only fence — it reported, but the work is not done
+        // and the cure is another type. The sentence rides `failure_detail`.
+        | TurnOutcome::FenceEnded { .. }
         // #658: the model could not format its tool-call arguments and the corrections ran out —
         // no answer exists, so it is an error, never a finish.
         | TurnOutcome::MalformedToolCalls { .. }
@@ -6867,6 +6870,15 @@ fn stop_gate_ending(outcome: Option<&jack_core::TurnOutcome>) -> (&'static str, 
         TurnOutcome::Aborted => (
             "aborted",
             Some("the run was cancelled or interrupted from outside".to_string()),
+        ),
+        // #960: its own token, not `refusal_budget`. The gate's budget is a different refusal
+        // family and a bench row that counted the fence as one would hide it.
+        TurnOutcome::FenceEnded { refusals } => (
+            "read_only_fence",
+            Some(format!(
+                "three replies in a row were refused entirely by the read-only fence ({refusals} \
+                 refusals); this helper can run no program"
+            )),
         ),
         TurnOutcome::StopGatePrevented => (
             // The refusal budget is what this ending IS: the gate refused as often as it was

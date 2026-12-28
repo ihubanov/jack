@@ -11932,7 +11932,9 @@ pub fn attempt_outcome(outcome: &crate::stop::TurnOutcome, verified: bool) -> Op
         // does not change the wall: the run stopped short of finishing with budget gone.
         TurnOutcome::BudgetExhausted { .. } => Some(Outcome::OutOfBudget),
         // F3: a harness cap. A wall, but not a spent allowance — the run was stopped short.
-        TurnOutcome::MaxTurns | TurnOutcome::ChildBound(_) => Some(Outcome::StalledOut),
+        TurnOutcome::MaxTurns | TurnOutcome::ChildBound(_) | TurnOutcome::FenceEnded { .. } => {
+            Some(Outcome::StalledOut)
+        }
         // F4: the approach produced output the harness had to throw away, twice. `Stuck` is this
         // domain's word for "no progress and no better explanation", which is what a discarded
         // reply is.

@@ -867,6 +867,38 @@ fn replan_steer(body: Option<String>) -> Option<String> {
 /// turn one stagnating run into an unbounded spend of planner turns.
 const PLANNER_TURNS_MAX: u32 = 4;
 
+/// #960: how many replies IN A ROW a read-only helper's fence must refuse entirely before the run
+/// is ended. Three, not two.
+///
+/// The measured reason: replaying 15 read-only helpers that used a shell, 3 met two or more
+/// refusals, and after the second one those three still made 300, 85 and 64 successful calls. The
+/// refusals were mostly `git`, `ls`, `sed` and `grep` in a form the fence does not take — reading
+/// words whose next spelling often worked — so a total of two ends helpers that are still making
+/// real progress. A reply where ANY call ran resets the streak; only a helper where nothing gets
+/// through at all reaches three.
+const FENCE_STREAK_TO_END: u8 = 3;
+
+/// #960: fold ONE reply into the fence streak.
+///
+/// A reply in which any call RAN resets the streak, however many others of its calls were also
+/// refused — something got through, so the helper is still making progress and ending it would
+/// throw that away. A reply where the fence refused calls and nothing ran advances the streak by
+/// exactly ONE, however many calls that reply had: they were all composed before the first answer
+/// came back, so together they prove the model's intent only once. A reply with no calls at all —
+/// the write-up turn — leaves the streak where it was.
+///
+/// Pure and free, so the three sequence rows below state the rule directly instead of driving a
+/// whole agent to observe it.
+fn fence_streak_step(streak: u8, refused_in_reply: u16, something_ran: bool) -> u8 {
+    if something_ran {
+        0
+    } else if refused_in_reply > 0 {
+        streak.saturating_add(1)
+    } else {
+        streak
+    }
+}
+
 /// #606 §4.2 (Mechanism B): the marker the ONE forced-deliverable steer is folded in under.
 ///
 /// Mechanism B is not a re-plan. A run past [`crate::planner::BUDGET_FIRE_FRACTION`] of its declared
@@ -8197,6 +8229,20 @@ impl Agent {
         // granted. Both are per run: a bound is never inherited, and the write-up is exactly once.
         let mut child_bound: Option<crate::child_bound::Trip> = None;
         let mut bound_write_up_asked = false;
+        // #960: how many REPLIES in a row the helper's own read-only fence refused entirely, how
+        // many refusals that is in total (telemetry only), and whether the one no-tools write-up
+        // turn has been asked. Per run like the latches above.
+        //
+        // A REPLY, not a call, and a STREAK, not a total: the operator replayed 15 read-only helpers
+        // that used a shell and 3 of them were refused twice or more, yet after that second refusal
+        // those three still made 300, 85 and 64 successful calls — mostly `git`, `ls`, `sed` and
+        // `grep` in a form the fence does not take. A counter that ended at the second refusal would
+        // have killed all three. Several calls in one reply count ONCE (they were all written before
+        // the first answer came back, so they prove nothing twice), and any successful call in the
+        // reply resets the streak — the loop ends only when nothing gets through at all.
+        let mut fence_streak: u8 = 0;
+        let mut fence_refusals: u8 = 0;
+        let mut fence_write_up_asked = false;
         // #106: how many times this child has been continued past its bound, and the caps in force
         // once one has (`None` until then). The standing rule is that a budget never stops the job,
         // so a trip with the child still changing the workspace re-arms the window instead of
@@ -10521,6 +10567,12 @@ impl Agent {
                 // is mostly still standing — and only the round knows which of the two this is.
                 let round_calls = calls.len();
                 let mut round_failed: usize = 0;
+                // #960: how many of THIS reply's calls the read-only fence refused, and whether any
+                // call in it actually RAN. Folded into the streak at the round's end, so several
+                // refused calls written in one reply still count as one reply — they were composed
+                // before the first answer came back and prove the model's intent only once.
+                let mut round_fence_refused: u16 = 0;
+                let mut round_fence_ok = false;
                 // #640 stage 1: the recovery seam. `None` unless a call in THIS round failed and the
                 // reasoning agent answered with a pick, so a clean round carries no extra block and a
                 // run with the gate off cannot reach the consult at all.
@@ -10641,6 +10693,22 @@ impl Agent {
                                 crate::tool_failure::is_no_match_exit(command, &out.content)
                             });
                     let call_failed = out.is_error && !no_match_exit;
+                    // #960: the helper's own read-only fence refused another line. Counted from the
+                    // producer's typed prefix, never from `jack-perm` prose. The tally is per ROUND
+                    // here and folded into the streak at the round's end: several calls in one reply
+                    // were all written before the first answer came back, so they count once.
+                    if out.is_error
+                        && out
+                            .content
+                            .starts_with(jack_perm::READ_ONLY_FENCE_REFUSED_PREFIX)
+                    {
+                        fence_refusals = fence_refusals.saturating_add(1);
+                        round_fence_refused = round_fence_refused.saturating_add(1);
+                    } else if !out.is_error {
+                        // Any call that actually ran is the streak's reset — including a reading
+                        // command, which is the fence working as designed.
+                        round_fence_ok = true;
+                    }
                     // The call's class, computed ONCE and read twice below: the `failure=` debug
                     // field and the wait-convert decision (#781). A REFUSAL class means the call
                     // never ran — the seam that knows it typed it (`hook-deny:<name>`, the
@@ -11348,6 +11416,12 @@ impl Agent {
                     });
                     results.extend(events.into_iter().map(ContentBlock::Event));
                 }
+                // #960: fold this reply into the streak. A reply where ANY call ran resets it — the
+                // fence let something through, so the helper is still making progress and ending it
+                // would throw that away. A reply the fence refused entirely advances it by ONE,
+                // however many of its calls were refused. A reply with no calls at all (the write-up
+                // turn) folds to nothing and leaves the streak where it was.
+                fence_streak = fence_streak_step(fence_streak, round_fence_refused, round_fence_ok);
                 // #680 brake 4: a turn that carried no readable answer at all, or a reply cut off
                 // by the output cap, is the model's output budget saying so — not the run failing to
                 // progress. Handing the ruler such a round is what made a long write-up look like a
@@ -11539,6 +11613,69 @@ impl Agent {
                     return Ok(RunResult {
                         messages,
                         outcome,
+                        turns,
+                        verified: false,
+                        verified_reason: None,
+                        last_turn,
+                        nudge_error: None,
+                        usage,
+                    });
+                }
+                // #960: THREE replies in a row in which the fence refused every call. Not a total of
+                // two, which is what the first cut of this used and what the replay refuted: 15
+                // read-only helpers here used a shell, 3 were refused twice or more, and after that
+                // second refusal those three still made 300, 85 and 64 successful calls — the
+                // refusals were mostly `git`, `ls`, `sed`, `grep` in a form the fence does not take,
+                // and the next spelling frequently worked. Only a helper where nothing gets through
+                // at all is one a third spelling cannot save.
+                //
+                // It gets ONE no-tools turn to report what it could not do, and the run ends
+                // `FenceEnded`. In the ordinary case the ending is not returned HERE at all: the
+                // write-up turn answers with text and no call, which is an `EndTurn`, so control
+                // never comes back to this boundary. The outcome match at the end of the loop is what
+                // turns that `EndTurn` into `FenceEnded`, keyed on `fence_write_up_asked` — so a
+                // helper that finished normally with some refusals is still an `EndTurn`. Here, at
+                // the round boundary, like the arms below, so the refusal's `tool_result` is already
+                // paired: this arm is reached only when the model makes yet another call instead of
+                // writing up.
+                //
+                // The refusals are NOT errors to repair — that is the whole point of ending here —
+                // so the ending is not a harness failure and the report stands.
+                if fence_streak >= FENCE_STREAK_TO_END {
+                    if !fence_write_up_asked {
+                        fence_write_up_asked = true;
+                        messages.push(Message {
+                            role: Role::User,
+                            content: vec![ContentBlock::Text {
+                                text:
+                                    "The read-only fence has now refused every call of the last \
+                                     three replies: nothing is getting through. Write up what you \
+                                     actually established — concrete findings with paths, lines and \
+                                     values — then what you could not do because you could not run \
+                                     a program. Do not try another spelling and do not plan further."
+                                        .to_string(),
+                            }],
+                            is_meta: true,
+                            origin: Origin::Harness,
+                        });
+                        advertised.clear();
+                        continue;
+                    }
+                    if let Some(obs) = observer {
+                        obs.notice(
+                            "read-only fence: the helper was ended — it can run no program, so the \
+                             work needs a general-purpose agent",
+                        );
+                    }
+                    jack_provider::debug::log(&format!(
+                        "read-only-fence: ended agent={} streak={fence_streak} refusals={fence_refusals} turns={turns}",
+                        self.config.agent_id.as_deref().unwrap_or_default(),
+                    ));
+                    return Ok(RunResult {
+                        messages,
+                        outcome: TurnOutcome::FenceEnded {
+                            refusals: fence_refusals,
+                        },
                         turns,
                         verified: false,
                         verified_reason: None,
@@ -11881,7 +12018,18 @@ impl Agent {
             // be reported as the child finishing: the read is PARTIAL and the outcome says why. Every
             // other terminal outcome stands as it is (a provider failure during the write-up still
             // fails; the salvage path in `final_report` covers a write-up that returns no text).
+            // #960: the helper ended by its fence answers the write-up turn with TEXT and no call —
+            // an `EndTurn` — so it never comes back to the round boundary and the ending there is
+            // never reached in the ordinary case. The rewrite has to happen HERE, and only when the
+            // write-up was actually asked for: a helper that finished normally with a few refusals
+            // never asked for one and stays `EndTurn` (it really did finish).
+            // The fence arm comes FIRST so it wins when it applies: a helper stopped by its own
+            // fence is `FenceEnded` even if a bound also tripped, because the bound note would
+            // describe the wrong ending.
             let outcome = match (&child_bound, outcome) {
+                (_, TurnOutcome::EndTurn) if fence_write_up_asked => TurnOutcome::FenceEnded {
+                    refusals: fence_refusals,
+                },
                 (Some(trip), TurnOutcome::EndTurn) => TurnOutcome::ChildBound(trip.bound()),
                 (_, outcome) => outcome,
             };
@@ -59868,5 +60016,70 @@ mod request_equivalence_170 {
             "the live ask is the brief, got {:?}",
             after[idx].user_text().chars().take(80).collect::<String>()
         );
+    }
+}
+
+/// #960: the rule that ends a read-only helper, as the operator's replay states it — a STREAK of
+/// replies in which nothing got through, not a total of refusals.
+///
+/// The first cut of this ended the helper at the second refusal anywhere. Replayed over this
+/// machine's own debug logs that killed helpers which were still working: of 15 read-only helpers
+/// that used a shell, 3 met two or more refusals and then went on to make 300, 85 and 64 successful
+/// calls — mostly `git`, `ls`, `sed` and `grep`, refused for their FORM. These rows are the three
+/// cases that separate the two rules.
+#[cfg(test)]
+mod fence_streak_960_tests {
+    use super::{fence_streak_step, FENCE_STREAK_TO_END};
+
+    /// Run a whole sequence of replies, each `(refused_calls, something_ran)`, and report how many
+    /// replies had been refused in a row when the loop would have ended — `None` if it never does.
+    fn replies(seq: &[(u16, bool)]) -> Option<usize> {
+        let mut streak = 0u8;
+        for (n, (refused, ran)) in seq.iter().enumerate() {
+            streak = fence_streak_step(streak, *refused, *ran);
+            if streak >= FENCE_STREAK_TO_END {
+                return Some(n + 1);
+            }
+        }
+        None
+    }
+
+    /// Smoke run 6's shape: three replies in a row with every call refused and nothing getting
+    /// through. That is a helper no third spelling can save, so it ends — on the third, not before.
+    #[test]
+    fn three_refused_replies_in_a_row_end_the_helper() {
+        assert_eq!(replies(&[(1, false), (1, false), (1, false)]), Some(3));
+    }
+
+    /// Refused, then a reading command works, then two refused, then another reading command works.
+    /// Under the old total-of-two rule this helper was ended at reply four while it was plainly
+    /// still reading the tree; under the streak rule it is still alive after all five.
+    #[test]
+    fn a_success_in_between_keeps_the_helper_alive() {
+        assert_eq!(
+            replies(&[(1, false), (1, true), (1, false), (1, false), (1, true)]),
+            None,
+        );
+    }
+
+    /// Several refused calls written in ONE reply count once. They were all composed before the
+    /// first answer came back, so together they prove the model's intent a single time, and two
+    /// such replies are not three.
+    #[test]
+    fn two_refused_calls_in_one_reply_count_as_one_reply() {
+        assert_eq!(replies(&[(2, false), (2, false)]), None);
+    }
+
+    /// The reset is unconditional: one call that ran wipes a streak of any length.
+    #[test]
+    fn any_success_resets_a_full_streak() {
+        assert_eq!(fence_streak_step(2, 3, true), 0);
+        assert_eq!(replies(&[(0, true)]), None);
+    }
+
+    /// A reply with no calls at all — the write-up turn — leaves the streak untouched.
+    #[test]
+    fn an_empty_reply_does_not_move_the_streak() {
+        assert_eq!(fence_streak_step(2, 0, false), 2);
     }
 }

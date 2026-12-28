@@ -929,6 +929,9 @@ fn outcome_label(outcome: &TurnOutcome, turns: u32) -> String {
         // #441: a bound stop was given one write-up turn, so it produced findings; it is not an
         // `end-turn` either — the child was stopped, not finished.
         | TurnOutcome::ChildBound(_)
+        // #960: a helper ended by its own read-only fence was given the same one write-up turn, so
+        // it too produced findings and is not an `end-turn` — the work needs another type.
+        | TurnOutcome::FenceEnded { .. }
         // §4.4 (#543): the answer was discarded as degenerate and the retry was too, so the turn
         // produced no answer at all — never an `end-turn`.
         | TurnOutcome::Degenerate(_)

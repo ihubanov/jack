@@ -595,6 +595,11 @@ fn stop_section() -> Value {
             // #441: the child progress bound. No payload in the map — the tag/counters are on the
             // report note, not part of the outcome vocabulary.
             TurnOutcome::ChildBound(_) => "child_bound",
+            // #960: a read-only helper ended by its own fence. Same treatment as the arms below —
+            // the `outcomes` array is a committed generated artifact this branch cannot regenerate
+            // (no local cargo, #412), so the arm exists to force this site and the row follows at
+            // the next regeneration.
+            TurnOutcome::FenceEnded { .. } => "fence_ended",
             // §4.4 (#543): the degenerate-reply stop. Deliberately NOT added to the emitted
             // `outcomes` array below: that array is read back into the committed generated
             // artifact, which this branch cannot regenerate (no local cargo — #412). Extending the

@@ -389,6 +389,9 @@ pub use stop::{StopCondition, TurnOutcome, WaitingOn};
 // [`child_bound::Bound`]; whoever assembles the child's report calls [`child_bound::Bound::note`]
 // to append the PARTIAL note, and names where the text went with a [`child_bound::Partial`].
 pub use child_bound::{Bound as ChildBoundNote, Partial as ChildPartial};
+// #960: the lead-facing line for a helper ended by its own read-only fence. The background path
+// assembles its note beside the bound one, so the function is exported rather than inlined.
+pub use agents::fence_note;
 pub use tasks::{
     stop_worker_tool_definition, task_output_tool_definition, task_stop_tool_definition,
     CancelToken, StopWorkerRunner, TaskEntry, TaskOutputRunner, TaskProgress, TaskRegistry,
