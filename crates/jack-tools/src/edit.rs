@@ -806,16 +806,60 @@ fn place_block(content: &str, old_string: &str) -> (String, usize, usize) {
     // `centre` is inside `1..=lines.len()`, so this cannot underflow.
     let last = (centre + SHOWN_CONTEXT).min(lines.len());
     let mut text = String::new();
-    let mut shown_to = first;
+    // #976 LOW: `shown_to` starts BELOW the first line, so the "at least one line got in" guard is
+    // false before anything is emitted. Seeding it to `first` made the guard true on the very first
+    // line, so a first line that alone overflows broke out with `text` still empty — and the block
+    // then claimed `lines N-N` while showing nothing at all, licensing a line the model never got.
+    let mut shown_to = first.saturating_sub(1);
+    // #1022: where the needle starts ON the first shown line and how long its part of that line is,
+    // in chars, so an over-long line can be clipped AROUND it. Only the first shown line is ever
+    // clipped, so only a match on it needs a column. `found` names the occurrence `content.find`
+    // finds first, so the two agree.
+    let needle_at = found.filter(|line| *line == first).and_then(|_| {
+        let byte = content.find(old_string)?;
+        let line_start = content[..byte].rfind('\n').map_or(0, |at| at + 1);
+        let start = content[line_start..byte].chars().count();
+        let span = old_string
+            .split('\n')
+            .next()
+            .map_or(0, |head| head.chars().count());
+        Some((start, span))
+    });
+    // Whether the WHOLE needle stood in the characters actually shown — false when a clip cut into
+    // it. Line numbers alone are not enough once a line can be clipped.
+    let mut needle_shown = false;
     let mut used = 0usize;
     for (offset, line) in lines[first - 1..last].iter().enumerate() {
-        let rendered = format!("{}\t{line}\n", first + offset);
-        if used + rendered.chars().count() > SHOWN_MAX_CHARS && shown_to >= first {
+        let number = first + offset;
+        let rendered = format!("{number}\t{line}\n");
+        let over = used + rendered.chars().count() > SHOWN_MAX_CHARS;
+        if over && number > first {
             break;
         }
-        used += rendered.chars().count();
-        shown_to = first + offset;
-        text.push_str(&rendered);
+        if over {
+            // The first line is shown even alone over the cap, clipped so the block still cannot
+            // flood the result: half a line is a place to correct from, an empty claim is not.
+            //
+            // #1022: clipped AROUND the needle when it lies in THIS line, some text either side and
+            // `…` at each cut. A head-only clip puts the cut at a fixed column, so a needle past it
+            // is never shown — and the point of #976 is that the model is handed the place it needs.
+            let room = SHOWN_MAX_CHARS.saturating_sub(used);
+            let prefix = format!("{number}\t");
+            let (clipped, matched) = clip_around(line, needle_at, room, prefix.chars().count());
+            text.push_str(&prefix);
+            text.push_str(&clipped);
+            text.push('\n');
+            needle_shown = matched;
+            used = SHOWN_MAX_CHARS;
+        } else {
+            used += rendered.chars().count();
+            text.push_str(&rendered);
+            if number == centre {
+                // An unclipped line shows all of it, so the needle part standing in it is whole.
+                needle_shown = true;
+            }
+        }
+        shown_to = number;
     }
     // #978 point 2: the promise is kept only where it is true. `found` means the string IS in the
     // file, so sending the same edit again works; a nearest line means it is NOT, and "send it again"
@@ -824,8 +868,14 @@ fn place_block(content: &str, old_string: &str) -> (String, usize, usize) {
     // #978 point 5: and only when the WHOLE needle was inside what is shown, or the promise would
     // cover lines that were never displayed. A multi-line needle spanning more than the window is
     // shown as a place to correct from, not as something to resend.
+    //
+    // #1022: `needle_shown` is the second half of the promise once a line can be clipped. Every
+    // UNCLIPPED line sets it, and a clipped one answers whether the needle's part of it survived,
+    // so the range test alone (which only counts line numbers) can no longer license a match that
+    // the clip dropped.
     let needle_lines = old_string.split('\n').count();
-    let whole = centre >= first && centre + needle_lines.saturating_sub(1) <= shown_to;
+    let whole =
+        centre >= first && centre + needle_lines.saturating_sub(1) <= shown_to && needle_shown;
     let advice = if found.is_some() && whole {
         "send the same edit again and it will apply"
     } else if found.is_some() {
@@ -841,6 +891,58 @@ fn place_block(content: &str, old_string: &str) -> (String, usize, usize) {
         first,
         shown_to,
     )
+}
+
+/// A line cut to fit `room` chars of block, AROUND the needle when it is in this line (#1022).
+///
+/// Returns the text and whether the WHOLE needle's part of the line survived. Clipping the head off
+/// a long line put the cut at a fixed column, so a match past it was dropped from the block while
+/// the line it sits on was still recorded as read — the model was licensed to resend text it had
+/// never been shown, which is the whole point of #976. So the match is kept and the cut is made
+/// before it, `…` marking each side that lost text. A needle too long to fit in the room shows its
+/// kept head and answers `false`.
+fn clip_around(
+    line: &str,
+    needle: Option<(usize, usize)>,
+    room: usize,
+    prefix: usize,
+) -> (String, bool) {
+    // The room the line's own text gets, after the `N\t` numbering and one char for an ellipsis.
+    let room = room.saturating_sub(prefix);
+    let chars: Vec<char> = line.chars().collect();
+    // `+ 1` for the trailing newline the caller adds.
+    if chars.len() < room {
+        return (line.to_string(), true);
+    }
+    let Some((start, span)) = needle else {
+        // No column to aim at: the head is all there is to offer.
+        let mut cut: String = chars.iter().take(room.saturating_sub(1)).collect();
+        cut.push('…');
+        return (cut, false);
+    };
+    if span + 2 > room {
+        // The needle itself does not fit: keep its start, from the line's start.
+        let mut cut: String = chars.iter().take(room.saturating_sub(2)).collect();
+        cut.push('…');
+        return (cut, false);
+    }
+    // Text kept BEFORE the needle: half the spare room, so there is context on that side and the
+    // rest after it. Clamped to what precedes the needle.
+    let after = room - span - 2;
+    let before = (after / 2).min(start);
+    let tail = after - before;
+    let mut cut = String::new();
+    if before < start {
+        cut.push('…');
+    }
+    cut.extend(chars[start - before..start].iter());
+    cut.extend(chars[start..start + span].iter());
+    let end = (start + span + tail).min(chars.len());
+    cut.extend(chars[start + span..end].iter());
+    if end < chars.len() {
+        cut.push('…');
+    }
+    (cut, true)
 }
 
 /// Refuse with `prefix`, SHOWING the place (#976).
@@ -2431,6 +2533,184 @@ mod tests {
         assert!(
             message.chars().count() < SHOWN_MAX_CHARS + 400,
             "bounded, got {} characters",
+            message.chars().count()
+        );
+    }
+
+    /// #976 LOW: a first shown line that alone overflows the window. `shown_to` started as `first`,
+    /// so the cap broke on the very first line with `text` still empty while the block still claimed
+    /// `lines N-N` — the model was told "this is the file as it is now, lines N-N" and handed no
+    /// line, and the line was licensed as read anyway. Reachable on exactly the files a place is
+    /// hardest to find in: minified, generated, or a `centre` that lands on one huge line.
+    #[tokio::test]
+    async fn a_first_line_over_the_cap_is_still_shown_and_does_not_claim_an_empty_window() {
+        // The reported shape: the matching line is itself over the cap. `anchor` sits early in it so
+        // it survives the clip.
+        let line = format!("anchor{}", "x".repeat(5_000));
+        let path = file("show-long-first", &format!("{line}\n"));
+        let ledger = new_ledger();
+
+        let out = Edit::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "anchor", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the not-read refusal");
+        };
+        // It must not claim a window and then show nothing.
+        assert!(message.contains("lines 1-1"), "the window: {message}");
+        assert!(
+            message.contains("1\tanchor"),
+            "the claimed line must be IN the block, not only named: {}",
+            &message[..message.len().min(300)]
+        );
+        // Clipped, so one unbounded line still cannot flood the result.
+        assert!(
+            message.chars().count() < SHOWN_MAX_CHARS + 400,
+            "bounded, got {} characters",
+            message.chars().count()
+        );
+        // The needle was shown, so it is licensed for real: the same call applies now.
+        let again = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "anchor", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(again, Outcome::Ok { .. }), "{again:?}");
+    }
+
+    /// The other half of the same shape: the match sits LATER than the one line the cap allows, so
+    /// it is not licensed and the block must stop promising a resend and send the model to correct
+    /// from what it was shown instead.
+    #[tokio::test]
+    async fn a_match_past_the_one_shown_line_is_not_promised_to_apply() {
+        let long = |n: usize| format!("line{n}{}\n", "x".repeat(5_000));
+        let content: String = (1..=60).map(long).collect();
+        let path = file("show-long-past", &content);
+
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line30", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the not-read refusal");
+        };
+        let head = format!("10\tline10{}", "x".repeat(40));
+        assert!(message.contains(&head), "line 10 is shown: {message}");
+        let second = format!("11\tline11{}", "x".repeat(40));
+        assert!(!message.contains(&second), "and only line 10: {message}");
+        assert!(
+            !message.contains("send the same edit again and it will apply"),
+            "line 30 was never shown: {message}"
+        );
+        assert!(
+            message.contains("correct old_string from this place"),
+            "{message}"
+        );
+    }
+
+    /// #1022: a match at character 4500 of a 5000-character line is SHOWN, and licensed because it
+    /// was. The head-only clip cut at the cap, so the match never reached the block while the line
+    /// it sat on was recorded as read — the model was told to resend text it had never been given,
+    /// which is the very thing #976 exists to stop.
+    #[tokio::test]
+    async fn a_match_far_down_one_long_line_is_shown_and_then_applies() {
+        // The match sits at 4500, well past the 4000 cap, with text either side of it.
+        let line = format!("{}anchor{}", "x".repeat(4_500), "y".repeat(3_000));
+        let path = file("show-deep-match", &format!("{line}\n"));
+        let ledger = new_ledger();
+        let out = Edit::new(ledger.clone())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "anchor", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the not-read refusal");
+        };
+        // `…` is multi-byte, so the head is cut by chars, not bytes.
+        let shown: String = message.chars().take(SHOWN_MAX_CHARS + 400).collect();
+        assert!(shown.contains("anchor"), "the match itself is shown");
+        // Clipped from BOTH sides, which is what tells a cut-around from a cut-at-the-cap.
+        assert!(shown.contains("1\t…"), "the cut before the match is marked");
+        assert!(
+            shown.contains("…\n"),
+            "and the cut after it — the tail past the match is dropped"
+        );
+        assert!(
+            message.chars().count() < SHOWN_MAX_CHARS + 400,
+            "still bounded, got {} characters",
+            message.chars().count()
+        );
+        // Shown whole, so the same call really does work now.
+        let again = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "anchor", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(again, Outcome::Ok { .. }), "{again:?}");
+    }
+
+    /// #1022, the other side: an `old_string` LONGER than the window cannot be shown whole however
+    /// the clip is aimed, so the line it sits on must not license a resend.
+    #[tokio::test]
+    async fn a_needle_longer_than_the_window_is_not_promised_to_apply() {
+        let needle = "z".repeat(SHOWN_MAX_CHARS + 2_000);
+        let path = file("show-needle-over-window", &format!("{needle}\n"));
+        let out = Edit::new(new_ledger())
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": needle, "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the not-read refusal");
+        };
+        assert!(
+            !message.contains("send the same edit again and it will apply"),
+            "only part of it was shown"
+        );
+        assert!(
+            message.contains("correct old_string from this place"),
+            "{message}"
+        );
+        assert!(
+            message.chars().count() < SHOWN_MAX_CHARS + 2_500,
+            "bounded, got {} characters",
+            message.chars().count()
+        );
+    }
+
+    /// Control for the rows above: an ordinary short-line file still shows its window whole, so the
+    /// fix cannot be "always clip to one line".
+    #[tokio::test]
+    async fn an_ordinary_file_still_shows_its_window_whole() {
+        let path = file("show-ordinary", &numbered(60));
+        let ledger = new_ledger();
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "line30", "new_string": "b" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Error { message, .. } = out else {
+            panic!("expected the not-read refusal");
+        };
+        assert!(message.contains("10\tline10\n"), "20 above: {message}");
+        assert!(message.contains("50\tline50\n"), "20 below: {message}");
+        assert!(
+            message.contains("lines 10-50"),
+            "the whole window: {message}"
+        );
+        assert!(
+            message.chars().count() < SHOWN_MAX_CHARS,
+            "short lines all fit under the cap, got {}",
             message.chars().count()
         );
     }
