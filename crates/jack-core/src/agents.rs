@@ -3013,15 +3013,36 @@ pub fn orders_a_program(prompt: &str) -> Option<String> {
     let lines: Vec<&str> = prompt.lines().collect();
     for (at, line) in lines.iter().enumerate() {
         let raw = line.trim();
+        // A list marker in front of the command (`1. `, `2) `, `- `) is not part of it. Without
+        // this the shape tests below read the marker as the first word: `1.` ends in punctuation
+        // and so opens no program, and `-` matches no command — a command sitting in a numbered
+        // list was therefore skipped outright, however plainly it was ordered above.
+        let lead = strip_list_marker(raw);
         // A prose line that QUOTES a path — "ops/gh-push-once.py` — the guard:" — opens its first
         // word without a backtick and closes it with one. A command line is either bare or opened
         // by the backtick (`cargo test -p x`), so that pair separates the two.
-        let quotes_a_path = !raw.starts_with('`')
-            && raw
+        let quotes_a_path = !lead.starts_with('`')
+            && lead
                 .split_whitespace()
                 .next()
                 .is_some_and(|word| word.ends_with('`'));
-        let (command, labelled) = strip_command_leader(line);
+        let (command, labelled) = strip_command_leader(lead);
+        if let Some(ordered) = same_line_order(lead) {
+            return Some(ordered.to_string());
+        }
+        // #1045: the marker strip is what widens this scan, so it is also what brings prose it must
+        // not take — measured on 45 real new hits, and both wrong shapes came from the marker and
+        // from nothing else. A bulleted line therefore counts only when it opens with a LAUNCHER (a
+        // runner, not a path: `- conformance/…/render_jobs.py — builds the job YAML`,
+        // `- scripts/pi-gate.py and scripts/pi-regression.sh are the tier`, `- ~/.jack got 21
+        // agents`, `- /tmp/x.json (the finished run)` all describe a file) and when the word after
+        // the launcher is not English (`- docker ps` reading 0 …`). A labelled line is exempt: the
+        // label already says a command follows. Bulleted commands keep a launcher and a flag, path
+        // or subcommand there (`- bash ops/x.sh`, `- cargo clippy -p x`), held by the rows below.
+        let marked = lead.len() != raw.len();
+        if marked && !labelled && (!opens_with_launcher(lead) || continues_as_prose(lead)) {
+            continue;
+        }
         // A `Command:` / `Cmd:` label says WHERE an order may stand, not that one is there: "The
         // build fails. / Command: cargo test -p x / Output: … / Explain why." labels a command
         // only to have it explained. So a labelled line must carry an order of its own — in the
@@ -3116,6 +3137,49 @@ fn inline_order(sentence: &str) -> Option<&str> {
         return Some(command);
     }
     None
+}
+
+/// #960 run 6: the command a line orders where the order and the command stand on that SAME line,
+/// separated by a colon (`1. Run this Bash command exactly: python3 -c '…'`), with no backquotes.
+///
+/// Narrower than [`inline_order`]'s free scan, which is why it may ship where that one is off: the
+/// line must OPEN with the order verb, take no more than [`ORDER_INLINE_FILLERS_MAX`] words of the
+/// closed filler set, then a colon, and then nothing but a program to the end of the line. A brief
+/// that merely mentions a command mid-sentence therefore still does not match.
+fn same_line_order(line: &str) -> Option<&str> {
+    // The LAST colon that leaves a program behind it, not the first: a brief writes
+    // `Job 2 (do not run the first job again): execute exactly this command: cargo test -p x`, and
+    // the first colon there sits inside the bracket, leaving prose.
+    let (head, command) = line
+        .match_indices(':')
+        .filter_map(|(at, _)| {
+            let command = line[at + 1..].trim().trim_matches('`').trim();
+            looks_like_program(command).then_some((line[..at].trim(), command))
+        })
+        .next_back()?;
+    if jack_perm::is_read_only_command(command) {
+        return None;
+    }
+    // Only the words of the order's OWN clause count: a bracketed aside in front of the colon
+    // ("(do not run the first job again)") is context, not part of the order, and cutting at the
+    // bracket is what lets its `run` be found at all. A comma joins ("Do not run this, it …") and
+    // does not cut — there the run verb is not the clause's first word and the line stays unrun.
+    let own = head.rsplit([')', '(']).next().unwrap_or(head).trim();
+    if !orders_to_run(own) {
+        return None;
+    }
+    let words = words_of(own);
+    let (verb, fillers) = words.split_first()?;
+    if !ORDER_RUN_WORDS.contains(&verb.as_str()) || fillers.len() > ORDER_INLINE_FILLERS_MAX {
+        return None;
+    }
+    if !fillers
+        .iter()
+        .all(|word| ORDER_INLINE_FILLERS.contains(&word.as_str()))
+    {
+        return None;
+    }
+    Some(command)
 }
 
 /// #960: `text` without its markdown furniture — list marker, bullet, numbering, bold.
@@ -3230,30 +3294,155 @@ fn looks_like_program(line: &str) -> bool {
     .contains(&first)
 }
 
-/// #960: whether `text` orders a run and does not negate one.
-fn orders_to_run(text: &str) -> bool {
-    let words = words_of(text);
-    for (at, word) in words.iter().enumerate() {
-        if !ORDER_RUN_WORDS.contains(&word.as_str()) {
-            continue;
-        }
-        if words[at.saturating_sub(ORDER_NEGATOR_SPAN)..at]
-            .iter()
-            .any(|word| ORDER_NEGATORS.contains(&word.as_str()))
+/// #960: `line` without a leading markdown list marker (`1. `, `2) `, `- `, `* `), so the shape
+/// tests see the command and not the marker. A marker is a number with a `.`/`)` and a space, or a
+/// bullet and a space; nothing else is stripped, and a line with no marker comes back unchanged.
+fn strip_list_marker(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    let marked = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "));
+    if let Some(rest) = marked {
+        return rest.trim_start();
+    }
+    let digits = trimmed.len()
+        - trimmed
+            .trim_start_matches(|ch: char| ch.is_ascii_digit())
+            .len();
+    if digits > 0 {
+        let after = &trimmed[digits..];
+        if let Some(rest) = after
+            .strip_prefix(". ")
+            .or_else(|| after.strip_prefix(") "))
         {
-            continue;
+            return rest.trim_start();
         }
-        // "the command the supervisor **can** run" is a capability, not an order to run it now.
-        if at > 0 && ORDER_MODALS.contains(&words[at - 1].as_str()) {
-            continue;
+    }
+    line
+}
+
+/// #1045: whether `line` opens with a launcher — an interpreter or runner that runs a program for
+/// you (`python3`, `cargo`, `bash`, `docker`, …) rather than a path to a file. Used only for a line
+/// that came out of a list marker: a bullet naming a script is usually describing it, and a brief
+/// that means it to be run names the launcher (`bash ops/x.sh`). A read-only verb (`git`, `ls`) is
+/// not a launcher, because the fence already lets it through and ordering it adds no work.
+fn opens_with_launcher(line: &str) -> bool {
+    let Some(first) = line.split_whitespace().next() else {
+        return false;
+    };
+    // The bullet's command is usually in backticks; the tick is not part of the word.
+    let first = first.trim_matches('`');
+    if first.starts_with("./") || first.starts_with("../") || first.starts_with('/') {
+        return false;
+    }
+    [
+        "python3", "python", "node", "deno", "bun", "ruby", "perl", "php", "bash", "sh", "zsh",
+        "cargo", "npm", "npx", "pnpm", "yarn", "make", "cmake", "pytest", "go", "java", "mvn",
+        "gradle", "docker",
+    ]
+    .contains(&first)
+}
+
+/// #1045: whether a marked line's word after the launcher is English, so the line describes a
+/// program instead of running one — `docker ps` reading 0 while a driver lives is compose
+/// recycling`. A real command line puts a flag (`-p`, `--self-test`), a path or a subcommand in
+/// that place, so a closed set of English continuations is enough and cannot swallow a command.
+fn continues_as_prose(line: &str) -> bool {
+    let mut after = line
+        .split_whitespace()
+        .skip(1)
+        .map(|word| word.trim_matches(|c: char| "`,.;:)".contains(c)));
+    // Two words, because a launcher may take a subcommand first (`docker ps` reading 0`). A flag or
+    // path in either place means a command; an English word in either means a sentence.
+    let two: Vec<&str> = after.by_ref().take(2).collect();
+    if two
+        .iter()
+        .any(|word| word.starts_with('-') || word.starts_with('/') || word.contains('/'))
+    {
+        return false;
+    }
+    two.iter().any(|word| {
+        matches!(
+            *word,
+            "is" | "are"
+                | "was"
+                | "were"
+                | "and"
+                | "or"
+                | "got"
+                | "has"
+                | "have"
+                | "reads"
+                | "reading"
+                | "runs"
+                | "builds"
+                | "shows"
+                | "holds"
+                | "wants"
+                | "that"
+                | "which"
+                | "then"
+                | "twice"
+        )
+    })
+}
+
+/// #960: whether `text` orders a run and does not negate one.
+///
+/// #960 run 10: judged **per clause**, a clause ending at `. ; : ! ? ( )` and at a line break. In
+/// `Task (Job 1 is done elsewhere, do not touch it): run this exact Bash command …` the only negator
+/// governs `touch`, behind a `)` and a `:`, and vetoed the `run` a whole-text window away. A negator
+/// therefore counts only inside the run verb's own clause. The cost of the cut is the vacuous hit it
+/// would otherwise buy, so a negator later IN that clause must still veto, and after the verb it
+/// vetoes only when it re-negates a run ("run it, and do not run it twice") — in "run it exactly as
+/// written, do not edit anything" the negated verb is a different imperative and the order stands.
+fn orders_to_run(text: &str) -> bool {
+    for clause in clauses_of(text) {
+        let words = words_of(clause);
+        for (at, word) in words.iter().enumerate() {
+            if !ORDER_RUN_WORDS.contains(&word.as_str()) {
+                continue;
+            }
+            if words[at.saturating_sub(ORDER_NEGATOR_SPAN)..at]
+                .iter()
+                .any(|word| ORDER_NEGATORS.contains(&word.as_str()))
+            {
+                continue;
+            }
+            // "the command the supervisor **can** run" is a capability, not an order to run it now.
+            if at > 0 && ORDER_MODALS.contains(&words[at - 1].as_str()) {
+                continue;
+            }
+            let after =
+                &words[(at + 1).min(words.len())..(at + 1 + ORDER_LOOKAHEAD).min(words.len())];
+            let negates_the_run = after.iter().enumerate().any(|(index, word)| {
+                if word != "not" && word != "never" {
+                    return false;
+                }
+                // The word it governs decides: a run verb re-negates THIS order, anything else is
+                // negating some other imperative.
+                match after.get(index + 1) {
+                    Some(next) => ORDER_RUN_WORDS.contains(&next.as_str()),
+                    None => true,
+                }
+            });
+            if negates_the_run {
+                continue;
+            }
+            return true;
         }
-        let after = &words[(at + 1).min(words.len())..(at + 1 + ORDER_LOOKAHEAD).min(words.len())];
-        if after.iter().any(|word| word == "not" || word == "never") {
-            continue;
-        }
-        return true;
     }
     false
+}
+
+/// #960: `text` cut into clauses at the punctuation that ends an English one — `. ; : ! ? ( )` and
+/// newlines. The separators are dropped, so each returned piece is bare words.
+fn clauses_of(text: &str) -> Vec<&str> {
+    text.split(['.', ';', ':', '!', '?', '(', ')', '\n'])
+        .map(str::trim)
+        .filter(|clause| !clause.is_empty())
+        .collect()
 }
 
 /// #960: whether the line above a command line **orders** it — as opposed to a long prose line that
@@ -6792,7 +6981,100 @@ mod tests {
         }
     }
 
-    /// #960, supervisor's point 1: a `Command:` label says WHERE an order may stand, not that one
+    /// #960 run 6 — order and command on ONE line, no backquotes, in a numbered list. The
+    /// backquoted one-sentence form was measured too costly to scan for freely, but this shape is
+    /// narrower: the line BEGINS with the order, a few words of the closed filler set, a colon, and
+    /// then nothing but a program to the end of the line. The marker in front (`1. `) is not part of
+    /// the command and must not hide it from the shape test.
+    #[test]
+    fn a_brief_ordering_a_program_on_the_same_line_is_refused() {
+        for brief in [
+            "1. Run this Bash command exactly: python3 -c 'import time; print(13*17*3)'",
+            "Run this exact Bash command: python3 -c 'import time; print(13*17*3)'",
+            "2. Execute exactly the following command: ./ops/one-at-a-time cargo test -p jack-core",
+            "- Run the command: cargo clippy -p jack-core --all-targets",
+        ] {
+            let command = orders_a_program(brief)
+                .unwrap_or_else(|| panic!("#960: `{brief}` orders a program on its own line"));
+            assert!(
+                !command.starts_with(|c: char| c.is_ascii_digit() || c == '-'),
+                "the marker is not part of the command: {command}"
+            );
+        }
+    }
+
+    /// #1045 — the marker strip is what widens this scan, so a bullet that merely DESCRIBES a
+    /// program must not become an order. Judged against 45 real new hits: every wrong one came from
+    /// the marker (0 from the same-line form, 0 from the clause cut). A bullet whose first word is a
+    /// path is a description; so is one whose word after the launcher is English. Each brief here
+    /// carries the order heading it has in the real corpus, so without the guard the bullet IS
+    /// taken and the row fails. Real bulleted commands keep a launcher and a flag, path or
+    /// subcommand — held by the row above and the ones following.
+    #[test]
+    fn a_bullet_that_describes_a_program_is_not_an_order() {
+        for brief in [
+            // path first: the bullet describes the file, it does not run it
+            "Run these and report:\n\
+             - conformance/ab/render_jobs.py — builds the job YAML; `have_judge` chooses it.",
+            "Run these and report:\n\
+             - scripts/pi-gate.py and scripts/pi-regression.sh are the STRUCTURAL tier.",
+            "Run these and report:\n\
+             - ~/.jack got 21 agents, 15 skills, 10 hooks — that layer was merged.",
+            "Run these and report:\n\
+             - /tmp/jack-fleet/640-result.json (the finished 3-arm run, per-task means).",
+            // launcher first, but English after it: still a sentence about the program
+            "Run this and report:\n\
+             - `docker ps` reading 0 while a driver lives is compose recycling, not a hang.",
+            "Run this and report:\n\
+             - `git status` shows the tree, so nothing is left to check.",
+        ] {
+            assert!(
+                orders_a_program(brief).is_none(),
+                "#1045: `{brief}` describes a program, it does not order one, got {:?}",
+                orders_a_program(brief)
+            );
+        }
+    }
+
+    /// #960 run 10 — the order above is vetoed by a `not` of ANOTHER clause. In
+    /// `Task (Job 1 is done elsewhere, do not touch it): run this exact Bash command …:` the
+    /// negator sits before `)` and `:` and governs `touch`, not `run`. A negator therefore counts
+    /// only inside the clause of the run verb, with a clause cut at `. ; : ! ? ( )`.
+    #[test]
+    fn a_negator_in_another_clause_does_not_veto_the_order() {
+        for brief in [
+            "Task (Job 1 is done elsewhere, do not touch it): run this exact Bash command \
+             and report its output:\n\npython3 -c 'import time; print(13*17*3)'",
+            "Job 2 (do not run the first job again): execute exactly this command: \
+             cargo test -p jack-core",
+            "Context: the host is busy, never mind that. Run this exact command:\n\
+             ./ops/one-at-a-time cargo test -p jack-core",
+        ] {
+            assert!(
+                orders_a_program(brief).is_some(),
+                "#960: only a negator in the run verb's own clause vetoes it: `{brief}`"
+            );
+        }
+    }
+
+    /// #960 run 10, the other side: the negator is in the run verb's OWN clause and must still
+    /// veto, or the clause cut would have bought a hit by forgetting negation altogether.
+    #[test]
+    fn a_negator_in_the_same_clause_still_vetoes_the_order() {
+        for brief in [
+            "Don't run this exact Bash command:\npython3 -c 'print(1)'",
+            "Do not run anything: the command is:\npython3 -c 'print(1)'",
+            "Do not run this, it is only for the build host: cargo test -p jack-core",
+        ] {
+            assert!(
+                orders_a_program(brief).is_none(),
+                "#960: `{brief}` negates the run, so it stays spawned, got {:?}",
+                orders_a_program(brief)
+            );
+        }
+    }
+
+    /// #960: a `Command:` / `Cmd:` / `Task:` / `Job N:` label says WHERE an order may stand, not
     /// is there. With an order in the same line or the line above it is a refusal; a labelled
     /// command the brief only wants EXPLAINED — an output excerpt follows, then "Explain why." — is
     /// not, and the supervisor's own example of that must stay spawned.
