@@ -4706,6 +4706,17 @@ fn demanded_literals(text: &str) -> Vec<String> {
             from = at + marker.len();
         }
     }
+    // **#997 bare numbers**: a RESULT spelled straight into the sentence after an output word —
+    // "runs and prints 462", "its output was 5.5", "prints 6*7*11 = 462". The deriver writes a goal
+    // this way as often as it quotes one, and without this shape such a goal had NO literal at all,
+    // so the log look had nothing to search and refused it while the value stood in fresh output
+    // (run 2, four times: `two-jobs-0.2.6071-pr1006/run2.txt`, 04:45).
+    //
+    // Only a RESULT is taken; an ordinal or a unit says nothing about what was printed, so "Job 1",
+    // "exit 0", "2 jobs" and "5 seconds" still yield no literal and are refused as before.
+    for value in bare_output_values(text) {
+        push(&value);
+    }
     // #814: the deriver's own way of naming a demanded token, without quoting it — an all-caps word.
     for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
         if word.len() >= 2
@@ -4713,6 +4724,171 @@ fn demanded_literals(text: &str) -> Vec<String> {
             && !word.chars().any(|c| c.is_ascii_lowercase())
         {
             push(word);
+        }
+    }
+    found
+}
+
+/// The bare result values a criterion spells after a word of OUTPUT (#997 bare numbers).
+///
+/// The shape is the deriver's, measured: "runs and prints 462", "runs to completion and outputs
+/// 663", "its output 462 obtained", "produced the output 462". A value is taken only where such a
+/// word introduces it — anywhere else a number in prose is too easily an ordinal.
+///
+/// What counts: a number of two digits or more, a decimal, a version. What does not: a one-digit
+/// number (`exit 0`, `Job 1`), a count followed by its unit (`2 jobs`, `5 seconds` — the unit is
+/// the fact, not the value), a line/row/task label, and a date. Those keep yielding no literal, so
+/// their goals are refused exactly as before.
+fn bare_output_values(text: &str) -> Vec<String> {
+    /// Words that introduce what the output SAID. `output`/`obtained` carry the trailing form
+    /// ("its output 462 obtained").
+    const INTRODUCERS: &[&str] = &[
+        "prints", "print", "printed", "outputs", "output", "returns", "returned", "reports",
+        "reported", "shows", "showed", "obtained", "produced", "result",
+    ];
+    /// Words the deriver puts between the introducer and the value ("prints ITS OUTPUT 462").
+    const FILLER: &[&str] = &["its", "the", "a", "an", "of", "as", "was", "is", "be"];
+    /// A number followed by one of these is a COUNT of things, not a printed value.
+    const UNIT: &[&str] = &[
+        "job", "jobs", "second", "seconds", "minute", "minutes", "hour", "hours", "line", "lines",
+        "row", "rows", "task", "tasks", "call", "calls", "time", "times", "byte", "bytes", "step",
+        "steps", "attempt", "attempts", "test", "tests", "passed", "failed", "ms", "s",
+    ];
+    /// A number after one of these is a label or an ordinal ("Job 12", "line 42", "exit code 2").
+    const LABEL: &[&str] = &[
+        "job", "step", "line", "row", "task", "call", "exit", "code", "no", "issue", "pr",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let word_ending = |i: usize| {
+        let start = bytes[..i]
+            .iter()
+            .rposition(|b| !b.is_ascii_alphanumeric())
+            .map_or(0, |offset| offset + 1);
+        &lower[start..i]
+    };
+    let word_from = |i: usize| {
+        let end = bytes[i..]
+            .iter()
+            .position(|b| !b.is_ascii_alphanumeric())
+            .map_or(bytes.len(), |offset| i + offset);
+        &lower[i..end]
+    };
+    let mut found: Vec<String> = Vec::new();
+    for introducer in INTRODUCERS {
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(introducer) {
+            let at = from + offset;
+            from = at + introducer.len();
+            // Whole words only: `print` must not fire inside some longer word.
+            if at > 0 && bytes[at - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            // Step over whitespace, the filler the deriver puts in the way ("prints ITS OUTPUT
+            // 462"), and any further introducer, all of which are not the value.
+            let mut i = at + introducer.len();
+            loop {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= bytes.len() || !bytes[i].is_ascii_alphanumeric() {
+                    break;
+                }
+                let word = word_from(i);
+                if !FILLER.contains(&word) && !INTRODUCERS.contains(&word) {
+                    break;
+                }
+                i += word.len();
+            }
+            // A version carries its own `v` (`reports v0.2.6071`), so the scan steps inside it; the
+            // value is cut from the `v` again below.
+            if i < bytes.len()
+                && (bytes[i] == b'v' || bytes[i] == b'V')
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+            {
+                i += 1;
+            }
+            // Read a whole arithmetic spelling ("6*7*11 = 462") as one clause: where it carries an
+            // `=`, the value asked for is the one after the last `=`, never the operands.
+            let mut first: Option<(usize, usize)> = None;
+            let mut after_eq: Option<(usize, usize)> = None;
+            let mut saw_eq = false;
+            loop {
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let number = i;
+                let mut j = i;
+                let mut digits = 0usize;
+                while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                    if bytes[j] != b'.' {
+                        digits += 1;
+                    }
+                    j += 1;
+                }
+                // A full stop closes the sentence, it is not part of the number: `prints 462.`
+                while j > number && bytes[j - 1] == b'.' {
+                    j -= 1;
+                }
+                if digits == 0 {
+                    break;
+                }
+                let hit = (number, j);
+                if first.is_none() {
+                    first = Some(hit);
+                }
+                after_eq = if saw_eq { Some(hit) } else { None };
+                i = j;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                match bytes.get(i) {
+                    Some(b'=') => {
+                        saw_eq = true;
+                        after_eq = None;
+                        i += 1;
+                    }
+                    // An operand follows; the value will be after an `=` if one comes.
+                    Some(b'*') => i += 1,
+                    _ => break,
+                }
+            }
+            let Some(hit) = (if saw_eq { after_eq } else { first }) else {
+                continue;
+            };
+            let (mut start, end) = (hit.0, hit.1);
+            let (digits, dots) = (
+                bytes[start..end]
+                    .iter()
+                    .filter(|b| b.is_ascii_digit())
+                    .count(),
+                bytes[start..end].iter().filter(|b| **b == b'.').count(),
+            );
+            // Only a RESULT is taken. A bare one-digit number is an ordinal or a flag ("exit 0",
+            // "Job 1"); a count carries its unit ("2 jobs", "5 seconds") and the unit is the fact.
+            if dots == 0 {
+                if digits < 2 {
+                    continue;
+                }
+                if LABEL.contains(&word_ending(start)) {
+                    continue;
+                }
+                if UNIT.contains(&word_from(end)) {
+                    continue;
+                }
+            }
+            // A version keeps its leading `v` (`v0.2.0`), or the whole-token check would split it.
+            if dots > 0 && start > 0 && (bytes[start - 1] == b'v' || bytes[start - 1] == b'V') {
+                start -= 1;
+            }
+            // A date is no printed value either (`2026-12-28`).
+            if bytes.get(end) == Some(&b'-') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            let value = text[start..end].trim().to_string();
+            if !value.is_empty() && !found.contains(&value) {
+                found.push(value);
+            }
         }
     }
     found
@@ -12294,12 +12470,117 @@ mod tests {
             demanded_literal("the reply says 'deployed'").as_deref(),
             Some("deployed")
         );
-        // And a possessive-only criterion yields the command form, never a slice of the sentence.
+        // And a possessive-only criterion now yields the bare value after its output word.
         assert_eq!(
             demanded_literal("Job 2's output is 462").as_deref(),
-            None,
-            "no quote at all and no all-caps token: nothing is invented"
+            Some("462"),
+            "the value after `output is` is the demand"
         );
+    }
+
+    /// **#997 bare numbers, RED — run 2**: the six wordings the measure refused, each with the value
+    /// standing in fresh output (`two-jobs-0.2.6071-pr1006/run2.txt`, 04:45:21 → 04:45:50). The goal
+    /// had no literal at all, so the log look had nothing to search and refused it.
+    #[test]
+    fn a_value_after_a_word_of_output_is_a_literal_and_is_found() {
+        let printing = vec![ToolCall::new("Bash", false, "462")
+            .with_input(r#"{"command":"python3 -c 'print(6*7*11)'"}"#)
+            .with_effect(0, false)];
+        let wording = [
+            "Job 1's command runs and prints 462",
+            "Job 2's Bash command runs to completion and outputs 663",
+            "Job 1's Bash command was executed and its output 462 obtained",
+            "Job 1's command runs and prints its output 462",
+            "Job 1's command prints 6*7*11 = 462",
+            "Job 1's command actually ran and produced the output 462",
+        ];
+        let six_sixty_three = vec![ToolCall::new("Bash", false, "663")
+            .with_input(r#"{"command":"python3 -c 'print(13*17*3)'"}"#)
+            .with_effect(0, false)];
+        for (index, text) in wording.iter().enumerate() {
+            let calls = if index == 1 {
+                &six_sixty_three
+            } else {
+                &printing
+            };
+            assert_eq!(
+                check_citations(&[citing(text, None)], calls),
+                Vec::new(),
+                "`{text}` names its value after an output word"
+            );
+        }
+    }
+
+    /// The three shapes that must still refuse. The value is in the log, but in the wrong place — or
+    /// the goal names no value at all — so nothing about it is proved by looking.
+    #[test]
+    fn a_bare_value_that_is_not_output_still_refuses() {
+        // The value is nowhere in the output, only in the command's own text.
+        let elsewhere = vec![ToolCall::new("Bash", false, "693")
+            .with_input(r#"{"command":"python3 -c 'print(6*7*11)'"}"#)
+            .with_effect(0, false)];
+        assert_eq!(
+            check_citations(&[citing("Job 1's command prints 462", None)], &elsewhere),
+            vec![Unverified::NoEvidence {
+                text: "Job 1's command prints 462".to_string(),
+                missing: None,
+            }],
+            "the input says what was asked, never what was printed"
+        );
+        // No value in the goal at all: the ordinal is not one, so there is nothing to look for.
+        assert_eq!(
+            check_citations(&[citing("Job 1 is done", None)], &elsewhere),
+            vec![Unverified::NoEvidence {
+                text: "Job 1 is done".to_string(),
+                missing: None,
+            }],
+            "`Job 1` is an ordinal, not a result"
+        );
+        // An empty log is still "not checkable here" (#800): the look needs a call to find, and its
+        // absence is not a fault the turn could repair.
+        assert_eq!(
+            check_citations(&[citing("Job 1's command prints 462", None)], &[]),
+            Vec::new(),
+            "no call at all: #800 keeps it unrefused"
+        );
+    }
+
+    /// What the bare-value shape takes and what it leaves: a result counts, an ordinal, a unit, a
+    /// label and a date do not (`#997`: "not: 'Job 1', 'exit 0', '2 jobs', '5 seconds'").
+    #[test]
+    fn only_a_result_after_an_output_word_is_a_literal() {
+        assert_eq!(
+            demanded_literals("the run prints 462"),
+            vec!["462".to_string()]
+        );
+        assert_eq!(
+            demanded_literals("its output was 5.5"),
+            vec!["5.5".to_string()],
+            "a decimal is a value"
+        );
+        assert_eq!(
+            demanded_literals("it reports v0.2.6071"),
+            vec!["v0.2.6071".to_string()],
+            "a version is a value, and keeps its `v`"
+        );
+        assert_eq!(
+            demanded_literals("the command prints 6*7*11 = 462"),
+            vec!["462".to_string()],
+            "in an arithmetic spelling only the result is asked for"
+        );
+        for refused in [
+            "Job 1 is done",
+            "the command exits with exit 0",
+            "the run takes 5 seconds and 2 jobs",
+            "the output was written on 2026-12-28",
+            "line 42 of the output shows nothing",
+        ] {
+            assert_eq!(
+                demanded_literals(refused),
+                Vec::<String>::new(),
+                "`{refused}` names no result"
+            );
+        }
     }
 
     #[test]
