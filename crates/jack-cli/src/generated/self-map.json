@@ -214,6 +214,14 @@
       "config_home_dir": ".jack",
       "env_names": [
         {
+          "name": "JACK_1000_CORPUS",
+          "path": "crates/jack-core/src/deliverable_check.rs"
+        },
+        {
+          "name": "JACK_1000_OUT",
+          "path": "crates/jack-core/src/deliverable_check.rs"
+        },
+        {
           "name": "JACK_929_CORPUS",
           "path": "crates/jack-tools/src/probe_929.rs"
         },

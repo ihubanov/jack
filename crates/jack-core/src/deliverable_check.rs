@@ -127,6 +127,15 @@ impl Unmet {
     }
 }
 
+/// #1000: the two names the print-mode replay is driven by, spelled HERE rather than only in
+/// `tests/` — the self-map scans a file's production region and never a test target, so a name
+/// spelled solely under test can never reach the map and the pre-push self-map guard reds on it
+/// (the #939 shape). `CORPUS_ENV` points at the collected requests, `OUT_ENV` at the per-request
+/// demand dump the two arms are diffed through; the replay row reads both from here.
+pub const CORPUS_ENV: &str = "JACK_1000_CORPUS";
+/// The path the replay dumps its per-request demands to, so the two arms can be diffed by count.
+pub const OUT_ENV: &str = "JACK_1000_OUT";
+
 /// The extensions the extractor will treat as a deliverable. Deliberately a **closed** list: an
 /// open "anything after a dot" rule picks up `e.g`, version strings and prose abbreviations, and
 /// every one of those is a false re-entry.
@@ -238,14 +247,26 @@ impl TaskDeliverables {
 
         // 1. Named output paths. Each candidate must carry a closed-list extension and have an
         //    OUTPUT verb within the same clause, so "read /app/in.txt" is not a deliverable.
-        for raw in text.split(|c: char| {
-            c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '"' | '\'' | '`')
-        }) {
+        //
+        //    #1000: two more refusals, both from the operator's own request. A word beginning with
+        //    `-` is an option of a command; a word inside a command the request orders run is that
+        //    command's argument. Neither is a file the run must deliver — and the clause rule alone
+        //    could not see the second, because the request's own "report its output" puts an output
+        //    verb in the very clause the quoted command sits in. The escapes the rule owes are in
+        //    [`command_spans`]: a file the command writes itself, or one the request names again as
+        //    a result outside a command.
+        let spans = command_spans(text);
+        for (start, raw) in tokens_with_offsets(text) {
             // Sentence punctuation is trimmed from the END only. Leading dots are preserved on
             // purpose: `./build/report.md` is a relative path, and trimming its dot would turn it
             // into an absolute one and resolve it against the filesystem root.
             let token = raw.trim_end_matches(['.', ':', '!', '?', '*', '#']);
             if token.is_empty() || token.len() > 200 {
+                continue;
+            }
+            // #1000: an option, not a file. `--include=*.rs` carries an extension the closed list
+            // accepts, so without this the check orders the run to create a file by that name.
+            if token.starts_with('-') {
                 continue;
             }
             // A path, not a URL or an email.
@@ -259,8 +280,18 @@ impl TaskDeliverables {
             if !has_known_extension(token) {
                 continue;
             }
+            // #1000: a word inside a command the request orders run is that command's argument,
+            // unless the command writes it itself or the request names it again as a result
+            // outside a command. See [`command_spans`].
+            let inside = in_spans(&spans, start);
+            // A command that writes the file itself IS the producer, so its output needs no output
+            // verb: "`cat a b > all.txt` and report nothing" delivers `all.txt` all the same.
+            let written = inside && written_by_span(&spans, text, start);
+            if inside && !written && !named_outside(&lower, token, &spans) {
+                continue;
+            }
             // The clause around the token decides whether it is an output.
-            if !has_output_verb(&lower, token) {
+            if !written && !has_output_verb(&lower, token) {
                 continue;
             }
             if items
@@ -489,6 +520,181 @@ fn extension(path: &str) -> Option<String> {
 /// Whether a token ends in an extension the extractor accepts.
 fn has_known_extension(token: &str) -> bool {
     extension(token).is_some_and(|ext| EXTENSIONS.contains(&ext.as_str()))
+}
+
+/// Every candidate token with its byte offset in `text`.
+///
+/// The offset is what the `#1000` span rules are decided on, so the split is done here rather than
+/// inline in the extractor: a `str::split` gives no offsets, and re-deriving one by adding up the
+/// widths of the pieces is wrong the moment a separator is two bytes (nothing here is, but the
+/// invariant is worth keeping local rather than resting on the separator set).
+fn tokens_with_offsets(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    for (at, byte) in bytes.iter().enumerate() {
+        let split = byte.is_ascii_whitespace()
+            || matches!(byte, b',' | b';' | b'(' | b')' | b'"' | b'\'' | b'`');
+        if split || at + 1 == bytes.len() {
+            let end = if split { at } else { at + 1 };
+            if end > start {
+                out.push((start, &text[start..end]));
+            }
+            start = at + 1;
+        }
+    }
+    out
+}
+
+/// Whether a backquoted text READS as a command — the operator's test, and the whole of the
+/// boundary: backquotes are used for the commonest real deliverable too ("write the result to
+/// `out.json`"), so the span rule may not swallow every one of them.
+///
+/// A span is a command when either
+/// * the words right before it ORDER the run to run it (`run`, `execute`, `the command`) — the
+///   `run `python3 gen.py`` and `execute the command `…`` forms, where the ordering is explicit
+///   whatever the span looks like; or
+/// * it has **more than one word** and its **first word is not itself a file name or path**
+///   (`cat a.txt`, `python3 run.py x` are commands; `out.json`, `src/a.py`, `/app/result.txt` are
+///   names, one word, and stay deliverables even in backquotes).
+///
+/// `before` is the text preceding the opening backtick, for the ordering test.
+fn reads_as_command(span: &str, before: &str) -> bool {
+    let span = span.trim();
+    if span.is_empty() {
+        return false;
+    }
+    // An explicit order to run it. `split_whitespace().next_back()` is the word immediately before
+    // the backtick; "the command" is the two-word form the operator also names.
+    let lead = before.trim_end();
+    let last = lead.split_whitespace().next_back().unwrap_or("");
+    if matches!(
+        last.to_ascii_lowercase().as_str(),
+        "run" | "execute" | "runs" | "executes"
+    ) {
+        return true;
+    }
+    if lead.to_ascii_lowercase().ends_with("the command") {
+        return true;
+    }
+    // Otherwise: more than one word, and the first is not a name. A first word carrying a path
+    // separator or a closed-list extension is a file, so the whole span is a name, not a command.
+    let mut words = span.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    if words.next().is_none() {
+        return false;
+    }
+    !(first.contains('/') || first.contains('.') || has_known_extension(first))
+}
+
+/// The byte spans of the commands a request ORDERS the run to run.
+///
+/// #1000: a word inside one of these is the command's own argument. The request's sentence around
+/// them ("report its output verbatim") supplies an output verb for every one of them, so the clause
+/// rule alone reads a command's input operand as a file the run must create — which is how
+/// `--include=*.rs` came to be demanded, and why the model eventually created a file by that name.
+///
+/// Two shapes, both the operator's: a **backquoted** run that [`reads_as_command`], and everything
+/// after a **`command:`** to the end of its line. Deliberately narrow — a bare mention of a command
+/// name is not a span, and neither is a backquoted FILE name, or ordinary prose would swallow its
+/// own deliverables.
+///
+/// The escapes are the two callers apply: [`written_by_span`] (the command writes the file itself)
+/// and [`named_outside`] (the request names the same file as a result elsewhere).
+fn command_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    // Backquoted runs, in pairs — but only the ones that READ as a command, because the commonest
+    // real deliverable is spelled inside backquotes too ("write the result to `out.json`"), and
+    // taking every span would clear it. [`reads_as_command`] is the operator's test for that.
+    let mut from = 0usize;
+    let mut open: Option<usize> = None;
+    for (at, byte) in text.bytes().enumerate() {
+        if byte != b'`' || at < from {
+            continue;
+        }
+        match open {
+            None => open = Some(at + 1),
+            Some(start) => {
+                if reads_as_command(&text[start..at], &text[..start]) {
+                    spans.push((start, at));
+                }
+                open = None;
+            }
+        }
+        from = at + 1;
+    }
+    // An introducer — `command:`, or the `verbatim:` the operator's own request uses — takes the
+    // rest of its line as the command. Both ends are searched; `extend` because a request may use
+    // either or both.
+    let lower = text.to_ascii_lowercase();
+    for introducer in ["command:", "verbatim:"] {
+        let mut at = 0usize;
+        while let Some(rel) = lower[at..].find(introducer) {
+            let start = at + rel + introducer.len();
+            let end = text[start..]
+                .find('\n')
+                .map_or(text.len(), |newline| start + newline);
+            if end > start {
+                spans.push((start, end));
+            }
+            at = start;
+            if at >= text.len() {
+                break;
+            }
+        }
+    }
+    spans
+}
+
+/// Whether a token starting at `at` is inside one of `spans`.
+fn in_spans(spans: &[(usize, usize)], at: usize) -> bool {
+    spans.iter().any(|(start, end)| at >= *start && at < *end)
+}
+
+/// Whether the command the word at `at` belongs to writes a file itself — `> file`, `-o file`,
+/// `tee file`.
+///
+/// The escape that keeps the span rule from clearing a request whose own command IS the producer:
+/// `cat a.txt b.txt > all.txt` does deliver `all.txt`, so it must stay a deliverable.
+fn written_by_span(spans: &[(usize, usize)], text: &str, at: usize) -> bool {
+    let Some((start, _end)) = spans
+        .iter()
+        .find(|(start, end)| at >= *start && at < *end)
+        .copied()
+    else {
+        return false;
+    };
+    // The word immediately before the token, within the span.
+    let prev = text[start..at].split_whitespace().next_back().unwrap_or("");
+    // `> all.txt`, and the `2>`/`>>` forms of the same thing.
+    if prev.ends_with('>') {
+        return true;
+    }
+    // `tee all.txt`, and `-o all.txt` / `--output all.txt`.
+    matches!(prev, "tee" | "-o" | "--output")
+}
+
+/// Whether `token` appears again in `text` OUTSIDE every command span — the other escape.
+///
+/// "…`wc -c data.csv`. Then put the count in data.csv" orders a command that only reads the file,
+/// and then names the same file as the result. The second mention is outside the command, so the
+/// path is a deliverable and must not be cleared by the span rule.
+fn named_outside(lower: &str, token: &str, spans: &[(usize, usize)]) -> bool {
+    let needle = token.to_ascii_lowercase();
+    if needle.is_empty() {
+        return false;
+    }
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find(&needle) {
+        let at = from + rel;
+        if !in_spans(spans, at) {
+            return true;
+        }
+        from = at + needle.len();
+    }
+    false
 }
 
 /// Whether an OUTPUT verb appears in the same clause as `token`.
