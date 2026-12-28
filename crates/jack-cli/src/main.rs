@@ -1779,10 +1779,16 @@ fn main() -> ExitCode {
 fn begin_session() {
     jack_perm::peer_origin::clear_created_paths();
     jack_perm::peer_origin::clear_approvals();
-    // #1028: the handed-out record is a process-wide set like the two above and has the same lifetime
-    // problem. A path the PREVIOUS session was handed is not evidence that this one was, and a stale
-    // entry would exempt a read the new session was never pointed at.
-    jack_perm::peer_origin::clear_handed_out_paths();
+    // #1028: the handed-out record is NOT cleared here, unlike the two above and the grant ledger
+    // below. It is a PAIR — the ledger's set and its perm mirror — and the two must move together or
+    // the exemption dies while its record survives: `Session::open` installs the record
+    // (`open_handed_out_store` → `ledger::clear_handed_out`, which empties BOTH) and then rebuilds it
+    // (`rebuild_handed_out` → `insert_handed_out`, which refills BOTH). A mirror-only clear here is
+    // right on the launch path (it runs BEFORE the open), but the in-session `/resume` calls this
+    // AFTER that open and wiped the mirror the rebuild had just filled, so the resumed session's own
+    // log was refused again — #1028 restored on the one path it exists for. `open_handed_out_store`
+    // is the single reset, installed on every open; the caller that opens NO store empties the pair
+    // itself (crates/jack-cli/src/interactive.rs, the unpersisted arm).
     // #892 M3: the operator-grant ledger is the third process-wide record and has the same
     // lifetime problem the two above were cleared for. A grant carried over is worse than a stale
     // created path: it stands in for an operator brief the new session never saw.
@@ -4447,6 +4453,132 @@ mod session_start_reset_tests {
         assert!(
             reset > run && reset < dispatch,
             "the reset must sit in `run` ABOVE its surface dispatch so no surface misses it"
+        );
+    }
+
+    /// #1028 (security review): a config home carrying the evidence folders a hand-out record needs.
+    ///
+    /// `evidence_home` reads the INSTALLED store's own path (`<cfg>/projects/<slug>/<id>.handed-out`),
+    /// so a row needs no process home guard: pointing the store into this home is what bounds it.
+    struct HandedHome {
+        base: PathBuf,
+        cfg: PathBuf,
+    }
+
+    impl HandedHome {
+        fn new(tag: &str) -> Self {
+            let base =
+                std::env::temp_dir().join(format!("jack-1028-pair-{tag}-{}", std::process::id()));
+            let cfg = base.join("cfg");
+            for dir in ["tool-output", "jobs", "graph-reports", "monitor"] {
+                std::fs::create_dir_all(cfg.join(dir)).unwrap();
+            }
+            std::fs::create_dir_all(cfg.join("projects").join("-t")).unwrap();
+            Self { base, cfg }
+        }
+
+        /// The record one session would install, at the shape `evidence_home` expects.
+        fn record(&self, tag: &str) -> PathBuf {
+            self.cfg
+                .join("projects")
+                .join("-t")
+                .join(format!("{tag}.handed-out"))
+        }
+
+        /// A log an earlier session was handed, inside an evidence folder.
+        fn handed_log(&self, name: &str) -> PathBuf {
+            let path = self.cfg.join("tool-output").join(name);
+            std::fs::write(&path, "the job log").unwrap();
+            path
+        }
+    }
+
+    impl Drop for HandedHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// #1028 (security review): the record and its mirror must be reset ONCE, together.
+    ///
+    /// A `/resume` inside a running session installs the record and rebuilds it at `Session::open`
+    /// (`open_handed_out_store` then `rebuild_handed_out`, which clear and refill set AND mirror) and
+    /// THEN calls `begin_session` (interactive.rs, after `resume_into`). Clearing the mirror there as
+    /// well wiped what the rebuild had just done while the set kept its paths: the session's own log
+    /// was exempt for the ledger and refused by the rule — #1028 back on the one path it exists for.
+    ///
+    /// RED before the fix: the mirror is empty after the reset and the read is refused.
+    #[test]
+    fn a_resume_keeps_the_pair_in_step() {
+        let _serial = serial();
+        let home = HandedHome::new("resume");
+        let log = home.handed_log("call-resume.log");
+        jack_tools::open_handed_out_store(home.record("first"));
+        jack_tools::record_handed_out(&jack_tools::session_handed_out(), &log);
+
+        // The resume: the open clears and installs, the rebuild refills from THIS session's record.
+        jack_tools::open_handed_out_store(home.record("first"));
+        assert_eq!(
+            jack_tools::rebuild_handed_out(&jack_tools::session_handed_out()),
+            1,
+            "precondition: the resume rebuilt the one recorded path"
+        );
+
+        // What the switch does next, afterwards.
+        begin_session();
+
+        assert!(
+            jack_tools::handed_out(&jack_tools::session_handed_out(), &log),
+            "precondition: the record still holds the rebuilt path after the reset"
+        );
+        assert!(
+            peer_origin::handed_out_path_count() > 0,
+            "the reset emptied the mirror while the record kept the path, so the pair is out of \
+             step and every read of this session's own log is refused"
+        );
+
+        let text = UntrustedText::from_tool_output(&format!("`Read` {}", log.display()));
+        let _scope = peer_origin::enter(TurnOrigin::UntrustedToolOutput, text);
+        assert_eq!(
+            peer_origin::refusal(&request(&log), &ctx()),
+            None,
+            "the resumed session's own log must still pass the rule after the switch"
+        );
+    }
+
+    /// The counter-row: the reset must still FORGET. A fresh session opens a record with no
+    /// transcript behind it, so nothing is rebuilt — the pair is emptied and stays empty, and the
+    /// previous session's log is refused again.
+    #[test]
+    fn a_fresh_session_after_a_handed_out_one_is_refused() {
+        let _serial = serial();
+        let home = HandedHome::new("fresh");
+        let log = home.handed_log("call-former.log");
+        jack_tools::open_handed_out_store(home.record("first"));
+        jack_tools::record_handed_out(&jack_tools::session_handed_out(), &log);
+        let text = UntrustedText::from_tool_output(&format!("`Read` {}", log.display()));
+        let _scope = peer_origin::enter(TurnOrigin::UntrustedToolOutput, text);
+        assert_eq!(
+            peer_origin::refusal(&request(&log), &ctx()),
+            None,
+            "precondition: in its own session the hand-out passes the rule"
+        );
+
+        // The fresh session: another record, no transcript to rebuild from, and the same reset.
+        jack_tools::open_handed_out_store(home.record("second"));
+        begin_session();
+        assert_eq!(
+            peer_origin::handed_out_path_count(),
+            0,
+            "a fresh session must not inherit the former session's handed-out paths"
+        );
+        assert!(
+            !jack_tools::handed_out(&jack_tools::session_handed_out(), &log),
+            "the record must have forgotten it too, or the pair is out of step the other way"
+        );
+        assert!(
+            peer_origin::refusal(&request(&log), &ctx()).is_some(),
+            "a path handed out in the PREVIOUS session must be refused in this one"
         );
     }
 }
