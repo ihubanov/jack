@@ -14,6 +14,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use jack_core::tasks::{TaskEntry, TaskRegistry, TaskStatus};
 use jack_core::{CompletionNotification, NotificationChannel, SpawnHandle};
@@ -33,6 +34,9 @@ pub struct ShellJobs {
     tasks: Arc<TaskRegistry>,
     channel: NotificationChannel,
     dir: PathBuf,
+    /// #1013: the session's queued prompts, so a foreground call can ask whether the operator is
+    /// waiting. `None` for a seam built without one (most tests), which keeps them as they were.
+    prompts: Option<Arc<jack_core::PromptQueue>>,
 }
 
 impl std::fmt::Debug for ShellJobs {
@@ -52,7 +56,19 @@ impl ShellJobs {
             tasks,
             channel,
             dir,
+            prompts: None,
         }
+    }
+
+    /// #1013: arm the seam with the session's queued prompts, so a foreground call can ask whether
+    /// the operator is waiting and stand aside when it is.
+    ///
+    /// A builder rather than another `new` argument: only the interactive session has a queue, and
+    /// the tests and one-shot paths that build this seam have nothing to say about one.
+    #[must_use]
+    pub fn with_prompts(mut self, prompts: Arc<jack_core::PromptQueue>) -> Self {
+        self.prompts = Some(prompts);
+        self
     }
 }
 
@@ -67,6 +83,14 @@ impl BackgroundShells for ShellJobs {
             .iter()
             .find(|entry| entry.id == job_id)
             .map(|entry| entry.status.is_live())
+    }
+
+    /// #1013: the wait is the OLDEST undelivered operator message, asked of the live queue — a
+    /// prompt folded mid-turn drops out by itself because it is no longer undelivered.
+    fn prompt_wait(&self) -> Option<Duration> {
+        self.prompts
+            .as_ref()
+            .and_then(|prompts| prompts.oldest_undelivered_operator_wait())
     }
 
     fn started(&self, job: &ShellJob) {

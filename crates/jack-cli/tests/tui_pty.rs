@@ -11347,11 +11347,18 @@ fn gate63_a_completed_selection_copies_its_text_with_osc52() {
 /// pane. Two facts are asserted separately because #379 saw neither: the pane line (`queued: …`)
 /// and the text inside a request that is NOT the first.
 fn serve_slow_tool_capturing(command: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let args = serde_json::json!({ "command": command }).to_string();
+    serve_slow_tool_capturing_args(&args)
+}
+
+/// The same gateway with the `Bash` arguments given WHOLE, so a gate can name a `timeout` beside the
+/// command (a named timeout opts out of the 15 s wait budget, #977) instead of only a bare command.
+fn serve_slow_tool_capturing_args(args: &str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow-tool gateway");
     let addr = listener.local_addr().expect("slow-tool gateway addr");
     let captured = Arc::new(Mutex::new(Vec::<String>::new()));
     let cap = Arc::clone(&captured);
-    let command = command.to_string();
+    let args = args.to_string();
     std::thread::spawn(move || {
         // Model-turn counter, not the stream ordinal — see `serve_seq` (#838). The judge would
         // otherwise advance the index and the first MODEL call would be served the steer-done turn
@@ -11371,10 +11378,6 @@ fn serve_slow_tool_capturing(command: &str) -> (String, Arc<Mutex<Vec<String>>>)
                 .unwrap()
                 .push(String::from_utf8_lossy(&raw).into_owned());
             let body = if n == 0 {
-                let args = format!(
-                    "{{\"command\":{}}}",
-                    serde_json::to_string(&command).expect("command is JSON-encodable")
-                );
                 text_tool_body("CHECKING_MARK ", "call_379", "Bash", &args)
             } else {
                 text_turn_body("STEER_DONE_379")
@@ -11719,6 +11722,163 @@ fn a_prompt_queued_at_cancel_time_is_delivered_at_the_next_turn() {
         bodies.iter().skip(1).any(|b| b.contains(KEPT)),
         "the text only ever reached the FIRST (cancelled) request, so it was folded in rather \
          than queued and lost with the turn; requests: {bodies:#?}"
+    );
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------
+// #1013 — an operator's message must not wait behind a silent command.
+//
+// Measured over 569 messages the operator typed: 41 waited more than five minutes, the longest 31.
+// A foreground `Bash` blocks its thread, so nothing in the turn can read the queue until the
+// command ends — the words are already typed, and only the call stands between them and the model.
+// The fix joins two mechanisms that already exist: the promotion of a running command to the
+// background (#916's `adopt_running`) and the queued-prompt fold. Enough waiting on the operator's
+// side AND enough silence on the command's, and the shell is adopted exactly as the wait budget
+// adopts it: nothing signalled, the output kept, the end reported once.
+//
+// `timeout` is named on purpose. A named timeout opts out of the 15 s wait budget (#977), so with
+// the default the call would already have handed over at 15 s and this gate would prove nothing
+// about the operator rule. 120 s of `sleep` means no byte on either pipe for the whole window, so
+// the silence condition holds throughout.
+#[test]
+fn a_message_waiting_behind_a_silent_command_reaches_the_model() {
+    let _serial = pty_lock();
+    const TYPED: &str = "MESSAGE_1013_MUST_NOT_WAIT";
+    let args = serde_json::json!({
+        "command": "sleep 120  # jack:allow-shell",
+        "timeout": 180_000,
+        "description": "a long silent build",
+    })
+    .to_string();
+    let (base, captured) = serve_slow_tool_capturing_args(&args);
+    let home = temp_home();
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("sleep 120")),
+        "the silent tool call never rendered, so the turn is not provably busy:\n{}",
+        sess.grid_text()
+    );
+    // Mid-turn and silent: type the operator's line the way the #332/#891 gates type.
+    for ch in TYPED.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let typed_at = std::time::Instant::now();
+    sess.send(b"\r");
+    // THE GATE: the line reaches the model while the command is STILL running. Before the fix
+    // nothing in the turn could read the queue, so the request only arrived when `sleep 120` ended.
+    let reached = sess.wait_until(|_s| {
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .any(|b| b.contains(TYPED))
+    });
+    let took = typed_at.elapsed();
+    assert!(
+        reached,
+        "the typed message never reached a later request — it waited for the command to end; \
+         {} request(s) are on the wire",
+        captured.lock().unwrap().len()
+    );
+    assert!(
+        took < Duration::from_secs(30),
+        "the message took {took:?} to reach the model, over the 30 s bound, so the foreground call \
+         never stood aside"
+    );
+    // The command LIVES ON: a handover is a move, never a kill. Nothing may report a timeout.
+    let after = captured.lock().unwrap().clone();
+    let body = after
+        .iter()
+        .skip(1)
+        .find(|b| b.contains(TYPED))
+        .cloned()
+        .expect("the body that carried the message");
+    assert!(
+        !body.contains("command timed out"),
+        "the handover was rendered as a timeout:\n{body}"
+    );
+    sess.quit();
+}
+
+// The other half of the same rule, and the one the complaint actually lived in: a command that
+// keeps PRINTING is visibly working, so silence alone would never move it — a build printing a
+// line every few seconds for ten minutes kept the message for ten minutes. The message's own age
+// is therefore enough on its own after a minute: printing or not, the operator has waited long
+// enough. This row prints once a second, so the silence arm can never fire, and the gate is the
+// age alone: it must reach the model by 75 s and must NOT before 60 s.
+#[test]
+fn a_message_waiting_behind_a_printing_build_still_reaches_the_model() {
+    let _serial = pty_lock();
+    const TYPED: &str = "MESSAGE_1013_PRINTING_MUST_NOT_WAIT";
+    let args = serde_json::json!({
+        "command": "for i in $(seq 90); do echo building step $i; sleep 1; done  # jack:allow-shell",
+        "timeout": 300_000,
+        "description": "a long build that keeps printing",
+    })
+    .to_string();
+    let (base, captured) = serve_slow_tool_capturing_args(&args);
+    let home = temp_home();
+    let sess = Session::start(&base, &home);
+    await_or_block!(
+        sess.wait_until(|s| s.composer_row_index().is_some()),
+        "the composer never appeared:\n{}",
+        sess.grid_text()
+    );
+    sess.submit_prompt("go");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("building step")),
+        "the printing tool call never rendered, so the turn is not provably busy:\n{}",
+        sess.grid_text()
+    );
+    for ch in TYPED.bytes() {
+        sess.send(&[ch]);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let typed_at = std::time::Instant::now();
+    sess.send(b"\r");
+    let reached = sess.wait_for(80, |_s| {
+        captured
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .any(|b| b.contains(TYPED))
+    });
+    let took = typed_at.elapsed();
+    assert!(
+        reached,
+        "the typed message never reached a later request behind a printing command; {} request(s) \
+         on the wire",
+        captured.lock().unwrap().len()
+    );
+    assert!(
+        took >= Duration::from_secs(60),
+        "the message reached the model after only {took:?} — the age rule alone is a minute, so a \
+         printing command was moved out from under the operator too early"
+    );
+    assert!(
+        took < Duration::from_secs(75),
+        "the message took {took:?}, over the 75 s bound — a printing command never stood aside"
+    );
+    let after = captured.lock().unwrap().clone();
+    let body = after
+        .iter()
+        .skip(1)
+        .find(|b| b.contains(TYPED))
+        .cloned()
+        .expect("the body that carried the message");
+    assert!(
+        !body.contains("command timed out"),
+        "the handover was rendered as a timeout:\n{body}"
     );
     sess.quit();
 }

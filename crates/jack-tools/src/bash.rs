@@ -120,6 +120,21 @@ const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// (that is what the field is for), so it keeps the wait it asked for: the escalation is the
 /// explicit ask, and no history of previous durations needs to be recorded to honour it.
 const FOREGROUND_WAIT_MS: u64 = 15_000;
+/// #1013: how long an operator's own message must have waited, AND how long the command must have
+/// been silent, before a foreground call stands aside for it this early.
+///
+/// Two conditions, not one: the waiting message alone is not enough — a command about to finish
+/// would otherwise be detached two seconds before it produced the answer. The wait is what makes
+/// the message real, the silence is what says this command is not nearing an answer.
+const OPERATOR_WAIT_MS: u64 = 20_000;
+/// #1013: how long the message alone must have waited before the call stands aside, silence no
+/// longer required.
+///
+/// Silence stops being the test at this age: a command that keeps printing is visibly working, so
+/// the silence door above can never open for it — a build printing a line every few seconds for ten
+/// minutes would hold the message the whole ten minutes, which is the complaint. Past a minute the
+/// operator has waited long enough, printing or not.
+const OPERATOR_WAIT_PRINTING_MS: u64 = 60_000;
 /// Maximum command timeout accepted.
 ///
 /// #9: one hour. The ceiling was ten minutes, and the measured cost of that was a cliff: across a
@@ -617,6 +632,80 @@ fn holdable(command: &str) -> bool {
                 .is_some_and(is_live_head)
         })
 }
+
+/// #1013: whether the command wants the terminal itself, so standing aside would take it away from
+/// the operator's eyes exactly when they are looking.
+///
+/// A small list on the FIRST word, deliberately: these are the programs whose whole usefulness is
+/// the screen they draw or the tty they read, and the rule has to be cheap enough to run on every
+/// wait loop. A command that merely prints a lot (`make`, a test run) is not in here — its output
+/// is a log, and a log reads the same in the background.
+///
+/// `ssh` counts only when it carries no remote command: `ssh host 'x'` is a batch call that happens
+/// to travel over ssh, while a bare `ssh host` is a session the operator drives.
+fn needs_terminal(command: &str) -> bool {
+    let tokens: Vec<&str> = command
+        .split_whitespace()
+        .filter(|word| {
+            // Skip the launch prefixes that are not the program itself.
+            !(word.contains('=') || matches!(*word, "nice" | "sudo" | "timeout"))
+        })
+        .collect();
+    let Some(word) = tokens.first().copied() else {
+        return false;
+    };
+    if word == "ssh" {
+        // Walk past the options to the target; a positional AFTER it is the remote command, which
+        // makes this a batch call that merely travels over ssh.
+        let mut i = 1;
+        while i < tokens.len() {
+            let token = tokens[i];
+            if matches!(token, "-o" | "-i" | "-p" | "-l" | "-F" | "-J") {
+                i += 2; // the option's own value
+                continue;
+            }
+            if token.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            // `tokens[i]` is the target: anything past it is a command to run and return.
+            return i + 1 >= tokens.len();
+        }
+        return false; // bare `ssh` with no target is usage output
+    }
+    TERMINAL_PROGRAMS.contains(&word)
+}
+
+/// The programs [`needs_terminal`] knows by name: the ones whose usefulness IS the screen they
+/// draw or page.
+///
+/// Interpreter REPLs (`python`, `node`, `bash`) are deliberately NOT here. A bare one does hold the
+/// terminal, but it also produces nothing further, so backgrounding it loses no interaction — while
+/// listing it would refuse the very common `python3 -c '…'` batch call along with it.
+const TERMINAL_PROGRAMS: &[&str] = &[
+    "vi",
+    "vim",
+    "nvim",
+    "nano",
+    "emacs",
+    "less",
+    "more",
+    "top",
+    "htop",
+    "btop",
+    "man",
+    "tmux",
+    "screen",
+    "ranger",
+    "lf",
+    "ncdu",
+    "tig",
+    "lazygit",
+    "psql",
+    "sqlite3",
+    "mysql",
+    "redis-cli",
+];
 
 /// The shell's own segment separators, so the live half of `ps … ; cat f` is still seen.
 ///
@@ -1223,6 +1312,9 @@ impl Tool for Bash {
                         .unwrap_or(command),
                     // Cloned per call: the closure re-runs the path on each hold cycle.
                     budget.clone(),
+                    // #1013: the seam on its own, so a call with a named `timeout` (where `budget`
+                    // is `None`) can still stand aside for a waiting operator.
+                    ctx.background.clone(),
                 ),
             )
         };
@@ -2123,6 +2215,12 @@ fn adopt_running(
     let file = step!(std::fs::File::create(&job.output_path));
     // Registered BEFORE the reaper starts, so a completion can never arrive for an untracked job.
     shells.started(&job);
+    // #1015: the hand-out, at the one place BOTH promotions pass (the wait budget and the operator
+    // standing aside). The result names this log, so the model reads it — and since #996 a session
+    // may read exactly what it was handed, so without this the closed gate refuses the very path
+    // the sentence sends it to. Recorded after the create, so a path that is not on disk is never
+    // admitted. `spawn_background` does the same for the `run_in_background` form.
+    crate::ledger::record_handed_out(&crate::ledger::session_handed_out(), &job.output_path);
 
     let started_at = Instant::now();
     let (id, output_path) = (job.id.clone(), job.output_path.clone());
@@ -2615,6 +2713,12 @@ fn run(
     // path, and what a platform without background shells gets — where it is simply never consulted,
     // since the handover is `cfg(unix)`).
     budget: Option<(Duration, std::sync::Arc<dyn crate::BackgroundShells>)>,
+    // #1013: the session's supervision seam on its own, present even when `budget` is `None` — a
+    // call the model gave its own `timeout` still has to stand aside for the operator, because the
+    // model named a timeout for the COMMAND, not for the operator's patience.
+    #[cfg_attr(not(unix), allow(unused_variables))] stand_aside: Option<
+        std::sync::Arc<dyn crate::BackgroundShells>,
+    >,
 ) -> Outcome {
     let mut spawn = Command::new(shell);
     // #680: the script goes out of band, so a self-matching sweep cannot kill this shell.
@@ -2719,6 +2823,12 @@ fn run(
     // stdout-then-stderr order the spec pins).
     let sink_out = output.clone();
     let live_out = live.clone();
+    // #1013: one counter for BOTH pipes, bumped as chunks arrive. The wait loop owns the decision,
+    // but only the drain threads see bytes land, so the silence a waiting operator is measured
+    // against has to be visible from there. A count, not a timestamp: the loop stamps its own
+    // clock when the count moves, exactly as the observer does above.
+    let arrived = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let arrived_out = arrived.clone();
     let t_out = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -2727,6 +2837,7 @@ fn run(
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
+                    arrived_out.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     if let Some(tail) = &live_out {
                         if let Ok(mut tail) = tail.lock() {
                             tail.push(&chunk[..n]);
@@ -2743,6 +2854,7 @@ fn run(
     });
     let sink_err = output;
     let live_err = live.clone();
+    let arrived_err = arrived.clone();
     let t_err = std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 8192];
@@ -2751,6 +2863,7 @@ fn run(
                 Ok(0) => break,
                 Ok(n) => {
                     buf.extend_from_slice(&chunk[..n]);
+                    arrived_err.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     if let Some(tail) = &live_err {
                         if let Ok(mut tail) = tail.lock() {
                             tail.push(&chunk[..n]);
@@ -2794,6 +2907,23 @@ fn run(
     // the whole process group is signalled — a cancelled helper must not finish (or reach) a
     // write and push after the lead stopped it.
     let mut stopped_by_caller = false;
+    // #1013: operator stand-aside bookkeeping. `last_output_at` is stamped whenever the arrived
+    // count moves, so the silence test measures the same bytes the drain threads counted rather
+    // than a cadence this loop invents. `tried` keeps a refused handover from being retried on
+    // every iteration — the command would then be re-adopted dozens of times a second.
+    #[cfg_attr(not(unix), allow(unused_variables, unused_mut))]
+    let mut last_output_at = started;
+    // #1013: a command that needs the terminal keeps it — computed once, before the loop.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    let term_bound = needs_terminal(command);
+    #[cfg(unix)]
+    let mut counted_bytes = 0u64;
+    #[cfg(unix)]
+    let mut tried_operator_stand_aside = false;
+    // #1013: the handover happened because the OPERATOR was waiting, not because the wait budget
+    // ran out. The two need different sentences: a budget says "slow", this one says "someone is
+    // typing and their words could not reach the model".
+    let mut stood_aside_for_operator = false;
     // The call ran out of WAIT BUDGET and the still-running shell was handed to the background
     // supervisor. Not an error and not `interrupted`: nothing was signalled.
     // Only the `cfg(unix)` handover ever assigns it, so it is never mutated elsewhere.
@@ -2858,6 +2988,64 @@ fn run(
                     wait_for_group_exit(group);
                     stopped_by_caller = true;
                     break None;
+                }
+                // #1013: the operator has typed and nobody can reach the words while this call
+                // holds the thread. Enough waiting on their side and enough silence on the
+                // command's, and the shell is adopted exactly as the wait budget adopts it: nothing
+                // is signalled, the output is kept, the end is still reported once, and the model
+                // learns in one line where its output went. `Esc` still cancels; this only stops
+                // the WAIT.
+                #[cfg(unix)]
+                if detached.is_none() && !tried_operator_stand_aside {
+                    // Stamped from the drain counters, so "silent" means no byte on EITHER pipe.
+                    let arrived_now = arrived.load(std::sync::atomic::Ordering::Relaxed);
+                    if arrived_now != counted_bytes {
+                        counted_bytes = arrived_now;
+                        last_output_at = Instant::now();
+                    }
+                    // Nothing is left to `wait` after a handover it never took. `needs_terminal` is
+                    // asked once per iteration but is a tiny first-word test, and a terminal
+                    // program is refused OUTRIGHT rather than merely delayed: it would lose the
+                    // screen the operator is watching.
+                    if let Some(shells) = stand_aside.as_ref().filter(|_| !term_bound) {
+                        let waited = shells.prompt_wait();
+                        // #1013: two ways to qualify, and the message's own age alone is enough
+                        // after a minute. Silence is the early door — a quiet command is doing
+                        // nothing the operator can watch — but a build printing a line every few
+                        // seconds is still WORKING, so inside that minute the silence must be
+                        // real as well. Beyond it, printing or not, they have waited long enough.
+                        let old_enough = Duration::from_millis(OPERATOR_WAIT_MS);
+                        let patience = Duration::from_millis(OPERATOR_WAIT_PRINTING_MS);
+                        let qualifies = waited.is_some_and(|waited| {
+                            waited >= patience
+                                || (waited >= old_enough && last_output_at.elapsed() >= old_enough)
+                        });
+                        if qualifies {
+                            tried_operator_stand_aside = true;
+                            match adopt_running(
+                                group,
+                                shells,
+                                command,
+                                description,
+                                out_rx.take().expect("drains are held unless adopted"),
+                                err_rx.take().expect("drains are held unless adopted"),
+                                child,
+                            ) {
+                                Ok(job) => {
+                                    detached = Some(job);
+                                    stood_aside_for_operator = true;
+                                    break None;
+                                }
+                                // Everything comes back and the call carries on as it was; the
+                                // flag keeps this from being re-attempted every iteration.
+                                Err((returned, back_out, back_err, _)) => {
+                                    child = returned;
+                                    out_rx = Some(back_out);
+                                    err_rx = Some(back_err);
+                                }
+                            }
+                        }
+                    }
                 }
                 // #Cost4: the WAIT BUDGET expired. Nothing is signalled — the shell keeps running
                 // and the background supervisor adopts it, so the model is told where the output
@@ -3117,12 +3305,28 @@ fn run(
                 format!("{}ms", budget.as_millis())
             }
         });
-        return Outcome::Ok {
-            content: format!(
+        // #1013: two handovers, two sentences. A budget expiry means the command was slow; standing
+        // aside means a person was typing and their words could not reach the model while this call
+        // blocked its thread. The model is told once, in this result, and the operator's prompt
+        // arrives in the same request — so the sentence has to say the shell lives on, not that the
+        // command was slow.
+        let content = if stood_aside_for_operator {
+            format!(
+                "Bash: the operator is waiting to be heard, so this was moved to the background — \
+                 nothing was killed. Its output is kept and it reports when it finishes; `Read` \
+                 {} meanwhile.\nOutput so far:\n{stdout}{stderr}",
+                job.output_path.display()
+            )
+        } else {
+            format!(
                 "Bash: still running after {waited}, so it was moved to the background — nothing \
-                 was killed. It reports when it finishes; `BashOutput` reads the output log \
-                 meanwhile.\nOutput so far:\n{stdout}{stderr}"
-            ),
+                 was killed. It reports when it finishes; `Read` {} for its \
+                 output meanwhile.\nOutput so far:\n{stdout}{stderr}",
+                job.output_path.display()
+            )
+        };
+        return Outcome::Ok {
+            content,
             data: Some(json!({
                 "stdout": stdout,
                 "stderr": stderr,
@@ -3130,6 +3334,8 @@ fn run(
                 // still gets the process's own result through the completion.
                 "interrupted": false,
                 "background": true,
+                // #1013: which handover this was, so nothing has to infer it from the wording.
+                "stood_aside_for_operator": stood_aside_for_operator,
                 "shell_id": job.id,
                 "output_path": job.output_path.display().to_string(),
             })),
@@ -4498,6 +4704,106 @@ mod tests {
         assert!(
             status.success(),
             "the detached command was killed, not left running"
+        );
+    }
+
+    /// #1015: a promoted command's log is READABLE with the gate closed, through the real tools.
+    ///
+    /// The promotion's own sentence sends the model to the log file, so the handover is worthless
+    /// if `Read` then refuses it: since #996 a session may read exactly what it was handed, and
+    /// `adopt_running` recorded nothing. The workspace root here deliberately does NOT contain the
+    /// job dir, so the closed gate decides every case.
+    ///
+    /// Both halves are asserted — the promoted job's log reads, and a stranger's log of the same
+    /// shape in the same folder is refused. Recording the whole folder would satisfy the first
+    /// half alone and fail the second.
+    #[cfg(unix)]
+    // The gate must span the whole row, awaits included: the runtime is single-threaded per test.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn a_promoted_commands_log_reads_through_the_read_tool() {
+        let _serial = crate::ledger::handed_out_gate();
+
+        // A scratch config home with a `jobs/` evidence folder and a hand-out record in the shape a
+        // real session's sits at — `evidence_home` reads the home back off the record's own path.
+        let home = crate::scratch::ScratchDir::scratch("jack-1015-read");
+        let cfg = home.path().join("cfg");
+        let jobs = cfg.join("jobs");
+        std::fs::create_dir_all(&jobs).expect("jobs dir");
+        let record = cfg.join("projects").join("-t").join("1015.handed-out");
+        std::fs::create_dir_all(record.parent().expect("record dir")).expect("record dir");
+        let _homes = crate::policy_paths::set_homes(Some(crate::policy_paths::Homes {
+            home: home.path().to_path_buf(),
+            config_home: Some(cfg),
+            default_home: None,
+        }));
+        crate::ledger::open_handed_out_store(record);
+
+        let roots = crate::scratch::ScratchDir::scratch("jack-1015-roots");
+        let shells = std::sync::Arc::new(RecordingShells {
+            dir: jobs.clone(),
+            ..Default::default()
+        });
+        let ctx = ToolContext {
+            workspace_root: roots.path().to_path_buf(),
+            cwd: roots.path().to_path_buf(),
+            call_id: "bash-1015".into(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: Some(
+                std::sync::Arc::clone(&shells) as std::sync::Arc<dyn crate::BackgroundShells>
+            ),
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        let out = Bash::new()
+            .with_foreground_budget(Duration::from_millis(200))
+            .call(json!({ "command": "echo started; sleep 5" }), &ctx)
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "the foreground call must be promoted: {out:?}"
+        );
+        let path = shells
+            .started
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("the promoted job was never registered")
+            .output_path;
+        assert!(path.starts_with(&jobs), "the job log sits in the job dir");
+
+        // The stranger: the same folder, the same shape, and never handed to this session.
+        let stranger = jobs.join("shell-999-detached.log");
+        std::fs::write(&stranger, b"stranger").expect("write");
+
+        let read = |ledger: crate::ledger::ReadLedger| {
+            crate::read::Read::with_scope(
+                ledger,
+                &crate::description::DescriptionEnv::captured(),
+                crate::outside_read::SessionScope::new(
+                    crate::ledger::new_created(),
+                    crate::outside_read::OutsideRead::closed(),
+                ),
+            )
+        };
+        let refused = read(crate::ledger::new_ledger())
+            .call(json!({ "file_path": stranger.display().to_string() }), &ctx)
+            .await;
+        assert!(
+            matches!(refused, Outcome::Error { .. }),
+            "a log nobody handed out must be refused with the gate closed: {refused:?}"
+        );
+
+        let admitted = read(crate::ledger::new_ledger())
+            .call(json!({ "file_path": path.display().to_string() }), &ctx)
+            .await;
+        assert!(
+            matches!(admitted, Outcome::Ok { .. }),
+            "the log of a command this session promoted must read: {admitted:?}"
         );
     }
 

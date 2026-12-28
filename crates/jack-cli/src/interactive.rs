@@ -4887,11 +4887,16 @@ pub async fn run_interactive(
             live_output: Arc::clone(&live_output),
             // #431: the same registry + INBOX channel a background subagent reports through, so a
             // finished shell job wakes this lead exactly like a finished teammate.
-            background: Some(Arc::new(crate::shell_jobs::ShellJobs::new(
-                tasks.clone(),
-                reports_inbox.clone(),
-                config_home.join("jobs").join(&plan.id),
-            ))),
+            background: Some(Arc::new(
+                crate::shell_jobs::ShellJobs::new(
+                    tasks.clone(),
+                    reports_inbox.clone(),
+                    config_home.join("jobs").join(&plan.id),
+                )
+                // #1013: the queue this session accepts operator keystrokes into, so a foreground
+                // call can tell a waiting message from an idle operator and stand aside.
+                .with_prompts(Arc::new(queued_prompts.clone())),
+            )),
             // #551: `None` for an unattended lane, so `AskUserQuestion` takes the same refusal
             // path `-p` already takes. `.clone()` on an `Option` — the asker is an `Arc`, so an
             // attended session still shares the one instance the question channel is bound to.

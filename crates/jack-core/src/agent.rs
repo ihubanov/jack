@@ -1871,6 +1871,10 @@ pub struct QueuedPrompt {
     /// the burst as one blended string, so the delivered text is not what was queued. The seq is
     /// the identity the row and the delivery agree on; it is never shown or persisted.
     pub seq: u64,
+    /// #1013: when this prompt was queued, so a tool that BLOCKS its thread can measure how long
+    /// the operator has been waiting for it. Monotonic and never shown or persisted — only the age
+    /// is read, and only to decide whether a running foreground command should stand aside.
+    pub queued_at: std::time::Instant,
     /// #809: the text names a **known** slash command, so it must NOT be folded into the running
     /// turn. A command is code, not prose: sent to the model as a user message the model
     /// role-plays it (`/model` had it hunting config files instead of switching the model). The
@@ -1920,6 +1924,7 @@ impl QueuedPrompt {
             seq: next_queued_seq(),
             is_command: false,
             images: Vec::new(),
+            queued_at: std::time::Instant::now(),
         }
     }
 
@@ -2129,6 +2134,34 @@ impl PromptQueue {
                     .get(&prompt.peek_key())
                     .is_none_or(|holder| holder != LEAD_OWNER)
         })
+    }
+
+    /// #1013: how long the OLDEST operator prompt the lead has not delivered has been waiting, or
+    /// `None` when nothing is waiting.
+    ///
+    /// A **blocking** tool (a foreground `Bash` holding its thread in `try_wait`) cannot reach the
+    /// queue itself, so it reads this through the ambient scope and stands aside once the operator
+    /// has waited long enough — the same judgement [`Self::has_undelivered_operator`] makes for the
+    /// spawn preempt, but returning an AGE because the tool needs the elapsed time, not a bool.
+    ///
+    /// Narrower in the same two ways as that arm, for the same two reasons: only the operator's own
+    /// words count (a team-inbox frame or a due schedule is a peer or a timer speaking), and a
+    /// queued slash command is skipped because it waits for its own turn by design (#809).
+    #[must_use]
+    pub fn oldest_undelivered_operator_wait(&self) -> Option<std::time::Duration> {
+        let delivered = self.delivered.lock_ok();
+        self.queue
+            .lock_ok()
+            .iter()
+            .filter(|prompt| {
+                prompt.origin.is_operator()
+                    && !prompt.is_command
+                    && delivered
+                        .get(&prompt.peek_key())
+                        .is_none_or(|holder| holder != LEAD_OWNER)
+            })
+            .map(|prompt| prompt.queued_at.elapsed())
+            .max()
     }
 
     /// **Non-destructive** look at every pending prompt, oldest first. Does **not** remove anything

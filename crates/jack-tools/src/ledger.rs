@@ -268,6 +268,14 @@ pub fn open_handed_out_store(path: std::path::PathBuf) {
     *STORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
 }
 
+/// Serialises every row that installs a hand-out record. The store is one process-wide `static` and
+/// opening it CLEARS the set, so a row with a lock of its own would still lose its paths to another.
+#[cfg(test)]
+pub(crate) fn handed_out_gate() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Drop every recorded path. Called when the session CHANGES (`/resume`, `/clear`, a fork): the set
 /// is process memory, so without this one session's paths are admitted in the next, possibly for
 /// another project.
