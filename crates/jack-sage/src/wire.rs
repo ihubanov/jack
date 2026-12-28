@@ -1256,6 +1256,13 @@ impl HttpSageConfig {
             return Ok(None);
         }
         let endpoint = endpoint.trim().trim_end_matches('/').to_string();
+        // #967: refuse a public cleartext node BEFORE the key is read. Every call on this transport
+        // is signed, so the signature and the memories would go out in the clear; and the scheme is
+        // the wrong part, so naming the key (which this constructor reads just below) would
+        // misdirect the operator to a file instead of to the URL.
+        if let Some(refusal) = cleartext_refusal(&endpoint) {
+            return Err(SageError::Config(refusal));
+        }
         // #226: the installer records the embedder it found (`<exe_dir>/../etc/jack/
         // embed-managed.json`). The env is the override and wins; the file only fills an unset
         // env — the same precedence the judge's managed config uses (#272).
@@ -1537,6 +1544,36 @@ fn read_agent_seed() -> Result<Vec<u8>, SageError> {
         )));
     }
     Ok(seed)
+}
+
+/// Why `endpoint` may not carry a signed SAGE request, or `None` when it may (#967).
+///
+/// Every call on this transport is signed with Ed25519 headers, so the signature — and the
+/// memories in the body — travel in the clear over `http://`. The rule already governs the dynmem
+/// judge and embedder; the client itself is the caller that was missing, and it holds the sharpest
+/// case: it signs every request, and its bodies are the operator's memories.
+///
+/// Deliberately **not** "require https": the deployment this serves is a VPN-only gateway that
+/// speaks `http://` only, and refusing every `http://` would take the working setup down with the
+/// broken one. So loopback and the private ranges keep going, and only a public plaintext host is
+/// refused — with a sentence that names the address and the remedy.
+///
+/// The host only, never the whole URL (it may carry userinfo).
+fn cleartext_refusal(endpoint: &str) -> Option<String> {
+    if jack_config::url_may_receive_bearer_key(endpoint) {
+        return None;
+    }
+    let host = jack_config::host_of_url(endpoint).unwrap_or_else(|| "<no host>".to_string());
+    Some(format!(
+        "refusing the SAGE node at `{}`: every SAGE request is signed and the memories travel in \
+         the body, so over cleartext http:// they would go on the wire in the clear. Use \
+         https://{host}, or an address on loopback or a private range",
+        if endpoint.trim().is_empty() {
+            "<empty>"
+        } else {
+            host.as_str()
+        }
+    ))
 }
 
 /// Mint a 32-byte Ed25519 seed at `path` when no agent key exists yet.
@@ -2317,6 +2354,9 @@ impl HttpSageTransport {
     /// # Errors
     ///
     /// [`SageError::Config`] if the node is configured but the agent key is missing/invalid.
+    ///
+    /// #967: a public cleartext node is refused by
+    /// [`HttpSageConfig::from_env_with_endpoint`] below this one, before the key is read.
     pub fn from_env_with_endpoint(explicit: Option<String>) -> Result<Option<Self>, SageError> {
         match HttpSageConfig::from_env_with_endpoint(explicit)? {
             Some(config) => Self::new(config).map(Some),
@@ -13147,6 +13187,12 @@ mod recall_dedupe_arm {
 mod outbox_b2_b3_tests {
     use super::*;
 
+    /// A dotted IPv4 built from octets, so the test text itself carries no RFC1918 literal (the
+    /// publish gate reads those as an internal-value leak; `host.rs:130` builds them the same way).
+    fn private_v4(a: u8, b: u8, c: u8, d: u8) -> String {
+        std::net::Ipv4Addr::new(a, b, c, d).to_string()
+    }
+
     /// B3: dead-letter ONLY the refusals a retry cannot change. A restarting or throttling node
     /// answers 502/503/504/429/408 and must keep the record spooled for the backoff.
     #[test]
@@ -13252,5 +13298,75 @@ mod outbox_b2_b3_tests {
                 "{stamp:?} is not a valid RFC 3339 stamp and must be refused, not guessed"
             );
         }
+    }
+
+    // #967: every request on this transport is SIGNED (Ed25519 headers) and the memories travel in
+    // the body, so a public `http://` node puts the signature and the content on the wire in the
+    // clear. The guard that knows this already governs the dynmem judge (`judge.rs:545`) and
+    // embedder (`embed.rs:185`); the SAGE client itself is the one caller not using it.
+    #[test]
+    fn a_public_cleartext_endpoint_is_refused_and_named() {
+        let refusal = cleartext_refusal("http://public.example:9090").expect("public http refused");
+        assert!(refusal.contains("public.example"), "{refusal}");
+        assert!(refusal.contains("cleartext"), "{refusal}");
+        // The remedy is in the sentence: the operator is sent to the URL, not to the network.
+        assert!(refusal.contains("https"), "{refusal}");
+    }
+
+    /// Controls for what must go on working. Loopback is the normal install (the node listens on
+    /// 127.0.0.1) and the private ranges are the VPN-only gateway this guard was built for;
+    /// `https://` never applies at all.
+    ///
+    /// The RFC1918 cases are built as VALUES, never written as dotted literals — the publish gate
+    /// reads that text under `crates/` as an internal-value leak, the same reason `host.rs` builds
+    /// them (`host.rs:130`).
+    #[test]
+    fn cleartext_endpoints_that_may_keep_going_are_accepted() {
+        for url in [
+            "https://public.example",
+            "HTTPS://public.example:443",
+            "http://127.0.0.1:8791",
+            "http://localhost:8791",
+            "http://[::1]:8791",
+        ] {
+            assert!(cleartext_refusal(url).is_none(), "{url} must be accepted");
+        }
+        for host in [private_v4(192, 168, 1, 10), private_v4(10, 0, 0, 5)] {
+            let url = format!("http://{host}:9090");
+            assert!(cleartext_refusal(&url).is_none(), "{url} must be accepted");
+        }
+    }
+
+    /// A value with no scheme fails closed, exactly as [`jack_config::url_may_receive_bearer_key`].
+    #[test]
+    fn a_scheme_less_endpoint_is_refused() {
+        assert!(cleartext_refusal("public.example:9090").is_some());
+    }
+
+    /// The refusal is raised at construction and BEFORE the agent key is read, so it fires on a
+    /// machine with no key at all: the scheme is what is wrong, and naming the key would misdirect.
+    #[test]
+    fn construction_refuses_a_public_cleartext_endpoint_before_reading_the_key() {
+        std::env::remove_var(AGENT_KEY_ENV);
+        let err = HttpSageTransport::from_env_with_endpoint(Some("http://public.example".into()))
+            .expect_err("a public http endpoint must be refused at construction");
+        let crate::SageError::Config(refusal) = err else {
+            panic!("expected a Config refusal, got {err:?}");
+        };
+        assert!(refusal.contains("public.example"), "{refusal}");
+        assert!(
+            !refusal.contains(AGENT_KEY_ENV),
+            "the scheme is wrong, not the key: {refusal}"
+        );
+    }
+
+    /// Control: `https://` passes the scheme gate and reaches the key check, so the gate is not
+    /// refusing everything.
+    #[test]
+    fn construction_lets_https_through_the_scheme_gate() {
+        std::env::remove_var(AGENT_KEY_ENV);
+        let err = HttpSageTransport::from_env_with_endpoint(Some("https://public.example".into()))
+            .expect_err("no agent key is set");
+        assert!(err.to_string().contains(AGENT_KEY_ENV), "{err}");
     }
 }
