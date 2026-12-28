@@ -377,6 +377,16 @@ pub fn key_of(tool: &str, class: Option<&FailureClass>, command: Option<&str>) -
     class.map(|class| key(tool, class, command))
 }
 
+/// Whether a key is a catch-all: any part `unknown` or `other`, so it names no situation.
+///
+/// Such a row is COUNTED and only never ACTS — the threshold leaves it out, the writer does not. That
+/// is why the fill keeps it too: one decision in one place, so the live table and the filled history
+/// name the same situations and a reader can compare them.
+#[must_use]
+pub fn catch_all(key: &str) -> bool {
+    key.split('/').any(|part| part == UNKNOWN || part == OTHER)
+}
+
 /// Split a key into `(tool, class, family)` — from the RIGHT, because the tool part may itself hold
 /// a `/` (`mcp/server`). `None` for anything that is not three-plus parts.
 #[must_use]

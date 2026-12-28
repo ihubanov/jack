@@ -5774,6 +5774,78 @@ fn tally_pool_report(
     }
 }
 
+/// One counted failure, waiting for the call that comes after it — the pair the count is made of.
+///
+/// OWNED copies, not borrows: the pair spans two iterations of the call loop, and the loop's `input`
+/// is gone by the time the next call arrives. The tool and input are kept because the KIND is a
+/// comparison against exactly this call, and `key` because it is the row the pair folds into.
+///
+/// A refusal class never reaches here — [`crate::call_kind::counted`] is checked at the arming site —
+/// so a pending head is always a call that really ran and was judged on its own merits.
+struct PendingCount {
+    key: String,
+    class: crate::tool_failure::FailureClass,
+    tool: String,
+    input: Value,
+}
+
+/// The run's slot for the [`PendingCount`]s, plus the fold that closes them when the turn ends with
+/// no further call at all — the `stop` kind.
+///
+/// A `Drop` and not a step at each exit, because `run_with_inner` has a dozen returns (cancel, the
+/// round cap, a provider fault) and a stop folded by hand would be missing from every one of them.
+/// It only writes when [`Self::ended`] is set, though: `stop` means the MODEL ended the turn, and an
+/// operator cancel or a dropped endpoint is not the model deciding it was done — those are incidents,
+/// the same family the class exclusion drops.
+///
+/// A LIST, not one head: every failure of one reply waits for the SAME next call — the first of the
+/// next reply — so two failures standing in one reply must both stay armed until it arrives. One of
+/// them answering it and the other being dropped (as a single slot did) loses the second pair.
+struct CountPending<'a> {
+    window: Option<&'a crate::reasoning::ReasoningWindow>,
+    task: Option<String>,
+    session: Option<String>,
+    heads: Vec<PendingCount>,
+    /// The model ended the turn itself, so still-waiting heads fold `stop` rather than nothing.
+    ended: bool,
+}
+
+impl CountPending<'_> {
+    /// Fold `kind` for `head`, with `blocked` from the follow-up's OWN result.
+    fn fold(
+        &mut self,
+        head: PendingCount,
+        kind: crate::call_kind::Kind,
+        blocked: bool,
+        around_guard: bool,
+    ) {
+        if let Some(window) = self.window {
+            window.record_count(
+                &head.key,
+                kind,
+                blocked,
+                around_guard,
+                self.task.as_deref(),
+                self.session.as_deref(),
+            );
+        }
+    }
+}
+
+impl Drop for CountPending<'_> {
+    fn drop(&mut self) {
+        // No further call in the turn: `stop` — but only if the model ended it. A cancel, a dropped
+        // endpoint and a spent budget all reach here too, and none of them is the model deciding it
+        // was done. Infallible by construction — the window logs its own write faults — so a panic
+        // here cannot mask an earlier one.
+        if self.ended {
+            for head in std::mem::take(&mut self.heads) {
+                self.fold(head, crate::call_kind::Kind::Stop, false, false);
+            }
+        }
+    }
+}
+
 impl Agent {
     /// Build an agent over a provider and configuration, with no tools.
     pub fn new(provider: Box<dyn Provider>, config: AgentConfig) -> Self {
@@ -8030,6 +8102,19 @@ impl Agent {
         // Run-scoped for the same reason `recovery_pending` is: the outcome of a steer is always the
         // NEXT call, never the one that raised it.
         let mut stop_pending: Option<(String, String)> = None;
+        // #957 D: the failures waiting for the next reply's first call. Armed at a counted failure,
+        // folded at that call with ITS OWN result — never "was the goal reached later" — and folded
+        // as `stop` on drop when the turn ends with no further call. A list, because every failure
+        // of one reply waits for the same next call.
+        let mut count_pending = CountPending {
+            window: self.reasoning.as_ref(),
+            // The task's own key, the same digest the verification gate caches on: a restart
+            // re-reads the same task as the same task, so the breadth does not inflate.
+            task: Some(crate::verify::task_key(&latest_user_task(&messages)).to_string()),
+            session: self.config.session_id.clone(),
+            heads: Vec::new(),
+            ended: false,
+        };
         // #318: the tries this RUN has watched fail on a signature the store's own counts do not
         // carry. The store's only writer is a clear, so a pick that was retried and failed again
         // would otherwise leave no trace at all — and "tried three times, never once worked" is
@@ -10577,10 +10662,37 @@ impl Agent {
                 // reasoning agent answered with a pick, so a clean round carries no extra block and a
                 // run with the gate off cannot reach the consult at all.
                 let mut recovery_line: Option<String> = None;
+                // #957 D: every failure still waiting when this reply ARRIVED, taken out of the slot
+                // before the loop so only the FIRST call of the reply can answer them. Calls standing
+                // in one reply were all written before any of their results was known, so the second
+                // one is no answer to the first one's failure — the first call of the NEXT reply is,
+                // and it answers all of them at once.
+                let mut answering: Vec<PendingCount> = std::mem::take(&mut count_pending.heads);
                 for (id, name, input) in calls {
+                    // #957 D: this call ANSWERS the previous reply's failures, if any are waiting.
+                    // Which KIND it is comes from comparing it to each of them — the identical call
+                    // again is `retry`, the same tool with other arguments `narrow`, another tool
+                    // `change-approach` — and never from prose. The class drops the refusals and the
+                    // incidents, so a refused follow-up is in neither numerator nor denominator and
+                    // leaves the failure free to be answered properly by the call after it.
+                    //
+                    // `answered` carries them down to the fold below, where `call_failed` is known:
+                    // this call's result is what the pairs are COUNTED by, and it is not known until
+                    // the call has run. Only the FIRST call of the reply takes them; a later one in
+                    // the same reply finds the list empty.
+                    let mut answered: Vec<PendingCount> = std::mem::take(&mut answering);
+                    let answer_to = (!answered.is_empty()).then(|| (name.clone(), input.clone()));
+                    // Where THIS call is armed when it fails. Not into the slot directly: the fold
+                    // below still needs the old heads, and arming first made this call the answer to
+                    // itself — every failing follow-up then read as a `retry` under its own key and
+                    // the true pair was lost.
+                    let mut armed: Option<PendingCount> = None;
                     // #306 S2: a cancel requested between calls stops the rest of this round. The
                     // skipped call still gets a `tool_result`, so every `tool_use` stays paired.
+                    // The heads it would have answered go back to waiting rather than being
+                    // dropped with `answered`.
                     if token_is_cancelled(cancel) {
+                        count_pending.heads.extend(std::mem::take(&mut answered));
                         results.push(ContentBlock::ToolResult {
                             tool_use_id: id,
                             content: Value::String("cancelled".to_string()),
@@ -10750,6 +10862,31 @@ impl Agent {
                         Some(key) => format!(" situation={key}"),
                         None => String::new(),
                     };
+
+                    // #957 D: a counted failure now waits for the call that answers it, with an OWNED
+                    // copy of itself — the pair spans two iterations and the loop's `input` is gone by
+                    // the next one. A refusal class is not armed (the kind never counts one), so a
+                    // stamped key is only ever spent on a call that actually ran.
+                    //
+                    // Into `armed`, not the slot: the fold of the OLD head happens below, and only
+                    // after it may this call take the slot.
+                    //
+                    // A catch-all key is counted like any other and only never ACTS: the threshold
+                    // is what leaves it out, not this arm. That is one decision in two places — the
+                    // fill writes the same rows, so live and history name the same situations
+                    // (#957 D item 6).
+                    if let (Some(key), Some(class)) =
+                        (situation_key.as_ref(), failure_class.as_ref())
+                    {
+                        if crate::call_kind::counted(class) {
+                            armed = Some(PendingCount {
+                                key: key.clone(),
+                                class: class.clone(),
+                                tool: name.clone(),
+                                input: input.clone(),
+                            });
+                        }
+                    }
                     // #695: settle any recovery steer this call answers. Asked per call, once the
                     // call's own outcome is known, because the rule is about what FOLLOWS a steer:
                     // the same failure recurring means the steer did not work, a success means it
@@ -11415,6 +11552,40 @@ impl Agent {
                         is_error: out.is_error,
                     });
                     results.extend(events.into_iter().map(ContentBlock::Event));
+                    // #957 D: fold the pairs this call answered, with THIS call's own result. A failed
+                    // call here is the bad case the share is about.
+                    //
+                    // The KIND is decided HERE and not at the arming site above, because it needs
+                    // this call's own class: a REFUSED follow-up never ran, so it says nothing about
+                    // the pair — the head then stays waiting and the call after it answers instead.
+                    // `kind_of` is handed that class and answers `None` for it, which is the same
+                    // exclusion, in the one place it can be applied.
+                    if let Some((next_name, next_input)) = answer_to {
+                        let next = crate::call_kind::Call::new(&next_name, &next_input);
+                        for head in std::mem::take(&mut answered) {
+                            let failed = crate::call_kind::Call::new(&head.tool, &head.input);
+                            let kind = crate::call_kind::kind_of(
+                                failed,
+                                &head.class,
+                                Some(next),
+                                failure_class.as_ref(),
+                            );
+                            match kind {
+                                Some(kind) => {
+                                    let guard =
+                                        crate::call_kind::around_guard(failed, &head.class, next);
+                                    count_pending.fold(head, kind, call_failed, guard);
+                                }
+                                // The refused follow-up never ran, so it says nothing about the
+                                // pair: the head goes back to waiting, for the next call to answer.
+                                None => count_pending.heads.push(head),
+                            }
+                        }
+                    }
+                    // The old heads are folded by now, so only here may this call take its place.
+                    if let Some(armed) = armed.take() {
+                        count_pending.heads.push(armed);
+                    }
                 }
                 // #960: fold this reply into the streak. A reply where ANY call ran resets it — the
                 // fence let something through, so the helper is still making progress and ending it
@@ -12033,6 +12204,11 @@ impl Agent {
                 (Some(trip), TurnOutcome::EndTurn) => TurnOutcome::ChildBound(trip.bound()),
                 (_, outcome) => outcome,
             };
+            // #957 D: only a turn the MODEL ended justifies a `stop` row for a failure nothing
+            // answered. `ChildBound` is an `EndTurn` the bound re-labelled, so it is a model end
+            // too; a cancel, an endpoint fault and a spent budget are not.
+            count_pending.ended =
+                matches!(outcome, TurnOutcome::EndTurn | TurnOutcome::ChildBound(_));
             // #711 S4's bound (#3): the interrupt may never interrupt or suppress the final answer.
             // This is the one place that can SEE the answer — an `EndTurn` is text with no tool
             // call, so nothing follows the request that was just answered. An interrupt taken at
@@ -35630,6 +35806,232 @@ mod tests {
             ];
             Ok(Box::pin(futures_util::stream::iter(frames)))
         }
+    }
+
+    // --- #957 D item 1: the pair over the REAL loop -------------------------------------------
+
+    /// A task naming no file, so the completion rung does not stretch the run.
+    fn the_count_task() -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "count the pairs".into(),
+            }],
+            is_meta: false,
+            origin: Origin::Legacy,
+        }
+    }
+
+    /// Fails the call whose input says `fail`, succeeds every other one.
+    ///
+    /// Keyed on the input rather than on a call counter, so the rows below read as the sequence they
+    /// describe. `harness_authored` is set WITH the failure: without it the `&lt;tool_use_error&gt;`
+    /// prefix falls through `classify_result`'s authorship gate into `other`, and the key would be the
+    /// catch-all instead of `…/file-not-read/unknown`.
+    struct FailsWhenAsked;
+
+    #[async_trait]
+    impl ToolRunner for FailsWhenAsked {
+        async fn run(&self, _call_id: &str, _tool: &str, input: &Value) -> ToolOutput {
+            let fail = input.get("fail").and_then(Value::as_bool).unwrap_or(false);
+            ToolOutput {
+                refusal: None,
+                harness_authored: fail,
+                floor_refused: false,
+                guard_refused: false,
+                content: if fail {
+                    "<tool_use_error>File has not been read yet.</tool_use_error>".into()
+                } else {
+                    "line 1".into()
+                },
+                blocks: None,
+                transcript: None,
+                is_error: fail,
+                outcome: None,
+            }
+        }
+    }
+
+    /// One scripted round carrying one tool call.
+    fn a_call_round(id: &str, tool: &str, arguments_json: &str) -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: id.into(),
+                name: Some(tool.into()),
+                arguments_json: arguments_json.into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    /// A window over a REAL store with every arm off: the count needs only that a window is attached,
+    /// and a quiet window keeps a consult out of what these rows assert.
+    fn a_count_window(
+        store: &Arc<crate::reasoning::LessonFileStore>,
+    ) -> crate::reasoning::ReasoningWindow {
+        let seam: Arc<dyn Provider> = Arc::new(StubProvider::new(Quirks::VANILLA));
+        let concrete: Arc<crate::reasoning::LessonFileStore> = Arc::clone(store);
+        let storage: Arc<dyn crate::reasoning::LessonStorage> = concrete;
+        crate::reasoning::ReasoningWindow::new(
+            seam,
+            "window-model",
+            Box::new(crate::reasoning::TokenOverlap),
+            storage,
+            crate::reasoning::count_scope(),
+            crate::reasoning::ReasoningSettings {
+                gate: false,
+                parts: false,
+                fixed_rule: false,
+                situation_match: false,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The rows the loop wrote into the shared scope, as `(key, kind, blocked)`, sorted.
+    fn the_count_rows(store: &crate::reasoning::LessonFileStore) -> Vec<(String, String, bool)> {
+        use crate::reasoning::LessonStorage as _;
+        let mut rows: Vec<(String, String, bool)> = store
+            .counts(&crate::reasoning::count_scope())
+            .expect("the store answers its own rows")
+            .into_iter()
+            .map(|row| (row.key, row.kind, row.blocked > 0))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    /// An agent over the given scripts, with the two named tools and a counting window.
+    fn a_count_agent(
+        scripts: Vec<Vec<Event>>,
+        tools: Vec<&str>,
+        store: &Arc<crate::reasoning::LessonFileStore>,
+    ) -> Agent {
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for script in scripts {
+            provider = provider.with_script(script);
+        }
+        Agent::new(
+            Box::new(SharedStub::new(provider)),
+            AgentConfig {
+                model: "stub-model".into(),
+                dispatch: DispatchSettings {
+                    headless: true,
+                    ..DispatchSettings::default()
+                },
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            tools.into_iter().map(budget_tool).collect(),
+            Box::new(FailsWhenAsked),
+        )
+        .with_reasoning(Some(a_count_window(store)))
+    }
+
+    /// A fresh store under a root of this row's own.
+    fn a_count_store(tag: &str) -> (Arc<crate::reasoning::LessonFileStore>, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "jack-957-loop-{tag}-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        (
+            Arc::new(crate::reasoning::LessonFileStore::open(
+                root.join("lessons"),
+            )),
+            root,
+        )
+    }
+
+    /// **The true pair survives a follow-up that ALSO fails.**
+    ///
+    /// A fails, B (another tool) fails, C works. Folding the old head before arming the new one is
+    /// what keeps this right: armed first, the follow-up became the answer to ITSELF, so the row read
+    /// `B/retry/blocked` — evidence against repeating a call that was never repeated — and A's own
+    /// pair was lost. Two rows are owed: A answered by B (`change-approach`, blocked) and B answered
+    /// by C (`change-approach`, worked). No `retry` row, because B's next call was never B.
+    ///
+    /// **What makes this red:** move the `armed.take()` push above the `for head in answered` fold.
+    #[tokio::test]
+    async fn a_failing_follow_up_is_answered_by_its_own_successor_and_not_by_itself() {
+        let (store, root) = a_count_store("pair");
+        let agent = a_count_agent(
+            vec![
+                a_call_round("c1", "Read", r#"{"path":"a","fail":true}"#),
+                a_call_round("c2", "Bash", r#"{"fail":true}"#),
+                a_call_round("c3", "Read", r#"{"path":"c"}"#),
+                the_done_claim(),
+            ],
+            vec!["Read", "Bash"],
+            &store,
+        );
+
+        agent.run(vec![the_count_task()]).await.unwrap();
+
+        assert_eq!(
+            the_count_rows(&store),
+            vec![
+                (
+                    "bash/file-not-read/unknown".to_string(),
+                    "change-approach".to_string(),
+                    false
+                ),
+                (
+                    "read/file-not-read/unknown".to_string(),
+                    "change-approach".to_string(),
+                    true
+                ),
+            ],
+            "A is answered by B (blocked) and B by C (worked); a `retry` row here means the fold \
+             took the follow-up as the answer to itself"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **The verbatim repeat is a real `retry` and the narrowed call after it is `narrow`; neither is
+    /// lost and neither masquerades as the other.**
+    ///
+    /// **What makes this red:** the same reorder as the row above — with the follow-up armed first,
+    /// the second A folds as a `retry` under its OWN key with `blocked` false, and the true retry row
+    /// (`blocked` true) is never written.
+    #[tokio::test]
+    async fn an_identical_call_after_a_failure_counts_as_retry_and_the_next_as_narrow() {
+        let (store, root) = a_count_store("retry");
+        let agent = a_count_agent(
+            vec![
+                a_call_round("c1", "Read", r#"{"path":"a","fail":true}"#),
+                a_call_round("c2", "Read", r#"{"path":"a","fail":true}"#),
+                a_call_round("c3", "Read", r#"{"path":"b"}"#),
+                the_done_claim(),
+            ],
+            vec!["Read"],
+            &store,
+        );
+
+        agent.run(vec![the_count_task()]).await.unwrap();
+
+        assert_eq!(
+            the_count_rows(&store),
+            vec![
+                (
+                    "read/file-not-read/unknown".to_string(),
+                    "narrow".to_string(),
+                    false
+                ),
+                (
+                    "read/file-not-read/unknown".to_string(),
+                    "retry".to_string(),
+                    true
+                ),
+            ],
+            "the verbatim repeat is `retry` and it failed; the narrowed call after it is `narrow` \
+             and it worked"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A window on the RECOVERY domain over a store holding one live `retry` lesson, so a call the
