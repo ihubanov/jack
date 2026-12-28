@@ -123,7 +123,9 @@ linux-sandbox = ["jack-sandbox/linux-sandbox"]
 # `sync` is here for `watches_record.rs`'s serialising gate: it is a tokio mutex because the rows
 # hold it across awaits, and a std `MutexGuard` held across one is not `Send` (clippy's
 # `await_holding_lock`). Not offered by `rt-multi-thread`, so it must be named.
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync"] }
+# `time` is here for the #1038 rows: they wrap a call in `tokio::time::timeout` because on the
+# unfixed tree those rows do not FAIL, they HANG, so a row needs its own clock.
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 # #298: `tests/watches_record.rs` asserts the `SessionEnd` payload really carries the records the
 # store just produced, and the payload builders live in `jack-hooks`. DEV-only, so the shipped
 # graph is unchanged; `jack-hooks` depends on serde/serde_json alone and cannot cycle back here.
