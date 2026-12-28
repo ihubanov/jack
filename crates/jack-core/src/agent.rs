@@ -25096,6 +25096,7 @@ mod tests {
                 "verify::unverified_reason",
                 crate::verify::unverified_reason(&[crate::verify::Unverified::NoEvidence {
                     text: "the port is listening".to_string(),
+                    missing: None,
                 }]),
             ),
         ];

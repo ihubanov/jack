@@ -1349,6 +1349,10 @@ pub fn is_refusal_tag(failure_tag: &str) -> bool {
                 // classified `other`, so this gate missed them and a `sleep`-shaped command they
                 // stopped was converted into a watcher that re-ran the refused text.
                 | crate::tool_failure::TAG_GUARD_REFUSED
+                // #997 (C): a poll or a watch-stop that found nothing. An `Error` to the model, but
+                // no error of the work, so axis A must not block on it and the run is not made to
+                // "resolve" a watch that had simply already ended.
+                | crate::tool_failure::TAG_QUIET
         )
 }
 
