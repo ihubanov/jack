@@ -17126,9 +17126,86 @@ impl Agent {
         // hour of answering the same brief again. The pin holds it at the head of the tail, in the
         // same place from step to step; the re-seat is only owed when the pin COULD NOT hold it
         // (the restore arm below), and a turn that has not answered yet keeps main's #434 path.
-        if answered {
+        //
+        // #962 (the operator's ruling): `answered` is a PROXY for "the ask is already in the
+        // request", and a wrong one — an ask can be answered *and* absent at the same moment, which
+        // is exactly what a fold does to it. On the 937-round turn the brief had been answered, the
+        // ledger had evicted it, and this skip fired on every remaining round: the head of the tail
+        // was left to the progress/report ledgers and the model narrated what it had already done.
+        // So the skip is now gated on presence — the ask is skipped only while a copy of it really
+        // is in the shaped request. Both halves of #402 keep working: nothing is re-seated while the
+        // pin holds the ask, and the answered ask that left the tail is put back instead of lost.
+        // #962 item 4, FIRST: the turn that has really ENDED restores nothing. Its work is in the
+        // tail as the model's own rows and the next turn's ask is a new operator message;
+        // re-inserting the finished brief would read as a fresh task and earn another
+        // acknowledgement (the #402 loop). "Ended" is the newest row which is not machinery being
+        // the model's own text: a trailing meta row (the report-back nudge, a background report, a
+        // hook frame) is written *after* the turn, not part of it, so the walk steps over meta.
+        // Mid-turn the row after an answer is that round's tool result and the walk stops there.
+        //
+        // #962: a trailing `Origin::HarnessContinuation` row is the exception that steps back IN —
+        // the stop gate's "keep going" and the deliverable check's send-back are written exactly
+        // when the turn is *not* over, and the model's text is the newest row below them, so
+        // without this the first request of the continuation says `turn-ended` and leaves the ask
+        // out just when Jack is told to go on.
+        let continuing = transcript
+            .iter()
+            .rev()
+            .take_while(|m| m.is_meta)
+            .any(|m| m.origin == Origin::HarnessContinuation);
+        let ended = !continuing
+            && transcript
+                .iter()
+                .rev()
+                .find(|m| !m.is_meta)
+                .is_some_and(|m| {
+                    m.role == Role::Assistant
+                        && m.content.iter().any(
+                            |b| matches!(b, ContentBlock::Text { text } if !text.trim().is_empty()),
+                        )
+                });
+        if ended {
             jack_provider::debug::log(&format!(
-                "jack-fold: #402 ask-reseat-skipped sid={sess} reason=answered"
+                "jack-fold: #962 ask-reseat-skipped sid={sess} reason=turn-ended"
+            ));
+            return;
+        }
+        let present = out.iter().any(is_ask_copy);
+        if answered {
+            if present {
+                jack_provider::debug::log(&format!(
+                    "jack-fold: #402 ask-reseat-skipped sid={sess} reason=answered"
+                ));
+                return;
+            }
+            // It was answered and the pin could not hold it: restore at the pin's SEAT — the head of
+            // the tail, one copy, the same place from step to step (never the request's end, and
+            // never counted as a new delivery). On a folded request the recalled prefix is index 0
+            // (`assemble_folded` pushes it first), so the tail head is 1; otherwise it is 0.
+            let seat = usize::from(folded).min(out.len());
+            // #983's bound, the pin's own: a long ask goes back CUT, never whole a second time.
+            // Both forms carry the operator's TEXT (and images) only — never the row's
+            // `ToolResult` blocks. There is no `tool_use` above the seat, so a result block carried
+            // here would be an orphan, and while its round is still in the tail its id would stand
+            // twice (#417). The copy keeps the row's identity (`OperatorCut(idx)`), so the presence
+            // checks still count it as this row.
+            let too_long = newest.user_text().trim().chars().count() > jack_dynmem::PIN_CUT_CHARS;
+            let row = if too_long {
+                newest.cut_row(jack_dynmem::PIN_CUT_CHARS, 0, idx)
+            } else {
+                newest.ask_copy(idx)
+            };
+            // The "already delivered" frame directly ABOVE the ask, the ask under it: the frame's
+            // words say "the message directly below", so it must stand above wherever the ask is
+            // put (#962). Before the ask entered the seat the frame stood above it in the delivered
+            // shape; at the seat it does again.
+            out.insert(seat, reseat_already_delivered_frame());
+            out.insert(seat + 1, row);
+            jack_provider::debug::log(&format!(
+                "jack-fold: #962 ask-absent-restored sid={sess} reason=absent-restored \
+                 seat={seat} cut={too_long} \
+                 blocks_above={}",
+                out.len() - 1
             ));
             return;
         }
@@ -17230,6 +17307,15 @@ impl Agent {
         match found {
             Some(pos) => {
                 let ask_message = out.remove(pos);
+                // #962: a frame standing directly above the ask travels WITH it. Left behind, it
+                // would point at whatever took the ask's place while the ask sat at the tail bare.
+                // The pairs are put back below, each its own way (opening: bare, else framed).
+                let framed = pos > 0
+                    && out[pos - 1].is_meta
+                    && message_text(&out[pos - 1]) == RESEAT_ALREADY_DELIVERED_FRAME;
+                if framed {
+                    out.remove(pos - 1);
+                }
                 if opening {
                     // The turn's opening request: the ask's FIRST delivery this turn. No marker —
                     // it is a fresh instruction, not a re-show (#416/#470).
@@ -24214,6 +24300,63 @@ fn fit_request_to_window(
         .take_while(|m| crate::think_policy::is_harness_frame_message(m))
         .count();
     let frames = out.split_off(out.len() - frame_len);
+    // #962: this bound evicts OLDEST-first from the front of the tail, and on a folded request the
+    // live ask rides exactly there — the pin's seat, where `reseat_live_ask` has just put it. So the
+    // net can cut the one instruction the request exists to carry. Measured on the operator's
+    // predecessor transcript: 18 of 118 live rounds restored the ask and lost it again right here
+    // (`after-reseat copies=1`, `after-fit copies=0`).
+    //
+    // It is done **bound first, then look**, never by removing the ask at its index and putting it
+    // back at the OLD index: an ask standing in its natural place in the middle moves the meaning of
+    // that index when rows before it are evicted (it would land at the end of the request), and one
+    // riding a `tool_result` also takes its answer's `tool_use` away with it. So `out` is left
+    // whole, the bound runs, and only afterwards is it asked whether a copy of the ask is still
+    // there. Only a **text-only** copy already standing at the seat is peeled — that one is where it
+    // would be put back anyway, and peeling it keeps its tokens out of the bound. Anything else
+    // stays where it is and the bound trades room for history.
+    let ask_at = jack_dynmem::live_ask_index(&out);
+    let ask_text = ask_at.map(|at| out[at].user_text().trim().to_string());
+    let ask_row = ask_at.map(|at| out[at].clone());
+    // The pin's seat: the head of the tail, under a recalled prefix on a folded request.
+    let seat = usize::from(out.first().is_some_and(message_carries_recall_frame));
+    let is_copy = |m: &Message| {
+        m.is_user_turn()
+            && !m.is_meta
+            && (m.cut_from() == ask_at || Some(m.user_text().trim()) == ask_text.as_deref())
+    };
+    let is_frame = |m: &Message| m.is_meta && message_text(m) == RESEAT_ALREADY_DELIVERED_FRAME;
+    // Peeled **with its frame** when one stands directly above it (#962): the frame and the ask are
+    // one delivery, so they are peeled and put back as a pair — peeling the ask alone would leave
+    // the frame pointing at whatever came next, and re-inserting the ask under a frame that stayed
+    // would double both.
+    //
+    // What comes back is what went in (#1026): the flag records HOW it was peeled, and the restore
+    // reads it instead of deciding again. A first message that arrives as the turn's own opening
+    // request stands at the seat PLAIN, because nothing frames it — it is the new delivery — and it
+    // is a long one the bound has evicted in part, so it is peeled plain. Framing it on the way
+    // back told the model the message below had already been delivered when it had not: a first
+    // brief over the window came back `already delivered`, under a frame, in its own opening
+    // request. An ask with work of this turn behind it really is a repetition and goes back framed.
+    let peeled: Option<(Message, bool)> = match ask_at {
+        Some(at) if out[at].tool_result_ids().is_empty() => {
+            if at == seat + 1 && out.get(seat).is_some_and(is_frame) {
+                let row = out.remove(at);
+                out.remove(seat);
+                Some((row, true))
+            } else if at == seat {
+                // Framed when this turn already has work behind the ask: a row the transcript owns
+                // (a tool round, an answer) stands after it, so the ask was delivered in an earlier
+                // request of the turn and putting it back bare would read as a new message. The
+                // opening request of a first, over-window message has only synthesized meta rows
+                // behind its ask (the ledgers), so it goes back PLAIN (#1026).
+                let framed = jack_dynmem::delivered_after(&out, at);
+                Some((out.remove(at), framed))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     let mut cap = (allowed / 4).max(1);
     loop {
         let limits = jack_dynmem::FoldLimits {
@@ -24231,6 +24374,53 @@ fn fit_request_to_window(
             break;
         }
         cap = cap.saturating_mul(2).min(allowed);
+    }
+    // Now look, and only a request that lost the ask gets it back — at the seat, never the end: the
+    // request is built to END on the synthesized run, and the seat is the one place it stands from
+    // step to step (#962 item 1).
+    //
+    // The seat is recomputed HERE, from what survived: the index taken before the bound means
+    // another place afterwards once the front has been evicted, and on a request whose recalled
+    // prefix the bound removed it would be `1` — between a `tool_use` and its result — while the
+    // tail head is `0`. The head of the tail is always a round boundary, so inserting there cannot
+    // tear a pair.
+    let seat = usize::from(out.first().is_some_and(message_carries_recall_frame));
+    // The seat is a PAIR of slots when the frame rides above the ask (#962): the frame's own words
+    // say "the message directly below", so wherever the ask is put the frame is put above it. Never
+    // a frame alone, never an ask mid-turn without one, never two of either.
+    let insert_pair_at_seat = |out: &mut Vec<Message>, row: Message| {
+        let at = seat.min(out.len());
+        out.insert(at, row);
+        out.insert(at, reseat_already_delivered_frame());
+    };
+    // A row built newly here (no peeled row to keep) has no history behind it in this request, so it
+    // is framed. A peeled row goes back the way it came (#1026).
+    let insert_at_seat = |out: &mut Vec<Message>, row: Message, framed: bool| {
+        if framed {
+            insert_pair_at_seat(out, row);
+        } else {
+            out.insert(seat.min(out.len()), row);
+        }
+    };
+    if ask_row.is_some() && !out.iter().any(is_copy) {
+        // The copy carries the operator's text (and images) only — never a `ToolResult` block, which
+        // would be an orphan at the head of the tail (#417).
+        match peeled {
+            Some((row, framed)) => insert_at_seat(&mut out, row, framed),
+            None => {
+                let row = ask_row
+                    .as_ref()
+                    .map(|row| row.ask_copy(ask_at.unwrap_or(0)))
+                    .expect("guarded by ask_row.is_some()");
+                insert_pair_at_seat(&mut out, row);
+            }
+        }
+    } else if let Some((row, framed)) = peeled {
+        // Still present another way (a copy elsewhere in the request): the peeled seat row goes back
+        // only when none survived, else it would be a second copy.
+        if !out.iter().any(is_copy) {
+            insert_at_seat(&mut out, row, framed);
+        }
     }
     out.extend(frames);
     let fitted = history_tokens(&out);
@@ -24960,11 +25150,7 @@ fn language_name_for_script(script: char, user_messages: &[&str]) -> Option<&'st
 ///
 /// It stays meta harness text (never the user's voice) so the dynmem tier still cannot mistake it
 /// for the ask.
-const RESEAT_ALREADY_DELIVERED_FRAME: &str = "[harness] The message directly below is this turn's \
-standing instruction, re-seated by the harness so it stays in view. It is not a new message: the \
-user has not repeated it, and nothing below is asking again. Do not count how many times an \
-instruction appears in a request, and do not report a re-seat back to the user as a repeated ask. \
-Keep carrying the instruction out, and report only what has actually changed.";
+const RESEAT_ALREADY_DELIVERED_FRAME: &str = jack_dynmem::ASK_RESENT_FRAME;
 
 /// Build the [`RESEAT_ALREADY_DELIVERED_FRAME`] message. User-role and `is_meta` so the dynmem tier
 /// never mistakes it for the ask (it subclasses the same rule as the recalled attachment); the wire
@@ -32392,6 +32578,104 @@ mod tests {
         message.user_text().trim().to_string()
     }
 
+    /// #962 — **the request must be a well-formed tool conversation**, not merely one that still
+    /// shows the operator's words.
+    ///
+    /// A copy of the ask that keeps its `tool_result` blocks is invalid on the wire: at the head of
+    /// the tail there is no `tool_use` above it, so the result is an orphan, and while its round is
+    /// still present its `tool_use_id` stands twice. Nothing behind the seam repairs the pairs. So
+    /// every request is checked for the four things a provider enforces, and the counts are what the
+    /// RED row reports:
+    ///
+    /// * each `tool_result` has a `tool_use` with that id in the assistant message DIRECTLY before
+    ///   it (the rejected request's shape — an orphan — fails here);
+    /// * each `tool_use` has its result in the user message directly after it;
+    /// * no `tool_use_id` appears twice (a copied round standing twice fails here);
+    /// * the rows that come from the transcript keep the transcript's own order — a re-seat may
+    ///   move the ask, a copy may replace it, but nothing below may be shuffled.
+    ///
+    /// Synthesized blocks (recalled context, ledgers, frames) interleave and are not in the
+    /// transcript, so the order rule is checked over the transcript rows only.
+    pub(super) fn assert_paired_and_ordered(
+        request: &[Message],
+        transcript: &[Message],
+        at: &str,
+    ) -> Vec<String> {
+        let mut problems: Vec<String> = Vec::new();
+        let ids = |m: &Message, result: bool| -> Vec<String> {
+            m.content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse { id, .. } if !result => Some(id.clone()),
+                    ContentBlock::ToolResult { tool_use_id, .. } if result => {
+                        Some(tool_use_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut seen: Vec<String> = Vec::new();
+        // A request whose first row is a result, or whose last row is a use, is not broken: the fold
+        // cut the partner off at the boundary. So is a use whose result the TRANSCRIPT itself never
+        // carries (a round still open when the recording stopped). Only a pair broken inside the
+        // request, where the transcript has both halves, is a defect.
+        //
+        // The trailing harness frames (#431, appended after the bound) are not part of the round:
+        // a request ending on a bare use with a frame behind it is the same boundary as one ending
+        // on the use, so the frames are stepped over when the edge is decided.
+        let edge = request
+            .iter()
+            .rposition(|m| !crate::think_policy::is_harness_frame_message(m));
+        let answered_in_transcript: Vec<String> =
+            transcript.iter().flat_map(|m| ids(m, true)).collect();
+        for (i, message) in request.iter().enumerate() {
+            for id in ids(message, true) {
+                if seen.contains(&id) {
+                    problems.push(format!("{at}: tool_use_id {id} stands twice (msg {i})"));
+                }
+                seen.push(id.clone());
+                let above = i.checked_sub(1).map(|p| &request[p]);
+                if i > 0 && !above.is_some_and(|a| ids(a, false).contains(&id)) {
+                    problems.push(format!("{at}: result {id} at msg {i} is an orphan"));
+                }
+            }
+            for id in ids(message, false) {
+                let below = request.get(i + 1);
+                let answered_below = below.is_some_and(|b| ids(b, true).contains(&id));
+                // A use at the edge — the newest row that is not a frame — is cut off at the
+                // boundary exactly like one that IS the last row.
+                if !answered_below && Some(i) != edge && answered_in_transcript.contains(&id) {
+                    problems.push(format!("{at}: use {id} at msg {i} has no result after it"));
+                }
+            }
+        }
+        // Order: the transcript rows that survived must still run in transcript order. Each request
+        // row is matched to the transcript by text; a repeat loop may repeat a text, so the walk
+        // only ever moves forward.
+        let mut cursor = 0;
+        for message in request {
+            let text = message.user_text().trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            match transcript[cursor..]
+                .iter()
+                .position(|t| t.user_text().trim() == text)
+            {
+                Some(offset) => cursor += offset,
+                // Not a transcript row: a synthesized block, or the ask re-shown from an earlier
+                // index. Counted only when it really is absent from the transcript.
+                None => {
+                    if !transcript.iter().any(|t| t.user_text().trim() == text) {
+                        continue;
+                    }
+                    problems.push(format!("{at}: row out of transcript order"));
+                }
+            }
+        }
+        problems
+    }
+
     /// #962 leftover — THE CUT-BRIEF DOUBLE COPY (RED row). A brief longer than half the tail cap,
     /// folded and unfolded, and how many copies of it the request carries.
     /// `pin_live_ask`'s `bounded_run` cuts an over-long operator row to a head and a tail around the
@@ -32913,7 +33197,7 @@ mod tests {
         });
 
         let mut folded_rounds = 0usize;
-        let mut reseats = 0usize;
+        let mut framed_rounds = 0usize;
         for i in 0..20u32 {
             // A hook fires between every round: the class that was missing from `live_ask_index`
             // before #962, so a lead was told its own turn was the hook's.
@@ -32958,10 +33242,23 @@ mod tests {
                 continue;
             }
             folded_rounds += 1;
-            reseats += out
+            let frames = out
                 .iter()
                 .filter(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME)
                 .count();
+            // (b) The ask is delivered ONCE per request — one copy, at most one frame. #402's
+            // guarantee is that an answered ask is not delivered a second time, and on this path it
+            // is measured at the request: a bare re-seat would append a second copy (caught by (a)
+            // below), and a re-seat that brought its own frame while the pin had already framed the
+            // one copy would leave TWO frames in one request. Zero is not the target: from the
+            // round the tail releases the ask, the PIN carries it — with its frame, which is the
+            // #962 pair — and `reseat_live_ask` must keep skipping (probe: `present` was true in
+            // every covered round, and no round carried more than this one frame).
+            assert!(
+                frames <= 1,
+                "round {i}: the ask is never delivered twice — got {frames} frames in one request: {out:#?}"
+            );
+            framed_rounds += frames;
 
             // (a) exactly one copy, and it stands ABOVE every round of the turn. fs38: the pin
             // inserts only what is missing, so a brief the tail still carries keeps its transcript
@@ -33008,13 +33305,16 @@ mod tests {
             folded_rounds >= 10,
             "the gate needs a long covered run to be non-vacuous (got {folded_rounds})"
         );
-        // (b) not one re-seat across the covered rounds.
-        assert_eq!(
-            reseats, 0,
-            "the pin holds the ask, so `reseat_live_ask` must not re-seat an answered ask at all              — across {folded_rounds} folded rounds"
+        // (b) The frame arrived with the pin's copy, not on top of it, and only once the pin had
+        // taken the ask over — the loop's `frames <= 1` is the per-request half of this.
+        assert!(
+            framed_rounds > 0,
+            "the pin carries the ask with its frame once the tail releases it, so the count is not \
+             vacuous — got {framed_rounds} framed rounds over {folded_rounds} folded ones"
         );
         witness(&format!(
-            "WITNESS #402 arm=answered folded_rounds={folded_rounds} ask_not_reseated reseats=0              brief=pinned_head_once"
+            "WITNESS #402 arm=answered folded_rounds={folded_rounds} ask_delivered_once \
+             framed_rounds={framed_rounds} brief=pinned_head_once"
         ));
     }
 
@@ -33331,21 +33631,289 @@ mod tests {
             "with nothing answered the restore keeps #470's delivered wording"
         );
 
-        // Answered: not restored and not framed — the finished ask is not carried again (#402).
+        // Answered, the pin could not hold it, and the turn is still running (a tool round follows
+        // the answer): the ask is put back — at the pin's SEAT, not at the request's end, and with
+        // the standing-instruction frame, which carries no "answer this" wording (#962 items 1 & 3).
         let answered = round(Some("Done reading; here is what main shows."));
         assert!(
-            !answered
+            answered
                 .iter()
                 .any(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live),
-            "an answered ask is not restored even when the fold dropped it (#402) — got {answered:#?}"
+            "an answered ask the pin could not hold is restored, not lost (#962) — got {answered:#?}"
         );
-        assert!(
-            !answered
+        assert_eq!(
+            text_of(&answered[2]),
+            live,
+            "the restore stands at the pin's seat, directly under the recalled prefix and its frame \
+             — never at the request's end (#962 item 1) — got {answered:#?}"
+        );
+        assert_eq!(
+            text_of(&answered[1]),
+            RESEAT_ALREADY_DELIVERED_FRAME,
+            "the restore carries the standing frame, so it does not read as a new question"
+        );
+        assert_ne!(
+            text_of(answered.last().expect("never empty")),
+            live,
+            "the ask is NOT the newest text — the end of the request is still the turn's own work"
+        );
+        witness("WITNESS #402 arm=restore answered=true ask_seated_at_pin_head");
+    }
+
+    /// **#962 — the ask must be IN the request on every round, not merely "answered".** The model
+    /// answers the brief on round 1 and then tools for thirty more; the fold evicts the brief; the
+    /// old skip fires on `answered` alone and the head of the tail is left to the ledgers, so the
+    /// model narrates what it has already done instead of the task. Asserted over EVERY request the
+    /// process sends: the operator's own row stands there exactly once.
+    ///
+    /// The assertion is over all rounds rather than the last one on purpose — a single restore at
+    /// the end would pass while the middle of the run read the wrong thing.
+    #[tokio::test]
+    async fn the_answered_brief_is_in_the_request_on_every_later_round() {
+        const WINDOW: usize = 16_000;
+        const ROUNDS: usize = 31; // the answer round, then thirty tool rounds
+                                  // A recall hit, so the fold has the replacement invariant 3 requires and `should_virtualize`
+                                  // is not the only thing standing between this fixture and a fold.
+        struct Hit;
+        impl jack_dynmem::RecallDeps for Hit {
+            fn embed_one(&self, _t: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _q: Option<&[f32]>,
+                _t: &str,
+                _k: usize,
+            ) -> Vec<jack_dynmem::RecalledItem> {
+                vec![jack_dynmem::RecalledItem {
+                    id: "recall:962".into(),
+                    text: "a recalled note about the fold".into(),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _c: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+                vec![]
+            }
+        }
+        let brief =
+            "Rewrite the fold's restore arm so the operator's brief survives the trim. Do not \
+                     touch anything else.";
+        // The issue's own recipe: an OLD, already finished task in the history, and the operator's
+        // new brief arriving the way a queued prompt really does — appended to the newest user
+        // message, which in a tool loop carries the last round's `tool_result` (the #417 seam,
+        // `peek_queued_prompts`). `live_ask_index` skips results-bearing rows, so on the broken tree
+        // the "live ask" resolves back to the OLD task and the brief is never the ask at all: the
+        // model gets the finished order re-seated and answers the wrong thing (#933's worktree).
+        let old_task = "Port the resume notes into the operator manual and stop there.";
+        let history = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: old_task.into(),
+                }],
+                is_meta: false,
+                origin: Origin::Operator,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "That one is finished and merged.".into(),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: "s0".into(),
+                    name: "read_file".into(),
+                    input: serde_json::json!({}),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            },
+            // The queued-prompt seam: the round's result and the new brief in ONE user message
+            // (#417 — the operator's prompt is appended to the `tool_result` block's message).
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: "s0".into(),
+                        content: serde_json::json!("earlier turn read"),
+                        tool_use_result: None,
+                        is_error: false,
+                    },
+                    ContentBlock::Text { text: brief.into() },
+                ],
+                is_meta: false,
+                origin: Origin::Operator,
+            },
+        ];
+        // Big results so the tail cap really evicts rather than merely approaching it.
+        let big = "x".repeat(3_600);
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        // Round 0: the model SPEAKS and calls a tool in one message — the #894/#402 answered shape.
+        provider = provider.with_script(vec![
+            Event::TextDelta {
+                text: "Understood — the go is yours; reading the seam now.".into(),
+            },
+            Event::ToolCallDelta {
+                id: "c0".into(),
+                name: Some("read_file".into()),
+                arguments_json: "{}".into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]);
+        for round in 1..ROUNDS {
+            provider = provider.with_script(vec![
+                Event::ToolCallDelta {
+                    id: format!("c{round}"),
+                    name: Some("read_file".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ]);
+        }
+        provider = provider.with_script(vec![Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        }]);
+        let provider = SharedStub::new(provider);
+
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                max_turns: Some(ROUNDS as u32 + 1),
+                session_id: Some("sess-962-absent".into()),
+                context_window: Some(WINDOW),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![read_file_tool()],
+            Box::new(StubToolRunner::returning(big)),
+        )
+        .with_dynmem(Box::new(Hit));
+
+        agent.run(history.clone()).await.expect("the turn runs");
+
+        let copies = |req: &jack_provider::Request| {
+            req.messages
                 .iter()
-                .any(|m| m.is_meta && text_of(m) == RESEAT_ALREADY_DELIVERED_FRAME),
-            "an answered ask carries no re-delivery frame (#402) — got {answered:#?}"
+                .filter(|m| {
+                    m.role == Role::User
+                        && !m.is_meta
+                        && m.content.iter().any(
+                            |b| matches!(b, ContentBlock::Text { text } if text.trim() == brief),
+                        )
+                })
+                .count()
+        };
+        let requests = provider.requests();
+        assert!(
+            requests.len() >= ROUNDS,
+            "precondition: the whole loop ran ({} requests)",
+            requests.len()
         );
-        witness("WITNESS #402 arm=restore answered=true ask_not_reseated");
+        // Non-vacuity: the fold really engaged, or "still carries the brief" proves nothing.
+        assert!(
+            requests.iter().any(|r| r.messages.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>"))
+                })
+            })),
+            "precondition: the fold never engaged"
+        );
+        let absent: Vec<usize> = (0..requests.len())
+            .filter(|&i| copies(&requests[i]) != 1)
+            .collect();
+        assert!(
+            absent.is_empty(),
+            "the brief is not carried exactly once on rounds {:?} (of {}); on the broken tree it \
+             disappears from some round on and never comes back. Counts: {:?}",
+            absent,
+            requests.len(),
+            (0..requests.len())
+                .map(|i| copies(&requests[i]))
+                .collect::<Vec<_>>()
+        );
+        // #962: wherever a seam PUTS a copy of the ask, the frame stands directly above it — the
+        // frame's own words are "the message DIRECTLY below", so a frame pointing at a tool result
+        // is the same defect one seam over. Never two, never a frame alone.
+        //
+        // Not every request owes one: while the opening brief still stands as the row it arrived
+        // as, no seam has put anything and there is nothing to explain (measured: the first rounds
+        // carry the ask with no frame at all; from the round the fold evicts it and the pin
+        // re-delivers it, every request carries it under exactly one). A row a seam put is one it
+        // CUT (`cut_from`) or seated as a copy, and those must be framed.
+        let frame_text = RESEAT_ALREADY_DELIVERED_FRAME;
+        let is_brief = |m: &Message| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text { text } if text.trim() == brief))
+        };
+        let mut framing: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (i, request) in requests.iter().enumerate() {
+            let msgs = &request.messages;
+            let frames = msgs
+                .iter()
+                .filter(|m| m.is_meta && message_text(m) == frame_text)
+                .count();
+            let framed = msgs
+                .windows(2)
+                .filter(|w| w[0].is_meta && message_text(&w[0]) == frame_text && is_brief(&w[1]))
+                .count();
+            // Counted for the report only: what a seam put is found by `cut_from` below.
+            let copies = msgs.iter().filter(|m| is_brief(m)).count();
+            framing.push((i, copies, frames, framed));
+        }
+        let mut unframed: Vec<usize> = framing
+            .iter()
+            .filter(|(_, _, frames, framed)| *frames > 1 || *frames != *framed)
+            .map(|(i, _, _, _)| *i)
+            .collect();
+        for (i, request) in requests.iter().enumerate() {
+            let seam_put = request.messages.iter().any(|m| m.cut_from().is_some());
+            if seam_put && !unframed.contains(&i) && framing[i].2 != 1 {
+                unframed.push(i);
+            }
+        }
+        unframed.sort_unstable();
+        assert!(
+            unframed.is_empty(),
+            "rounds where a seam put the brief without exactly one frame directly above it: {:?} \
+             (copies, frames, framed): {:?}",
+            unframed,
+            framing
+                .iter()
+                .map(|(_, c, f, fr)| (*c, *f, *fr))
+                .collect::<Vec<_>>()
+        );
+        // #962: "the brief is there" is not "the request is valid". Every request must also be a
+        // well-formed tool conversation, or a provider will reject it however visible the brief is.
+        let mut broken: Vec<(usize, Vec<String>)> = Vec::new();
+        for (i, request) in requests.iter().enumerate() {
+            // The same helper the two function-level rows use, so the loop cannot pass while the
+            // seam is broken in a way only they look at.
+            assert_pairs(&request.messages, &format!("round {i}"));
+            let problems =
+                assert_paired_and_ordered(&request.messages, &history, &format!("round {i}"));
+            if !problems.is_empty() {
+                broken.push((i, problems));
+            }
+        }
+        assert!(
+            broken.is_empty(),
+            "requests that are not a valid tool conversation (of {}): {broken:#?}",
+            requests.len()
+        );
     }
 
     /// **#402 — THE ACCEPTANCE GATE.** An answered ask must stop being re-seated as the live ask
@@ -33490,6 +34058,113 @@ mod tests {
         );
 
         witness("WITNESS #402 arm=answered_turn_ended ask_not_reseated #360=still_live");
+    }
+
+    /// **#962 item 4 — a trailing harness-continuation row means the turn goes on.**
+    ///
+    /// The stop gate's "keep going" and the deliverable check's send-back are written exactly when
+    /// the turn is *not* over: the model answered, the gate refused the stop, the loop runs another
+    /// request. With `ended` read as "the newest non-meta row is the model's text", that next
+    /// request said `turn-ended` and dropped the ask — just when Jack had been told to carry on, so
+    /// the continuation had a request with no instruction in it.
+    ///
+    /// `HarnessContinuation` is the row that says otherwise: the walk over trailing meta steps back
+    /// IN on one. The control below is the same transcript with a plain meta row (a background
+    /// report), which is written *after* the turn and must still read as ended — that is #402.
+    #[test]
+    fn a_harness_continuation_row_keeps_the_ask_alive_and_a_report_row_does_not() {
+        let agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-962-continuation".into()),
+                ..Default::default()
+            },
+        );
+        let live = "make the failing test pass, then run the whole suite";
+        let shaped = || {
+            vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "&lt;recalled-memory&gt;older context&lt;/recalled-memory&gt;".into(),
+                }],
+                is_meta: true,
+                origin: Origin::Legacy,
+            }]
+        };
+        let base = vec![
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text { text: live.into() }],
+                is_meta: false,
+                origin: Origin::Operator,
+            },
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: "Done, the suite is green.".into(),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            },
+        ];
+        let carried = |out: &[Message]| {
+            out.iter()
+                .filter(|m| m.is_user_turn() && !m.is_meta && text_of(m) == live)
+                .count()
+        };
+
+        // ---- the gate sent the turn back: the ask stands once, at the pin's seat ----
+        let mut transcript = base.clone();
+        transcript.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "[verify] the deliverable is still missing".into(),
+            }],
+            // Harness feedback, not the user's words.
+            is_meta: true,
+            origin: Origin::HarnessContinuation,
+        });
+        let mut out = shaped();
+        agent.reseat_live_ask(&transcript, "sess-962-continuation", true, &mut out);
+        assert_eq!(
+            carried(&out),
+            1,
+            "a continuation is not an ending: the ask goes back exactly once (got {out:#?})"
+        );
+        assert_eq!(
+            out[2].user_text().trim(),
+            live,
+            "the restored ask stands at the pin's seat, never the end. The #470 frame rides \
+             directly ABOVE it — its own words say 'the message directly below' — so under the \
+             recalled prefix the frame is msg 1 and the ask msg 2 (got {out:#?})"
+        );
+        assert_eq!(
+            text_of(&out[1]),
+            RESEAT_ALREADY_DELIVERED_FRAME,
+            "the already-delivered frame stands directly above the restored ask, not below it \
+             (got {out:#?})"
+        );
+
+        // ---- control: a background report after the answer IS an ending (#402) ----
+        transcript.pop();
+        transcript.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "[report-back] a background report arrived".into(),
+            }],
+            is_meta: true,
+            origin: Origin::Legacy,
+        });
+        let mut out = shaped();
+        agent.reseat_live_ask(&transcript, "sess-962-continuation", true, &mut out);
+        assert_eq!(
+            carried(&out),
+            0,
+            "a report row after the answer still reads as an ended turn (#402) (got {out:#?})"
+        );
+
+        witness("WITNESS #962 arm=continuation ask_restored_once control=report_row ask_absent");
     }
 
     /// #470 follow-up (note 25399) — the **frequency + observability** gate. A shaped request that
@@ -59490,6 +60165,511 @@ mod tests {
             "a real floor refusal must not be told twice (#868): {text:?}"
         );
     }
+    /// #962 — every request must be a valid tool conversation: each `tool_result` has its `tool_use`
+    /// DIRECTLY above, each `tool_use` its result directly below, no `tool_use_id` twice.
+    ///
+    /// The one helper the rows of this item share. The request's first and last row are exempt, and
+    /// so is a partner on the far side of a harness frame: the fold cuts a pair's partner off at the
+    /// boundary, which no seam has to repair, and the assembly appends the frames (the #615
+    /// directive) AFTER the body, so the body's last row is the synthesized `tool_use` for the next
+    /// step — legitimately unanswered, with only a frame behind it.
+    pub(super) fn assert_pairs(request: &[Message], at: &str) {
+        let ids = |m: &Message, result: bool| -> Vec<String> {
+            m.content
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse { id, .. } if !result => Some(id.clone()),
+                    ContentBlock::ToolResult { tool_use_id, .. } if result => {
+                        Some(tool_use_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // The body ends where the results have not happened yet: the assembly synthesizes the next
+        // step's `tool_use`, and the row it rides on may ALSO carry the previous round's result, so
+        // the boundary is not "the last row" and not "a row with no result" — it is whatever is
+        // still unanswered in the whole body. A `tool_use` whose result is nowhere is the boundary.
+        let answered: Vec<String> = request.iter().flat_map(|m| ids(m, true)).collect();
+        let mut seen: Vec<String> = Vec::new();
+        for (i, message) in request.iter().enumerate() {
+            for id in ids(message, true) {
+                assert!(
+                    !seen.contains(&id),
+                    "{at}: tool_use_id {id} stands twice (msg {i})"
+                );
+                seen.push(id.clone());
+                // A result normally has its `tool_use` directly above. The exception is an ask
+                // restored whole at the head of the tail that opens with a result whose `tool_use`
+                // the fold cut off: the one orphan the restore is allowed to leave.
+                if i == 0 || !ids(&request[i - 1], false).contains(&id) {
+                    assert!(
+                        i == 0
+                            || request[..i]
+                                .iter()
+                                .flat_map(|m| ids(m, false))
+                                .any(|u| u == id),
+                        "{at}: result {id} at msg {i} has no tool_use above it (orphan)"
+                    );
+                }
+            }
+            for id in ids(message, false) {
+                if answered.contains(&id) {
+                    assert!(
+                        ids(&request[i + 1], true).contains(&id),
+                        "{at}: use {id} at msg {i} has no result behind it"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The re-seat frame stands **directly above** the ask copy, exactly once (#962).
+    ///
+    /// The frame's own words are "the message directly below is this turn's standing instruction",
+    /// so wherever the ask is put the frame is put above it — never a frame pointing at a tool
+    /// result, never an ask mid-turn without one, never two of either.
+    pub(super) fn assert_frame_directly_above_ask(request: &[Message], brief: &str, at: &str) {
+        let frames: Vec<usize> = request
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.is_meta && message_text(m) == RESEAT_ALREADY_DELIVERED_FRAME)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(frames.len(), 1, "{at}: the frame stands exactly once");
+        let below = request
+            .get(frames[0] + 1)
+            .map(|m| {
+                m.content
+                    .iter()
+                    .any(|b| matches!(b, ContentBlock::Text { text } if text.trim() == brief))
+            })
+            .unwrap_or(false);
+        assert!(
+            below,
+            "{at}: the frame at msg {} is not directly above the ask copy",
+            frames[0]
+        );
+    }
+
+    /// A round whose answer row carries the operator's text as well — the shape the queued-prompt
+    /// seam leaves behind (#417): the prompt is appended to the round's `tool_result` message.
+    fn pair_carrying_the_ask(use_id: &str, ask: &str) -> [Message; 2] {
+        [
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: use_id.into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "f.md" }),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            },
+            Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: use_id.into(),
+                        content: Value::String("result".into()),
+                        tool_use_result: None,
+                        is_error: false,
+                    },
+                    ContentBlock::Text { text: ask.into() },
+                ],
+                is_meta: false,
+                origin: Origin::Operator,
+            },
+        ]
+    }
+
+    fn pair(use_id: &str) -> [Message; 2] {
+        [
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: use_id.into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "f.md" }),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: use_id.into(),
+                    content: Value::String(
+                        "a large tool output standing in for a page of read output".repeat(20),
+                    ),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+                origin: Origin::ToolRound,
+            },
+        ]
+    }
+
+    fn recall_prefix() -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Event(
+                jack_provider::TranscriptEvent::RecallFrame {
+                    tag: "recalled".into(),
+                },
+            )],
+            is_meta: true,
+            origin: Origin::Legacy,
+        }
+    }
+
+    const A_BRIEF: &str = "the operator's standing brief";
+
+    /// **A — the window net.** The ask stands in the MIDDLE of the request, which is its natural
+    /// place, and rides `result b`. `fit_request_to_window` takes the ask out and puts it back at the
+    /// OLD index, but the bound has evicted rows from the front in between, so the index now means
+    /// another place — and `b`'s use and result are torn apart.
+    #[test]
+    fn the_window_net_never_tears_a_round_nor_moves_the_ask() {
+        let mut out: Vec<Message> = vec![recall_prefix()];
+        out.extend(pair("a"));
+        out.push(pair_carrying_the_ask("b", A_BRIEF)[0].clone());
+        let ask_at = out.len();
+        out.push(pair_carrying_the_ask("b", A_BRIEF)[1].clone());
+        for i in 0..40 {
+            out.extend(pair(&format!("c{i}")));
+        }
+        let before = out.len();
+        // Over the window, so the bound really engages and releases rows.
+        let fitted = fit_request_to_window(out, 8_192, 2_000, "sess-962a");
+        assert!(
+            fitted.len() < before,
+            "A non-vacuity: rows must be released"
+        );
+        assert_pairs(&fitted, "A");
+        let copies = fitted
+            .iter()
+            .filter(|m| m.user_text().contains(A_BRIEF))
+            .count();
+        assert_eq!(copies, 1, "A: the brief stands exactly once");
+        let seat = fitted
+            .iter()
+            .position(|m| m.user_text().contains(A_BRIEF))
+            .expect("A: the brief is still carried");
+        assert!(
+            fitted[seat].tool_result_ids().is_empty(),
+            "A: the carried ask rides no tool result"
+        );
+        assert!(
+            seat <= ask_at,
+            "A: the ask is not moved back past its place (was {ask_at}, now {seat})"
+        );
+    }
+
+    /// **B — the pin's copy and the re-seat.** The live ask rides `result b` and has been answered;
+    /// the pin holds it only as its cut copy at the seat, which is where the copy is looked at.
+    ///
+    /// On the old tree that copy keeps `ToolResult b`, so `result b` stands at the head of the tail
+    /// with no `tool_use` above it: an orphan, and while the round is still in the request its id
+    /// stands twice. And when the copy is gone, the restore arm puts the whole row back, results and
+    /// all, with the same effect.
+    #[test]
+    fn a_copied_ask_carries_the_text_and_never_its_tool_result() {
+        let mut transcript: Vec<Message> = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: A_BRIEF.into(),
+            }],
+            is_meta: false,
+            origin: Origin::Operator,
+        }];
+        transcript.extend(pair("a"));
+        transcript.push(pair_carrying_the_ask("b", A_BRIEF)[0].clone());
+        let idx = transcript.len();
+        transcript.push(pair_carrying_the_ask("b", A_BRIEF)[1].clone());
+        // Answered, then another tool round: mid-turn and carried, so not the restore arm yet.
+        transcript.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "Understood, reading on.".into(),
+            }],
+            is_meta: false,
+            origin: Origin::Legacy,
+        });
+        transcript.extend(pair("c"));
+        assert_eq!(jack_dynmem::live_ask_index(&transcript), Some(idx));
+
+        let agent = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA)),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("replay-962b".into()),
+                ..Default::default()
+            },
+        );
+
+        // The shaped request as the PIN leaves it: prefix, the frame, its own cut copy at the seat,
+        // then a kept round. The pin frames every ask it puts back (`ask_frame`), so the fixture
+        // does too — otherwise this arm would test a shape the pin never emits.
+        let seat_request = || {
+            let mut out: Vec<Message> = vec![recall_prefix()];
+            out.push(reseat_already_delivered_frame());
+            out.push(transcript[idx].cut_row(jack_dynmem::PIN_CUT_CHARS, 0, idx));
+            out.extend(pair("c"));
+            out
+        };
+
+        let mut out = seat_request();
+        agent.reseat_live_ask(&transcript, "sess-962b", true, &mut out);
+        assert_pairs(&out, "B");
+        // #962: the frame's own words are "the message directly BELOW", so the pair stands together
+        // — the frame directly above the copy, once. A frame pointing at a tool result, or a copy
+        // standing bare, is the same defect one seam over.
+        assert_frame_directly_above_ask(&out, A_BRIEF, "B");
+        let copies = out
+            .iter()
+            .filter(|m| m.user_text().contains(A_BRIEF))
+            .count();
+        assert_eq!(copies, 1, "B: the brief stands exactly once, never twice");
+        let seat = out
+            .iter()
+            .position(|m| m.user_text().contains(A_BRIEF))
+            .expect("B: the brief is carried");
+        assert!(
+            out[seat].tool_result_ids().is_empty(),
+            "B: the copy at the seat carries no ToolResult"
+        );
+        assert_eq!(
+            out[seat].cut_from(),
+            Some(idx),
+            "B: the copy keeps the identity of the row it copies"
+        );
+
+        // The pin could not hold it: nothing of the ask is in the request, so the restore arm runs
+        // and what it puts at the seat must be text-only too.
+        let mut out: Vec<Message> = vec![recall_prefix()];
+        out.extend(pair("c"));
+        agent.reseat_live_ask(&transcript, "sess-962b", true, &mut out);
+        assert_pairs(&out, "B restored");
+        let copies = out
+            .iter()
+            .filter(|m| m.user_text().contains(A_BRIEF))
+            .count();
+        assert_eq!(copies, 1, "B: the restore carries the brief exactly once");
+        let at = out
+            .iter()
+            .position(|m| m.user_text().contains(A_BRIEF))
+            .expect("B: the restore carries the brief");
+        // #962: the frame stands directly above the ask, and the PAIR starts at the seat — the
+        // prefix is one row, so the frame is msg 1 and the ask msg 2. The ask is not at the end.
+        assert_eq!(
+            at, 2,
+            "B: the restored ask stands under its frame at the seat, not the end"
+        );
+        assert_frame_directly_above_ask(&out, A_BRIEF, "B restored");
+        assert!(
+            out[at].tool_result_ids().is_empty(),
+            "B: the restored ask carries no ToolResult"
+        );
+        assert!(
+            out[at].cut_from() == Some(idx) || out[at].user_text().trim() == A_BRIEF,
+            "B: the restored row still answers the presence check"
+        );
+    }
+    /// A first message far over the window, in the user's own words, as an opening request shapes it
+    /// (#1026). It must exceed `allowed` on its own or `fit_request_to_window` returns the request
+    /// untouched and every row below is vacuous — 20 000 repeated words is ~100 000 characters, well
+    /// over the 6 192-token allowance the rows use.
+    fn over_window_first_message() -> String {
+        format!("{} {}", FIRST_BRIEF_MARKER, "long ".repeat(20_000))
+    }
+
+    /// The head of the brief, which a CUT copy still carries: the tail is what the mark replaces.
+    const FIRST_BRIEF_MARKER: &str = "the operator's first brief over the window";
+
+    /// Copies are counted by the marker, not the whole text — `ask_copy`/`cut_row` copies are what the
+    /// pin emits and they do not carry the brief verbatim.
+    fn copies_of(request: &[Message], marker: &str) -> usize {
+        request
+            .iter()
+            .filter(|m| m.user_text().contains(marker))
+            .count()
+    }
+
+    fn frames_in(request: &[Message]) -> usize {
+        request
+            .iter()
+            .filter(|m| m.is_meta && message_text(m) == RESEAT_ALREADY_DELIVERED_FRAME)
+            .count()
+    }
+
+    /// [`assert_frame_directly_above_ask`], by MARKER: these rows carry a brief far longer than the
+    /// clip the pin cuts it to, so the copy's text is never the whole brief and the exact-equality
+    /// form of that helper cannot see it.
+    fn assert_frame_above_marker(request: &[Message], marker: &str, at: &str) {
+        let frames: Vec<usize> = request
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.is_meta && message_text(m) == RESEAT_ALREADY_DELIVERED_FRAME)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(frames.len(), 1, "{at}: the frame stands exactly once");
+        assert!(
+            request
+                .get(frames[0] + 1)
+                .is_some_and(|m| m.user_text().contains(marker)),
+            "{at}: the frame at msg {} is not directly above the ask copy",
+            frames[0]
+        );
+    }
+
+    /// A first message in the user's own words, as the turn's opening request carries it.
+    fn first_ask(brief: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: brief.into() }],
+            is_meta: false,
+            origin: Origin::Operator,
+        }
+    }
+
+    /// **#1026, reseat / restored_ask — an opening request goes back PLAIN.** A first message longer
+    /// than the window stands at the seat as the turn's own opening request, and the net peels it
+    /// there. Nothing frames it: it IS the new delivery, so the net may not hand it back under "It is
+    /// not a new message" — the model would be told its first brief had already been delivered. With
+    /// and without the recalled prefix, the ask comes back once, last, and bare.
+    #[test]
+    fn a_first_message_over_the_window_comes_back_plain_and_once() {
+        let brief = over_window_first_message();
+        for prefixed in [false, true] {
+            let mut out: Vec<Message> = Vec::new();
+            if prefixed {
+                out.push(recall_prefix());
+            }
+            out.push(first_ask(&brief));
+            let fitted = fit_request_to_window(out, 8_192, 2_000, "sess-1026a");
+            let at = if prefixed { "with prefix" } else { "bare" };
+            assert_eq!(
+                frames_in(&fitted),
+                0,
+                "{at}: a first delivery is not framed as already delivered"
+            );
+            assert_eq!(
+                copies_of(&fitted, FIRST_BRIEF_MARKER),
+                1,
+                "{at}: the ask stands once"
+            );
+            assert!(
+                fitted
+                    .last()
+                    .is_some_and(|m| m.user_text().contains(FIRST_BRIEF_MARKER)),
+                "{at}: the ask is the last row the model reads"
+            );
+            assert_pairs(&fitted, at);
+        }
+    }
+
+    /// **#1026, the peer row — a non-meta row that is not the operator is not delivery.** A peer
+    /// message stands behind the ask and nothing has answered it: the peer's row arrived without a
+    /// request carrying the ask, so the ask is still a first delivery and goes back PLAIN. The old
+    /// predicate took any non-meta row, so on it this row framed the ask; it is RED there.
+    #[test]
+    fn a_peer_message_behind_the_ask_is_not_delivery() {
+        let brief = over_window_first_message();
+        let mut out: Vec<Message> = vec![recall_prefix()];
+        out.push(first_ask(&brief));
+        out.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "[peer inbox] do not merge !115".into(),
+            }],
+            is_meta: false,
+            origin: Origin::Peer,
+        });
+        let fitted = fit_request_to_window(out, 8_192, 2_000, "sess-1026e");
+        assert_eq!(
+            copies_of(&fitted, FIRST_BRIEF_MARKER),
+            1,
+            "the ask stands once"
+        );
+        assert_eq!(
+            frames_in(&fitted),
+            0,
+            "PLAIN: no request has carried the ask, a peer row is not the lead answering"
+        );
+    }
+
+    /// **#1026, live_ask — the control: the same ask three rounds in IS framed, once.** The turn has
+    /// work behind the ask by then, so the message really was delivered in an earlier request and the
+    /// frame is owed. One frame, directly above the one ask; never two of either.
+    #[test]
+    fn the_same_ask_three_rounds_later_comes_back_framed_once() {
+        let brief = over_window_first_message();
+        let mut out: Vec<Message> = vec![recall_prefix()];
+        out.push(first_ask(&brief));
+        for id in ["a", "b", "c"] {
+            out.extend(pair(id));
+        }
+        let fitted = fit_request_to_window(out, 8_192, 2_000, "sess-1026b");
+        assert_eq!(
+            copies_of(&fitted, FIRST_BRIEF_MARKER),
+            1,
+            "control: the ask stands once"
+        );
+        assert_frame_above_marker(&fitted, FIRST_BRIEF_MARKER, "control");
+        assert_pairs(&fitted, "control");
+    }
+
+    /// **#1026, copied_ask — the pin's framed copy keeps its frame.** The pin has already put the cut
+    /// copy under its frame at the seat; the net peels the pair and puts the pair back, so the frame is
+    /// neither doubled nor lost.
+    #[test]
+    fn a_framed_copy_at_the_seat_keeps_its_frame_through_the_net() {
+        let brief = over_window_first_message();
+        let mut out: Vec<Message> = vec![recall_prefix()];
+        out.push(reseat_already_delivered_frame());
+        out.push(first_ask(&brief).cut_row(jack_dynmem::PIN_CUT_CHARS, 0, 0));
+        for i in 0..40 {
+            out.extend(pair(&format!("d{i}")));
+        }
+        let fitted = fit_request_to_window(out, 8_192, 2_000, "sess-1026c");
+        assert_eq!(
+            copies_of(&fitted, FIRST_BRIEF_MARKER),
+            1,
+            "copied: one copy, never two"
+        );
+        assert_frame_above_marker(&fitted, FIRST_BRIEF_MARKER, "copied");
+        assert_pairs(&fitted, "copied");
+    }
+
+    /// **#1026, the loop — neither shape flips to the other round to round.** A first brief stays bare
+    /// while the round count grows, and once the turn has rounds behind it the frame arrives and stays
+    /// exactly once. Every request carries the ask once; the frame never doubles.
+    #[test]
+    fn the_loop_never_frames_a_first_brief_and_frames_later_rounds_once() {
+        let brief = over_window_first_message();
+        for rounds in 0..5 {
+            let mut out: Vec<Message> = vec![recall_prefix()];
+            out.push(first_ask(&brief));
+            for i in 0..rounds {
+                out.extend(pair(&format!("e{i}")));
+            }
+            let fitted = fit_request_to_window(out, 8_192, 2_000, "sess-1026d");
+            let at = format!("rounds={rounds}");
+            assert_eq!(
+                copies_of(&fitted, FIRST_BRIEF_MARKER),
+                1,
+                "{at}: the ask stands once"
+            );
+            if rounds == 0 {
+                assert_eq!(frames_in(&fitted), 0, "{at}: a first delivery is bare");
+            } else {
+                assert_frame_above_marker(&fitted, FIRST_BRIEF_MARKER, &at);
+            }
+            assert_pairs(&fitted, &at);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -61983,6 +63163,7 @@ mod request_equivalence_170 {
     use std::sync::{Arc, Mutex};
 
     use super::{Agent, AgentConfig, TurnOutcome};
+    use crate::agent::tests::{assert_paired_and_ordered, assert_pairs};
     use crate::testing::StubToolRunner;
     use jack_provider::{
         ContentBlock, Event, EventStream, Message, Provider, ProviderError, Quirks, Request, Role,
@@ -62484,7 +63665,7 @@ mod request_equivalence_170 {
             "rarArobRararbRarararArbRbRarbRbRbRbRbRbCBRbRbRbRbRbRarbRbCbRbRBRbRbRbRarbCarharhararbRarac",
             "bRbCarararbRarharararhbRarArArararhararararacarhararharararhArarArararbRbRararararbRararbR",
             "arararharbRbRarharharacararharacarararbRarararbRaracbRarararharhArarararararhararararharar",
-            "arararbRarharhAroararararacarAracarhararararArararararacararacaracAcArarArarxhoarbRbRbRBRb",
+            "arararbRarharhAroararararacarAracarhararararArararararacararacaracAcArarArarxAcarbRbRbRBRb",
             "RbRbRbRbRbRbRarhararhararararararbRarhacarararbRbRarbRarbRbRbRbRarArArbRararbCararararbRac",
             "arararacarArarararararArAracarararacarArararbRararbRbRararharharharararhbRarhararharhacara",
             "rarharacacarharararharararhArarArharharhararharArhAcArarararararArhAcararbRbRbRbRbRararbRb",
@@ -62580,15 +63761,15 @@ mod request_equivalence_170 {
             out
         }
         let text_of = |i: usize, len: usize| -> String {
+            // Keyed on the ROW, not on its kind: the ask row is results-bearing (`c`), so a `b'o'`
+            // match would miss it and the brief would never reach the fixture at all.
+            if i == ASK_ROW {
+                let mut t = format!("{ASK_HEAD}{BRIEF} ");
+                t.push_str(&filler(i, len.saturating_sub(t.len())));
+                return t;
+            }
             let head = match SHAPE.as_bytes()[i] {
                 b'h' => HOOK_HEAD,
-                b'o' if i == ASK_ROW => {
-                    return {
-                        let mut t = format!("{ASK_HEAD}{BRIEF} ");
-                        t.push_str(&filler(i, len.saturating_sub(t.len())));
-                        t
-                    }
-                }
                 b'o' => ASK_HEAD,
                 _ => return filler(i, len),
             };
@@ -62604,9 +63785,12 @@ mod request_equivalence_170 {
             name: "Bash".into(),
             input: serde_json::json!({ "command": "true" }),
         };
-        let result = |i: usize, len: usize| ContentBlock::ToolResult {
-            tool_use_id: format!("t{i}"),
-            content: serde_json::Value::String(filler(i, len)),
+        // A use is named after its OWN row; the result that answers it sits on the next row and
+        // must name the row above, not itself — otherwise no pair in the fixture ever closes and
+        // the pairing assertion below would be red for a reason of the fixture's own making.
+        let result = |at: usize, len: usize| ContentBlock::ToolResult {
+            tool_use_id: format!("t{at}"),
+            content: serde_json::Value::String(filler(at, len)),
             tool_use_result: None,
             is_error: false,
         };
@@ -62646,22 +63830,22 @@ mod request_equivalence_170 {
                             Role::Assistant
                         }
                         'r' => {
-                            content.push(result(i, len));
+                            content.push(result(i.saturating_sub(1), len));
                             Role::User
                         }
                         'R' => {
-                            content.push(result(i, len));
-                            content.push(result(i + 1000, 0));
+                            content.push(result(i.saturating_sub(1), len));
+                            content.push(result(i.saturating_sub(1) + 1000, 0));
                             Role::User
                         }
                         'c' => {
-                            content.push(result(i, len));
+                            content.push(result(i.saturating_sub(1), len));
                             content.push(text(i, 0));
                             Role::User
                         }
                         'C' => {
-                            content.push(result(i, len));
-                            content.push(result(i + 1000, 0));
+                            content.push(result(i.saturating_sub(1), len));
+                            content.push(result(i.saturating_sub(1) + 1000, 0));
                             content.push(text(i, 0));
                             Role::User
                         }
@@ -62679,7 +63863,13 @@ mod request_equivalence_170 {
                         role,
                         content,
                         is_meta,
-                        origin: Origin::Legacy,
+                        // The seam appends a queued prompt to the round's result row, and
+                        // a written operator row is the ask even riding a round (#962).
+                        origin: if i == ASK_ROW {
+                            Origin::Operator
+                        } else {
+                            Origin::Legacy
+                        },
                     }
                 })
                 .collect()
@@ -62705,6 +63895,11 @@ mod request_equivalence_170 {
         let tokens = |v: &[Message]| -> usize { v.iter().map(&chars).sum::<usize>() / 4 };
         // Each step is the same replay cut one message longer; the last two differ by only the
         // final row, which is what makes the cache-share row bite.
+        let mut absent: Vec<String> = Vec::new();
+        let mut dup: Vec<String> = Vec::new();
+        let mut broken: Vec<(String, usize)> = Vec::new();
+        let mut misordered: Vec<(String, usize)> = Vec::new();
+        let mut rounds = 0usize;
         for (name, n) in [
             ("s1", 700),
             ("s2", 800),
@@ -62712,6 +63907,7 @@ mod request_equivalence_170 {
             ("before", 899),
             ("after", 900),
         ] {
+            rounds += 1;
             let hist = generated(n);
             let before_tokens = tokens(&hist);
             let out = agent.request_messages(&hist);
@@ -62748,15 +63944,70 @@ mod request_equivalence_170 {
                 prev.len(),
                 share * 100.0
             );
-            assert!(
-                pos.is_some(),
-                "{name}: the operator brief is in the request"
+            // #962: the request must also be a valid tool conversation, not merely one that still
+            // shows the brief. The broken tree carries the ask WITH its `tool_result` block, which is
+            // an orphan at the head of the tail and whose id stands twice while its round survives.
+            // Counted, not asserted, so one round does not hide the ones after it.
+            let copies = out.iter().filter(|m| m.user_text().contains(brief)).count();
+            // The hard assertion of the same thing the counters only report, through the shared
+            // helper: no orphan, no id twice, each use answered directly below.
+            assert_pairs(&out, name);
+            let problems = assert_paired_and_ordered(&out, &hist, name);
+            let pairs = problems
+                .iter()
+                .filter(|p| p.contains("orphan") || p.contains("no result") || p.contains("twice"))
+                .count();
+            let order = problems
+                .iter()
+                .filter(|p| p.contains("out of transcript order"))
+                .count();
+            let at = out.iter().position(|m| m.user_text().contains(brief));
+            let carries = at.is_some_and(|p| !out[p].tool_result_ids().is_empty());
+            let use_above = at.is_some_and(|p| {
+                p > 0
+                    && out[p]
+                        .tool_result_ids()
+                        .iter()
+                        .any(|id| out[p - 1].tool_use_ids().contains(id))
+            });
+            println!(
+                "REPLAY {name}: copies={copies} pairs={pairs} order={order} ask_at={at:?} \
+                 carries_result={carries} paired_above={use_above} msgs={}",
+                out.len()
             );
+            if copies == 0 {
+                absent.push(name.to_string());
+            }
+            if copies > 1 {
+                dup.push(name.to_string());
+            }
+            if pairs > 0 {
+                broken.push((name.to_string(), pairs));
+            }
+            if order > 0 {
+                misordered.push((name.to_string(), order));
+            }
+            if let Some(first) = problems.first() {
+                println!("  first problem: {first}");
+            }
             prev = flat;
         }
         println!(
             "worst prefix share across the replayed turn: {:.0}%",
             worst * 100.0
+        );
+
+        println!(
+            "REPLAYSUM rounds={} absent={} ({:?}) duplicated={} ({:?}) broken_pairs={} ({:?}) out_of_order={} ({:?})",
+            rounds, absent.len(), absent,
+            dup.len(), dup, broken.len(), broken, misordered.len(), misordered
+        );
+        assert!(absent.is_empty(), "the brief is absent on {absent:?}");
+        assert!(dup.is_empty(), "the brief stands twice on {dup:?}");
+        assert!(broken.is_empty(), "broken tool pairs on {broken:#?}");
+        assert!(
+            misordered.is_empty(),
+            "rows out of order on {misordered:#?}"
         );
 
         let after = generated(900);

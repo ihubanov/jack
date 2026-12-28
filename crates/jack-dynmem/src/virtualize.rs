@@ -772,6 +772,20 @@ pub trait HistoryItem {
         !self.is_meta()
     }
 
+    /// **Did a writer RECORD this row as the operator's?** (#962) — the stricter half of
+    /// [`Self::is_operator_origin`], used where a row may be a tool round.
+    ///
+    /// `is_operator_origin` is deliberately generous on a `Legacy` row (nobody wrote the origin
+    /// down, so the text decides). That generosity is right for a text-only row, but a
+    /// results-bearing row is a tool ROUND, and a `[recovery]` notice riding it must not become the
+    /// ask. A recorded operator origin is unambiguous, so it settles the question without a guess.
+    ///
+    /// The default `false` keeps an adapter that has not taught this on the old rule ("a round is
+    /// never the ask").
+    fn is_operator_written(&self) -> bool {
+        false
+    }
+
     /// Whether this item contains a `tool_use` block.
     fn is_tool_use(&self) -> bool {
         !self.tool_use_ids().is_empty()
@@ -779,6 +793,26 @@ pub trait HistoryItem {
     /// Whether this item contains a `tool_result` block.
     fn is_tool_result(&self) -> bool {
         !self.tool_result_ids().is_empty()
+    }
+
+    /// A copy of this row carrying the operator's **text and images only**, with the identity of the
+    /// row it copies (#962).
+    ///
+    /// A results-bearing ask (the queued-prompt seam appends the new prompt to the newest user
+    /// message, which in a tool loop is the last round's `tool_result` row) was copied whole by the
+    /// pin and by the restore. At the head of the tail there is no `tool_use` above it, so its
+    /// results are orphans — and while the round is still in the tail its `tool_use_id`s stand
+    /// twice. Nothing behind it repairs pairs (`a_queued_prompt_riding_a_tool_result_never_orphans_
+    /// that_result`, #417).
+    ///
+    /// So a copy never carries a `ToolResult` block. It keeps `Origin::OperatorCut(at)` — the index
+    /// of the row it copies — so every presence check still counts it as that row, though its text
+    /// is unchanged and would compare equal anyway.
+    fn ask_copy(&self, _at: usize) -> Self
+    where
+        Self: Sized + Clone,
+    {
+        self.clone()
     }
 
     /// A copy of this row with its text cut to a head and a tail and the cut marked (#962 v2
@@ -789,6 +823,9 @@ pub trait HistoryItem {
     /// lets a later seam recognise this copy as that row ([`Self::cut_from`]) instead of comparing
     /// the cut text.
     ///
+    /// Like [`Self::ask_copy`], only the operator's text and images survive: the `ToolResult` blocks
+    /// of a round would be orphaned at the head of the tail.
+    ///
     /// The default keeps the row unchanged and the pin then simply carries it whole, so an adapter
     /// that has not taught this overruns the bound as it did before rather than losing text.
     /// `head`/`tail` are for an adaptive cut; [`PIN_CUT_CHARS`] and `0` are the one-line form.
@@ -798,6 +835,21 @@ pub trait HistoryItem {
         Self: Sized + Clone,
     {
         self.clone()
+    }
+
+    /// The harness frame that must stand **directly above** a copy of this row (#962), or `None`
+    /// when the adapter has no such frame.
+    ///
+    /// The pin re-inserts an ask it found missing. In the delivered shape the ask is re-delivered
+    /// with the adapter's "already delivered" note above it, so an ask put back by the pin without
+    /// that note reads as a brand-new instruction (the #470 loop, one layer down). The frame is
+    /// therefore part of the delivery and travels with the copy: never a frame alone, never an ask
+    /// without one, never two.
+    fn ask_frame(&self) -> Option<Self>
+    where
+        Self: Sized + Clone,
+    {
+        None
     }
 
     /// The history index this item is a **cut copy** of, or `None` when it is not one (#962).
@@ -1023,13 +1075,49 @@ pub fn live_ask_index<T: HistoryItem>(items: &[T]) -> Option<usize> {
         m.is_user_turn()
             && m.is_operator_origin()
             && !m.is_meta()
-            && m.tool_result_ids().is_empty()
+            // #962: a WRITTEN operator row is the ask even when it rides a tool round. The queued
+            // prompt arrives exactly that way — appended to the round's `tool_result` message
+            // (#417) — so the old blanket rule "a results-bearing row is never the ask" stepped
+            // over the brief and resolved to the PREVIOUS, already finished task. That is the
+            // reported defect: the lane went back to the merged #933 worktree. A machinery row on
+            // the same round is `Legacy`, so it is still skipped and #360's `[recovery]` notice
+            // cannot take the seat.
+            && (m.tool_result_ids().is_empty() || m.is_operator_written())
             && !m.user_text().trim().is_empty()
     })
 }
 
+/// #962: whether the turn had already DELIVERED the ask at `ask` — whether any row **behind** it
+/// shows that a request went out after it.
+///
+/// The one evidence that counts is the lead answering: an assistant row (with text, with a call, or
+/// empty) or a tool result. Those are the only rows that can exist because a request carrying the
+/// ask already went out. Every other row — the operator's own, a hook frame, a report, a peer
+/// message, a schedule entry — says nothing about whether the ask has been sent, because each of
+/// them can stand behind an ask that has never left the process; counting them framed a first
+/// delivery as a repetition, which is the #402 fault this frame exists to prevent, mirrored.
+///
+/// Read of the whole rows behind, never of a band to the previous ask, and with no "only the newest
+/// ask" special case. A band asked the wrong question twice over: the newest ask of a run of two — a
+/// correction typed under a brief, which is how nearly every brief arrives — was called undelivered
+/// however much work stood behind it, so it read as a brand-new message in every request after the
+/// trim. And an operator row counted as delivery, framing a message no request had yet carried.
+///
+/// A queued ask that rides a tool result is not its own evidence: the scan starts at `ask + 1`, so
+/// only what stands behind the row is read.
+///
+/// One helper for both seams that put an ask back — the pin here and the net's `fit_request_to_window`
+/// — so the two cannot drift apart on the same question.
+#[must_use]
+pub fn delivered_after<T: HistoryItem>(items: &[T], ask: usize) -> bool {
+    items[ask + 1..]
+        .iter()
+        .any(|item| !item.is_user_turn() || !item.tool_result_ids().is_empty())
+}
+
 /// Every operator row of the **running turn**, in document order (newest last) — the set the pin
-/// carries and [`live_ask_index`] seeds.
+/// carries and [`live_ask_index`] seeds — as `(index, already delivered)`, the flag from
+/// [`delivered_after`].
 ///
 /// #962 item 2: one turn can carry several operator messages (a brief, then a correction typed
 /// while it runs) and pinning only the newest made the brief "not part of the ask": the correction
@@ -1040,16 +1128,16 @@ pub fn live_ask_index<T: HistoryItem>(items: &[T]) -> Option<usize> {
 /// answering to rest, so anything before it belongs to an earlier turn. Machinery rows (a hook
 /// frame, a report, a peer message) and tool rounds are stepped over, never collected.
 #[must_use]
-pub fn live_ask_run<T: HistoryItem>(items: &[T]) -> Vec<usize> {
+pub fn live_ask_run<T: HistoryItem>(items: &[T]) -> Vec<(usize, bool)> {
     let Some(newest) = live_ask_index(items) else {
         return Vec::new();
     };
-    let mut run = vec![newest];
+    let mut run = vec![(newest, delivered_after(items, newest))];
     for idx in (0..newest).rev() {
         let item = &items[idx];
         if item.is_user_turn() && item.is_operator_origin() {
             if !item.user_text().trim().is_empty() {
-                run.push(idx);
+                run.push((idx, delivered_after(items, idx)));
             }
             continue;
         }
@@ -1067,6 +1155,9 @@ pub fn live_ask_run<T: HistoryItem>(items: &[T]) -> Vec<usize> {
         // the previous turn and pinned that turn's operator rows too.
         break;
     }
+    // Document order, oldest first. Each row is judged by what stands behind it and nothing else:
+    // an older row of a run is a re-show for the same reason as the newest one is — the lead has
+    // gone on to a request, or has not.
     run.reverse();
     run
 }
@@ -1780,7 +1871,24 @@ pub fn plan_fold<T: HistoryItem>(
 }
 
 /// How much of a cut operator row stays visible before the mark (#962 v2 HIGH 2).
-const PIN_CUT_CHARS: usize = 200;
+///
+/// Public because the restore arm in the request assembler must cut a long ask exactly as the pin
+/// does (#983's bound): two widths would put two different cuts of one row on the wire.
+pub const PIN_CUT_CHARS: usize = 200;
+
+/// #470/#962: the harness frame that stands directly **above** a re-delivered live ask, so the
+/// model reads the operator's words as a re-show rather than as a brand-new message and stops
+/// reporting the repetition back to the user (#402/#470).
+///
+/// It lives here rather than only in the request assembler because the **pin** is one of the seams
+/// that re-delivers the ask: it puts back a row it found missing, and an ask put back without the
+/// frame reads as a first delivery. Wherever the ask is put, the frame goes directly above it — so
+/// the two travel as one pair, and neither is ever carried without the other.
+pub const ASK_RESENT_FRAME: &str = "[harness] The message directly below is this turn's \
+standing instruction, re-seated by the harness so it stays in view. It is not a new message: the \
+user has not repeated it, and nothing below is asking again. Do not count how many times an \
+instruction appears in a request, and do not report a re-seat back to the user as a repeated ask. \
+Keep carrying the instruction out, and report only what has actually changed.";
 
 /// `text` cut to its first `head` and last `tail` characters, with a `… (cut, N characters)` mark
 /// between them (#962 v2 HIGH 2). A text that fits is returned whole.
@@ -1816,42 +1924,47 @@ fn cut_text(text: &str, head: usize, tail: usize) -> String {
 ///   head and a tail with the same mark, the newest cut last.
 fn bounded_run<T: HistoryItem + Clone>(
     history: &[T],
-    indices: &[usize],
+    indices: &[(usize, bool)],
     tail_token_cap: usize,
     estimate: impl Fn(&T) -> usize,
-) -> Vec<T> {
+) -> Vec<(T, bool)> {
     let n = indices.len();
     // #962 fs37 point 3: `n <= 2` used to return here, so a turn with TWO operator rows — a brief
     // and one correction, the shape item 2 exists for — went entirely unbounded. Both go through
     // the same bound below now; only an empty or unbounded run is returned as it stands.
     if tail_token_cap == 0 || n == 0 {
-        return indices.iter().map(|&i| history[i].clone()).collect();
+        return indices
+            .iter()
+            .map(|&(i, delivered)| (history[i].clone(), delivered))
+            .collect();
     }
     let bound = (tail_token_cap / 2).max(1);
     // Start every row as its cut line, which is where anything not promoted stays.
-    let mut out: Vec<T> = indices
+    let mut out: Vec<(T, bool)> = indices
         .iter()
-        .map(|&i| history[i].cut_row(PIN_CUT_CHARS, 0, i))
+        .map(|&(i, delivered)| (history[i].cut_row(PIN_CUT_CHARS, 0, i), delivered))
         .collect();
-    let mut spent: usize = out.iter().map(&estimate).sum();
+    let mut spent: usize = out.iter().map(|(row, _)| estimate(row)).sum();
     // Newest first, so the live instruction is never the row that ends up cut.
     for p in [n - 1, 0] {
         spent = spent
-            .saturating_sub(estimate(&out[p]))
-            .saturating_add(estimate(&history[indices[p]]));
-        out[p] = history[indices[p]].clone();
+            .saturating_sub(estimate(&out[p].0))
+            .saturating_add(estimate(&history[indices[p].0]));
+        out[p].0 = history[indices[p].0].ask_copy(indices[p].0);
     }
     for p in (1..n - 1).rev() {
-        let cost = estimate(&history[indices[p]]);
+        let cost = estimate(&history[indices[p].0]);
         if spent.saturating_add(cost) <= bound {
-            spent = spent.saturating_sub(estimate(&out[p])).saturating_add(cost);
-            out[p] = history[indices[p]].clone();
+            spent = spent
+                .saturating_sub(estimate(&out[p].0))
+                .saturating_add(cost);
+            out[p].0 = history[indices[p].0].ask_copy(indices[p].0);
         }
     }
     // Still over the bound with both seats whole: give the excess back out of the larger of them,
     // the newest last, so the seat that survives longest is the live instruction.
     if spent > bound {
-        for p in if estimate(&history[indices[n - 1]]) >= estimate(&history[indices[0]]) {
+        for p in if estimate(&history[indices[n - 1].0]) >= estimate(&history[indices[0].0]) {
             [n - 1, 0]
         } else {
             [0, n - 1]
@@ -1859,25 +1972,26 @@ fn bounded_run<T: HistoryItem + Clone>(
             if spent <= bound {
                 break;
             }
-            let chars = history[indices[p]].user_text().trim().chars().count();
+            let idx = indices[p].0;
+            let chars = history[idx].user_text().trim().chars().count();
             // #962 fs37 point 3: the excess is a count of TOKENS, so the row is cut until its own
             // estimate has fallen by that much — cutting CHARACTERS by the token excess removed
             // about a quarter of what was needed, and the `PIN_CUT_CHARS` floor could stand above
             // the row's own length. The halves are on the character length only because `cut_row`
             // takes characters; every step is re-measured with `estimate`, so the loop stops the
             // moment the excess is covered and never goes below the floor.
-            let target = estimate(&history[indices[p]]).saturating_sub(spent - bound);
+            let target = estimate(&history[idx]).saturating_sub(spent - bound);
             let floor = PIN_CUT_CHARS.min(chars);
             let mut keep = chars;
-            let mut row = history[indices[p]].clone();
+            let mut row = history[idx].ask_copy(idx);
             while estimate(&row) > target && keep > floor {
                 keep = (keep / 2).max(floor);
-                row = history[indices[p]].cut_row(keep / 2, keep - keep / 2, indices[p]);
+                row = history[idx].cut_row(keep / 2, keep - keep / 2, idx);
             }
             spent = spent
-                .saturating_sub(estimate(&out[p]))
+                .saturating_sub(estimate(&out[p].0))
                 .saturating_add(estimate(&row));
-            out[p] = row;
+            out[p].0 = row;
         }
     }
     out
@@ -1902,9 +2016,16 @@ fn pin_live_ask<T: HistoryItem + Clone>(
     // #962 item 2: the WHOLE run of the turn's operator rows, not only the newest. A brief followed
     // by a mid-turn correction is one turn; pinning only the correction made the brief "not part of
     // the ask" and the task it named went out with the trimmed rows.
-    let indices: Vec<usize> = live_ask_run(history)
+    let indices: Vec<(usize, bool)> = live_ask_run(history)
         .into_iter()
-        .filter(|&idx| history[idx].tool_result_ids().is_empty())
+        // #962: the same rule as `live_ask_index`, and it must agree with it — a WRITTEN operator
+        // row is carried even when it rides a tool round, because that is how a queued brief
+        // arrives (#417). Left results-blind here, the pin dropped exactly the ask the resolver had
+        // just (correctly) chosen. Insertion is still presence-gated below, so a round the trim
+        // kept is never duplicated.
+        .filter(|&(idx, _)| {
+            history[idx].tool_result_ids().is_empty() || history[idx].is_operator_written()
+        })
         .collect();
     if indices.is_empty() {
         return tail;
@@ -1938,8 +2059,8 @@ fn pin_live_ask<T: HistoryItem + Clone>(
             None => carried.push((text, 1)),
         }
     }
-    let mut missing: Vec<usize> = Vec::new();
-    for &idx in indices.iter().rev() {
+    let mut missing: Vec<(usize, bool)> = Vec::new();
+    for &(idx, delivered) in indices.iter().rev() {
         if let Some(at) = cut_carried.iter().position(|&from| from == idx) {
             cut_carried.swap_remove(at);
             continue;
@@ -1952,7 +2073,7 @@ fn pin_live_ask<T: HistoryItem + Clone>(
                 continue;
             }
         }
-        missing.push(idx);
+        missing.push((idx, delivered));
     }
     if missing.is_empty() {
         return tail;
@@ -1960,11 +2081,24 @@ fn pin_live_ask<T: HistoryItem + Clone>(
     missing.reverse();
     // Newest LAST: each insert puts one at the head, so the run ends on the live instruction. The
     // bound covers the rows being put in.
-    for ask in bounded_run(history, &missing, tail_token_cap, estimate)
+    //
+    // #962: the adapter's frame goes directly ABOVE each ask put back — an ask re-delivered without
+    // it reads as a brand-new message and earns another acknowledgement (the #402 loop, one layer
+    // down). Never a frame alone, never two.
+    //
+    // #962 (this pass): only for an ask the turn already DELIVERED. An ask whose whole band is
+    // machinery — hook rows, a report, a peer message, a schedule — has never been in a request, so
+    // framing it tells the model "the user has not repeated it" about a message it is seeing for the
+    // first time. Put back PLAIN, it is a first delivery and reads as one.
+    for (ask, delivered) in bounded_run(history, &missing, tail_token_cap, estimate)
         .into_iter()
         .rev()
     {
+        let frame = delivered.then(|| ask.ask_frame()).flatten();
         tail.insert(0, ask);
+        if let Some(frame) = frame {
+            tail.insert(0, frame);
+        }
     }
     tail
 }
@@ -2258,21 +2392,63 @@ impl HistoryItem for jack_provider::Message {
         self.is_meta
     }
 
+    /// #962: the harness row the adapter re-delivers an ask behind. The text is the adapter's own,
+    /// so it lives in a constant beside the adapter (dynmem only has to know a frame exists).
+    fn ask_frame(&self) -> Option<Self> {
+        Some(Self {
+            role: jack_provider::Role::User,
+            content: vec![jack_provider::ContentBlock::Text {
+                text: ASK_RESENT_FRAME.to_string(),
+            }],
+            is_meta: true,
+            origin: jack_provider::Origin::HarnessContinuation,
+        })
+    }
+
     /// #962 v2 HIGH 2: the row with its text cut and the cut marked. Only the `Text` blocks are
     /// touched, so an image-only row keeps its images beside the shortened label.
     ///
     /// #962: the copy takes `Origin::OperatorCut(at)` — `at` is the history index it is a copy of —
     /// so a later seam recognises it as that row instead of comparing the cut text, which can never
     /// equal the ask and which any stranger quoting the mark could also satisfy.
+    /// #962: the operator's text and images only, under the copied row's identity. A `ToolResult`
+    /// block stays behind: at the head of the tail there is no `tool_use` above a copy, so the
+    /// result would be an orphan — and while its round is still in the tail the id would stand
+    /// twice.
+    fn ask_copy(&self, at: usize) -> Self {
+        let content = self
+            .content
+            .iter()
+            .filter(|b| {
+                matches!(
+                    b,
+                    jack_provider::ContentBlock::Text { .. }
+                        | jack_provider::ContentBlock::Image { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        Self {
+            content,
+            origin: jack_provider::Origin::OperatorCut(at),
+            ..self.clone()
+        }
+    }
+
+    /// #962 v2 HIGH 2: the row with its text cut and the cut marked. Like [`Self::ask_copy`] only
+    /// the operator's text and images are kept, so the cut copy never orphans a tool result.
     fn cut_row(&self, head: usize, tail: usize, at: usize) -> Self {
         let content = self
             .content
             .iter()
-            .map(|b| match b {
-                jack_provider::ContentBlock::Text { text } => jack_provider::ContentBlock::Text {
-                    text: cut_text(text, head, tail),
-                },
-                other => other.clone(),
+            .filter_map(|b| match b {
+                jack_provider::ContentBlock::Text { text } => {
+                    Some(jack_provider::ContentBlock::Text {
+                        text: cut_text(text, head, tail),
+                    })
+                }
+                jack_provider::ContentBlock::Image { .. } => Some(b.clone()),
+                _ => None,
             })
             .collect();
         Self {
@@ -2291,6 +2467,13 @@ impl HistoryItem for jack_provider::Message {
     /// `Legacy` means nobody wrote it down (a transcript older than the field), so the row falls
     /// back to the marker inference — and, like every non-operator origin, `!is_meta()` alone is
     /// not enough: it is exactly the rule that let a hook frame take the operator's seat.
+    fn is_operator_written(&self) -> bool {
+        matches!(
+            self.origin,
+            jack_provider::Origin::Operator | jack_provider::Origin::OperatorCut(..)
+        )
+    }
+
     fn is_operator_origin(&self) -> bool {
         match self.origin {
             // #962 M2: a helper's or a hook's own run has no operator; the task it was started
@@ -4092,7 +4275,11 @@ mod tests {
             Some(0),
             "none of the three machinery writers is the operator"
         );
-        assert_eq!(live_ask_run(&history), vec![0], "only the brief is carried");
+        assert_eq!(
+            live_ask_run(&history),
+            vec![(0, true)],
+            "only the brief is carried — delivered, a tool round stands behind it"
+        );
     }
 
     /// #962 v4 item 3, the belt and braces: a row whose two encodings of one fact **disagree** —
@@ -4115,7 +4302,12 @@ mod tests {
             Some(0),
             "`is_meta: true` refutes the claimed `Operator` origin, so the brief keeps the seat"
         );
-        assert_eq!(live_ask_run(&history), vec![0], "only the brief is carried");
+        assert_eq!(
+            live_ask_run(&history),
+            vec![(0, false)],
+            "only the brief is carried — PLAIN, because the contradicting row is another operator \
+             row and no request has gone out yet: an operator row says nothing about delivery"
+        );
 
         // Neither term alone is the rule: drop the contradiction and it IS the ask.
         let coherent = vec![
@@ -4143,8 +4335,9 @@ mod tests {
         ];
         assert_eq!(
             live_ask_run(&history),
-            vec![0, 3],
-            "both operator rows of the turn, in document order"
+            vec![(0, true), (3, true)],
+            "both operator rows of the turn, in document order — both delivered, because a tool \
+             round stands behind each of them"
         );
         let mut cache = FoldCache::default();
         let tail = expect_folded(fold_history(
@@ -4160,9 +4353,16 @@ mod tests {
             Some(TItem::AssistantText("recall")),
             &mut cache,
         ));
-        let firsts: Vec<&TItem> = tail.iter().take(2).collect();
+        // Both were delivered, so each comes back under its own frame: the pair is frame, ask,
+        // frame, ask — the brief first and the newest last.
+        let texts: Vec<&TItem> = tail
+            .iter()
+            .filter(
+                |m| matches!(m, TItem::UserText(t) if *t == "the brief" || *t == "the correction"),
+            )
+            .collect();
         assert_eq!(
-            firsts,
+            texts,
             vec![
                 &TItem::UserText("the brief"),
                 &TItem::UserText("the correction")
@@ -4369,8 +4569,9 @@ mod tests {
         assert_eq!(live_ask_index(&history), Some(2), "the newest ask");
         assert_eq!(
             live_ask_run(&history),
-            vec![2],
-            "the boundary is the assistant row: the finished ask stays out"
+            vec![(2, true)],
+            "the boundary is the assistant row: the finished ask stays out; the new ask is \
+             delivered, a tool round stands behind it"
         );
         let mut cache = FoldCache::default();
         let tail = expect_folded(fold_history(
@@ -5152,6 +5353,198 @@ mod tests {
                 other => panic!("expected a fold, got {other:?}"),
             }
         }
+        /// How many `ASK_RESENT_FRAME` rows the tail carries: one per ask re-delivered, so a second
+        /// frame is a second "not a new message" claim about a message the model may never have seen.
+        fn frames_in(tail: &[Message]) -> usize {
+            tail.iter()
+                .filter(|m| m.user_text() == ASK_RESENT_FRAME)
+                .count()
+        }
+        /// How many rows carry `text` — the multiset count a duplicate would break.
+        fn copies_in(tail: &[Message], text: &str) -> usize {
+            tail.iter().filter(|m| m.user_text() == text).count()
+        }
+        /// An operator brief riding the round's `tool_result` row — how a queued prompt arrives
+        /// (#417): the text is appended to the last round's results, and the row is recorded as the
+        /// operator's own (`is_operator_written`) so it can still be the ask.
+        fn ask_riding_a_result(id: &str, text: &str) -> Message {
+            let mut m = user_tool_result(id);
+            m.content.push(ContentBlock::Text { text: text.into() });
+            m.origin = Origin::Operator;
+            m
+        }
+
+        // ---- #962 (this pass): delivery is ANY row behind showing a request went out ----
+
+        /// The rule the brief fixes, at the seam: a brief, a round, a correction, a round — both
+        /// asks were delivered, so both are put back framed.
+        ///
+        /// **RED on 12655d13a**, where `newest.1 = single && newest.1` made the newest ask of a run
+        /// of two plain for ever. This is the shape nearly every brief of the supervisor's arrives
+        /// in: the correction is typed mid-turn, so t1 stands behind it, and the trim then repeats a
+        /// message the model has already read as if it were brand new.
+        #[test]
+        fn a_correction_a_round_answered_is_framed_too() {
+            let mut h = vec![
+                row("THE BRIEF", Origin::Operator),
+                assistant_tool_use("t0"),
+                user_tool_result("t0"),
+                row("THE CORRECTION", Origin::Operator),
+                assistant_tool_use("t1"),
+                user_tool_result("t1"),
+            ];
+            for i in 0..12 {
+                h.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            assert_eq!(
+                live_ask_run(&h),
+                vec![(0, true), (3, true)],
+                "both delivered: a round stands behind each"
+            );
+            let tail = tail_of(fold_with(&h, 5));
+            assert_eq!(frames_in(&tail), 2, "one frame each, never two");
+            assert_eq!(
+                copies_in(&tail, "THE BRIEF"),
+                1,
+                "the brief, once, under its frame"
+            );
+            assert_eq!(
+                copies_in(&tail, "THE CORRECTION"),
+                1,
+                "the correction, once, under its frame"
+            );
+            for text in ["THE BRIEF", "THE CORRECTION"] {
+                let at = tail
+                    .iter()
+                    .position(|m| m.user_text() == text)
+                    .expect("the ask is back");
+                assert_eq!(
+                    tail[at - 1].user_text(),
+                    ASK_RESENT_FRAME,
+                    "a frame directly above {text}"
+                );
+            }
+            let brief = tail
+                .iter()
+                .position(|m| m.user_text() == "THE BRIEF")
+                .expect("brief back");
+            let correction = tail
+                .iter()
+                .position(|m| m.user_text() == "THE CORRECTION")
+                .expect("correction back");
+            assert!(
+                brief < correction,
+                "order kept: the brief, then its correction"
+            );
+        }
+
+        /// An ask answered with TEXT and nothing else behind it still went out: an assistant row is
+        /// the lead answering, whatever it carries.
+        ///
+        /// **RED on 12655d13a**, where the band counted an assistant row only when it had a tool
+        /// call — so an ask answered in prose came back plain and was asked again.
+        #[test]
+        fn an_ask_answered_with_text_is_framed() {
+            let mut h = vec![row("THE ASK", Origin::Operator), lead_said("on it")];
+            for i in 0..20 {
+                h.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            assert_eq!(
+                live_ask_run(&h),
+                vec![(0, true)],
+                "delivered: the lead answered it"
+            );
+            let tail = tail_of(fold_with(&h, 5));
+            assert_eq!(copies_in(&tail, "THE ASK"), 1, "the ask comes back once");
+            assert_eq!(
+                frames_in(&tail),
+                1,
+                "framed — it was delivered, not first seen"
+            );
+        }
+
+        /// Two operator messages typed before the first request, nothing else ever behind them:
+        /// NEITHER was carried, so both are first deliveries and both come back PLAIN.
+        ///
+        /// **RED on 12655d13a**, where an operator row behind counted as delivery and the band
+        /// included the newer ask itself — the brief was framed although no request had left yet.
+        #[test]
+        fn two_messages_before_the_first_request_are_both_plain() {
+            let mut h = vec![
+                row("THE BRIEF", Origin::Operator),
+                row("THE CORRECTION", Origin::Operator),
+            ];
+            for i in 0..20 {
+                h.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            assert_eq!(
+                live_ask_run(&h),
+                vec![(0, false), (1, false)],
+                "nothing has answered either of them"
+            );
+            let tail = tail_of(fold_with(&h, 5));
+            assert_eq!(frames_in(&tail), 0, "no frame at all");
+            assert_eq!(copies_in(&tail, "THE BRIEF"), 1, "the brief, once");
+            assert_eq!(
+                copies_in(&tail, "THE CORRECTION"),
+                1,
+                "the correction, once"
+            );
+        }
+
+        /// A reassembled row is not its own witness: an ask riding a tool result, with nothing
+        /// behind it, is plain — the scan starts at `ask + 1`, so the round it rides does not count.
+        /// With a round behind it, it is framed.
+        ///
+        /// **A control, and green on 12655d13a too.** The old rule read a band between the ask and
+        /// the row above it, which also excluded the riding round, so both halves agree with it.
+        /// Kept to hold the seam that the change must not move: the row a queued brief rides is
+        /// never evidence for its own delivery.
+        #[test]
+        fn an_ask_riding_a_result_is_judged_only_by_what_stands_behind_it() {
+            let mut plain = vec![ask_riding_a_result("r0", "THE QUEUED ASK")];
+            for i in 0..20 {
+                plain.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            assert_eq!(
+                live_ask_run(&plain),
+                vec![(0, false)],
+                "its own row is not evidence — nothing stands behind it"
+            );
+            assert_eq!(
+                frames_in(&tail_of(fold_with(&plain, 5))),
+                0,
+                "PLAIN: its own round says nothing"
+            );
+
+            let mut framed = vec![ask_riding_a_result("r0", "THE QUEUED ASK")];
+            framed.push(assistant_tool_use("t1"));
+            framed.push(user_tool_result("t1"));
+            for i in 0..20 {
+                framed.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            assert_eq!(
+                live_ask_run(&framed),
+                vec![(0, true)],
+                "a round behind it: it was delivered"
+            );
+            assert_eq!(frames_in(&tail_of(fold_with(&framed, 5))), 1, "FRAMED");
+        }
 
         #[test]
         fn a_hook_frame_never_takes_the_operators_seat() {
@@ -5180,8 +5573,19 @@ mod tests {
             );
             assert_eq!(
                 tail[0].user_text(),
+                ASK_RESENT_FRAME,
+                "the frame is directly above the ask"
+            );
+            assert_eq!(
+                tail[1].user_text(),
                 "THE BRIEF",
-                "and is pinned, not evicted"
+                "and the brief is pinned under it, not evicted"
+            );
+            assert_eq!(frames_in(&tail), 1, "exactly one frame, never two");
+            assert_eq!(
+                copies_in(&tail, "THE BRIEF"),
+                1,
+                "and exactly one copy of the ask"
             );
         }
 
@@ -5202,7 +5606,18 @@ mod tests {
             h.push(user_tool_result("t1"));
             assert_eq!(live_ask_index(&h), Some(0));
             let tail = tail_of(fold_with(&h, 4));
-            assert_eq!(tail[0].user_text(), "THE BRIEF");
+            assert_eq!(
+                tail[0].user_text(),
+                ASK_RESENT_FRAME,
+                "the frame, directly above"
+            );
+            assert_eq!(
+                tail[1].user_text(),
+                "THE BRIEF",
+                "the brief, and only under it"
+            );
+            assert_eq!(frames_in(&tail), 1, "one frame, never two");
+            assert_eq!(copies_in(&tail, "THE BRIEF"), 1, "one copy of the ask");
         }
 
         #[test]
@@ -5223,19 +5638,41 @@ mod tests {
             h.push(user_tool_result("t1"));
             assert_eq!(
                 live_ask_run(&h),
-                vec![0, 1],
-                "both operator rows, oldest first"
+                vec![(0, true), (1, true)],
+                "both operator rows, oldest first — and BOTH delivered: the round at t0 went out \
+                 after the correction too, so the trim is repeating it, not first delivering it"
             );
             let tail = tail_of(fold_with(&h, 5));
             assert_eq!(
                 tail[0].user_text(),
-                "THE BRIEF",
-                "the brief travels with the turn"
+                ASK_RESENT_FRAME,
+                "the frame, directly above the brief"
             );
             assert_eq!(
                 tail[1].user_text(),
+                "THE BRIEF",
+                "the brief travels with the turn, under its frame"
+            );
+            assert_eq!(
+                tail[2].user_text(),
+                ASK_RESENT_FRAME,
+                "a frame of its own, directly above the correction"
+            );
+            assert_eq!(
+                tail[3].user_text(),
                 "CORRECTION: do it on the other branch",
-                "newest last"
+                "newest last, and framed: t0 stands behind it, so it had already gone out"
+            );
+            assert_eq!(
+                frames_in(&tail),
+                2,
+                "one frame each, directly above each ask, never two in a row"
+            );
+            assert_eq!(copies_in(&tail, "THE BRIEF"), 1, "one copy of the brief");
+            assert_eq!(
+                copies_in(&tail, "CORRECTION: do it on the other branch"),
+                1,
+                "one copy of the correction"
             );
         }
 
@@ -5256,15 +5693,31 @@ mod tests {
             h.push(user_tool_result("t1"));
             assert_eq!(
                 live_ask_run(&h),
-                vec![2],
-                "the rest ends the turn; the old ask stays out"
+                vec![(2, true)],
+                "the rest ends the turn; the old ask stays out. The new ask is delivered — a tool \
+                 round stands behind it"
             );
             let tail = tail_of(fold_with(&h, 5));
             assert!(
                 !tail.iter().any(|m| m.user_text() == "THE OLD TASK"),
                 "not pinned again"
             );
-            assert_eq!(tail[0].user_text(), "THE NEW TASK");
+            assert_eq!(
+                tail[0].user_text(),
+                ASK_RESENT_FRAME,
+                "the frame, directly above"
+            );
+            assert_eq!(
+                tail[1].user_text(),
+                "THE NEW TASK",
+                "the new task, under it"
+            );
+            assert_eq!(
+                frames_in(&tail),
+                1,
+                "one frame only — none for THE OLD TASK, whose turn has ended"
+            );
+            assert_eq!(copies_in(&tail, "THE NEW TASK"), 1, "one copy");
         }
 
         /// #962 M3: an assistant row that carries NEITHER text NOR a call is the end of a turn.
@@ -5291,15 +5744,141 @@ mod tests {
             h.push(user_tool_result("t1"));
             assert_eq!(
                 live_ask_run(&h),
-                vec![2],
-                "the empty assistant row ends the turn; the old ask stays out"
+                vec![(2, true)],
+                "the empty assistant row ends the turn; the old ask stays out, and the new ask is \
+                 delivered because a tool round stands behind it"
             );
             let tail = tail_of(fold_with(&h, 5));
             assert!(
                 !tail.iter().any(|m| m.user_text() == "THE OLD TASK"),
                 "an empty assistant row is a boundary, not mid-turn"
             );
-            assert_eq!(tail[0].user_text(), "THE NEW TASK");
+            assert_eq!(
+                tail[0].user_text(),
+                ASK_RESENT_FRAME,
+                "the frame, directly above"
+            );
+            assert_eq!(
+                tail[1].user_text(),
+                "THE NEW TASK",
+                "the new task, under it"
+            );
+            assert_eq!(
+                frames_in(&tail),
+                1,
+                "one frame only — none for THE OLD TASK"
+            );
+            assert_eq!(copies_in(&tail, "THE NEW TASK"), 1, "one copy");
+        }
+
+        /// #962 (this pass), the case the five rows above point at: an ask with NOTHING but
+        /// machinery behind it — hook rows, no assistant row, no tool round — was never in a
+        /// request, so framing it tells the model "the user has not repeated it" about a message it
+        /// is seeing for the FIRST time.
+        ///
+        /// The fault is the one just repaired in the net, one layer down: the net's
+        /// `reseat_live_ask` asks whether the ask has been delivered, the pin did not. The ask here
+        /// must come back once, whole, and PLAIN.
+        ///
+        /// **A control of the rule pass, green on 12655d13a.** The old rule also found nothing
+        /// behind the ask here — a hook row is meta and not operator-written — so the two agree.
+        /// It is kept because it is the case the earlier `delivered` gate was written for, and a
+        /// rule that ever moved to "any row behind counts" has to fail it.
+        #[test]
+        fn an_ask_with_only_machinery_behind_it_comes_back_plain() {
+            let mut h = vec![row("THE NEW TASK", Origin::Operator)];
+            for i in 0..20 {
+                h.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            assert_eq!(
+                live_ask_run(&h),
+                vec![(0, false)],
+                "delivered=false: only harness machinery stands behind the ask"
+            );
+            let tail = tail_of(fold_with(&h, 5));
+            assert_eq!(
+                copies_in(&tail, "THE NEW TASK"),
+                1,
+                "the ask comes back exactly once"
+            );
+            assert_eq!(
+                frames_in(&tail),
+                0,
+                "PLAIN: no frame, because the model has never seen this message"
+            );
+            let at = tail
+                .iter()
+                .position(|m| m.user_text() == "THE NEW TASK")
+                .expect("the ask is back");
+            assert!(
+                at == 0 || tail[at - 1].user_text() != ASK_RESENT_FRAME,
+                "and no frame directly above it either"
+            );
+        }
+
+        /// The same, for the correction half: a correction typed after a brief that WAS delivered,
+        /// and which nothing has answered yet, comes back plain — while the brief above it keeps
+        /// its frame. One frame in the tail, and it is the brief's.
+        ///
+        /// **This row is a CONTROL, not a RED row, and here is what the RED run showed.** The gate
+        /// only changes what `pin_live_ask` does to an ask it has to *insert*, and it only inserts
+        /// one the trim released. Reverting the gate to the old unconditional `ask.ask_frame()`
+        /// leaves this row green, while `an_ask_with_only_machinery_behind_it_comes_back_plain`
+        /// fails in the same run — so the brief's RED is carried by that row, not this one. The
+        /// reason is measured, not assumed: printed tails at budget 5 and 2 show both operator rows
+        /// inside the tail, so the correction is present, never re-seated, and never reaches the
+        /// gate. 20 hook rows were not enough either; 200 are, which is why the wall is long. The
+        /// row is kept because it pins the shape the gate must not disturb — brief framed,
+        /// correction plain, order kept, one frame — and a future wider trim would make it bite.
+        #[test]
+        fn a_correction_nothing_has_answered_comes_back_plain_beside_a_framed_brief() {
+            let mut h = vec![
+                row("THE BRIEF", Origin::Operator),
+                assistant_tool_use("t0"),
+                user_tool_result("t0"),
+                row("THE CORRECTION", Origin::Operator),
+            ];
+            for i in 0..200 {
+                h.push(row(
+                    &format!("<hook_context>reminder {i}</hook_context>"),
+                    Origin::Harness,
+                ));
+            }
+            assert_eq!(
+                live_ask_run(&h),
+                vec![(0, true), (3, false)],
+                "the brief was delivered by its tool round; the correction has nothing behind it"
+            );
+            // The wall has to be longer than the trim's own tail, and the budget shorter, or both
+            // operator rows stay in the tail: a row still present is never re-seated, so the gate
+            // under test never runs on it. At 20 hooks or a budget of 5 the row proved nothing.
+            let tail = tail_of(fold_with(&h, 2));
+            assert_eq!(frames_in(&tail), 1, "exactly one frame: the brief's");
+            let brief = tail
+                .iter()
+                .position(|m| m.user_text() == "THE BRIEF")
+                .expect("brief back");
+            assert_eq!(
+                tail[brief - 1].user_text(),
+                ASK_RESENT_FRAME,
+                "the frame is the brief's"
+            );
+            let correction = tail
+                .iter()
+                .position(|m| m.user_text() == "THE CORRECTION")
+                .expect("correction back");
+            assert!(
+                brief < correction,
+                "order kept: the brief, then the correction"
+            );
+            assert_ne!(
+                tail[correction - 1].user_text(),
+                ASK_RESENT_FRAME,
+                "the correction is PLAIN: nothing was answered behind it, so no frame"
+            );
         }
 
         #[test]

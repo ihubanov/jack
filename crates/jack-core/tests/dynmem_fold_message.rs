@@ -105,16 +105,34 @@ fn fold_twice_on_real_messages_keeps_the_cue() {
         other => panic!("first fold should fold, got {other:?}"),
     };
     assert_eq!(prefix, attachment1);
-    // #337 arm A on the real message type: the folded tail is led by the live ask, verbatim.
-    let first = tail.first().expect("a fold returns a non-empty tail");
-    assert_eq!(first.role, Role::User, "the folded tail begins on the ask");
+    // #337 arm A on the real message type: the folded tail carries the live ask, verbatim. #1026:
+    // the pin now puts the adapter's "already delivered" FRAME above the ask, as one pair, so the
+    // ask is the SECOND row of the tail and the frame is the first. The row looks one place further
+    // and then proves the thing that matters on its own: the frame is harness memory, and the cue a
+    // later fold resolves is the operator's words, never the frame's.
+    let frame = tail.first().expect("a fold returns a non-empty tail");
+    let first = tail.get(1).expect("the ask follows its frame in the tail");
+    assert_eq!(frame.role, Role::User, "the frame is a user row too");
+    assert!(
+        frame.is_meta,
+        "the tail is led by the harness frame, not by the ask"
+    );
+    assert_eq!(first.role, Role::User, "the folded tail carries the ask");
     assert!(!first.is_meta, "the ask is not harness memory");
     assert!(
         matches!(
             &first.content[..],
             [ContentBlock::Text { text }] if text.as_str() == "wire the fold into the agent loop"
         ),
-        "the folded tail must begin with the live ask verbatim: {tail:?}"
+        "the pinned ask is the live ask verbatim: {tail:?}"
+    );
+    assert!(
+        !tail.first().is_some_and(|m| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("wire the fold")))
+        }),
+        "the frame never stands for the ask: it carries the harness wording, not the brief"
     );
 
     // The next turn sees [attachment, ask, ...tail] plus its own tool traffic. Since #337 the ask
@@ -191,13 +209,19 @@ fn sub_agent_thread_folds_under_its_own_key_on_real_messages() {
         other => panic!("a sub-agent thread must fold, got {other:?}"),
     };
     assert_eq!(prefix, assistant_text("sub-prefix"));
-    // #337 applies to the child too: its task prompt leads the kept tail.
+    // #337 applies to the child too: its task prompt leads the intact part of the kept tail. #1026:
+    // the pin puts the frame above it, so the prompt is the second row — and the cache assertion
+    // below proves the frame never became the child's cue.
+    assert!(
+        tail.first().is_some_and(|m| m.is_meta),
+        "the folded tail is led by the harness frame, not the prompt: {tail:?}"
+    );
     assert!(
         matches!(
-            &tail.first().expect("a fold returns a non-empty tail").content[..],
+            &tail.get(1).expect("the prompt follows its frame in the tail").content[..],
             [ContentBlock::Text { text }] if text.as_str() == "sub-agent task prompt"
         ),
-        "the folded tail must begin with the sub-agent's task prompt: {tail:?}"
+        "the folded tail must carry the sub-agent's task prompt under its frame: {tail:?}"
     );
     // The sub-agent's caches were written — under its OWN key only.
     assert_eq!(cache.cue(&sub), Some("sub-agent task prompt"));
