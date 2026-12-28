@@ -164,7 +164,7 @@ pub const FAMILIES: [&str; 15] = [
 /// The closed class list. Every [`FailureClass`] maps onto exactly one member, so the class half of
 /// a key is bounded however the tree grows — a new variant that is not mapped lands on [`UNKNOWN`]
 /// and shows up in the measurement rather than inventing a word.
-pub const CLASSES: [&str; 12] = [
+pub const CLASSES: [&str; 13] = [
     "guard-refused",
     "hook-deny",
     "nonzero-exit",
@@ -174,6 +174,7 @@ pub const CLASSES: [&str; 12] = [
     "timeout",
     "invalid-call",
     "cut-off",
+    "entity-outside",
     "refused",
     "verify-failed",
     UNKNOWN,
@@ -306,6 +307,7 @@ pub fn class_of(class: &FailureClass) -> &'static str {
         FailureClass::HookDenied(_) => "hook-deny",
         FailureClass::NonzeroExit(_) => "nonzero-exit",
         FailureClass::FileStale | FailureClass::EditNoMatch => "file-stale",
+        FailureClass::EntityOutside => "entity-outside",
         FailureClass::FileNotRead => "file-not-read",
         FailureClass::FileNotFound => "file-missing",
         FailureClass::Timeout => "timeout",
@@ -643,11 +645,12 @@ mod tests {
             FailureClass::FileOutOfScope,
             FailureClass::GuardRefused,
             FailureClass::EditNoMatch,
+            FailureClass::EntityOutside,
             FailureClass::Other,
         ];
         // A new variant added to the enum without being added here shows up as a count mismatch, so
         // this test is also the reminder to widen the row list.
-        assert_eq!(every.len(), 19, "every FailureClass variant has a row");
+        assert_eq!(every.len(), 20, "every FailureClass variant has a row");
         for class in every {
             let member = class_of(&class);
             assert!(

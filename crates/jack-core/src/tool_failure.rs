@@ -100,6 +100,11 @@ pub enum FailureClass {
     /// `Edit` refused the call because `old_string` did not match the file as written — not found,
     /// or ambiguous without `replace_all` (`docs/spec/tools/edit-write.md` §4).
     EditNoMatch,
+    /// #939: `Edit`/`Write` refused because the new text spells an entity (`&amp;` & co.) standing
+    /// in code, where the raw character was probably meant. Its own class, so the `failure=` field
+    /// can be counted — how often the inner literal state misleads the model is a number worth
+    /// having before the hint is tuned.
+    EntityOutside,
     /// A failure this classifier does not recognise. Carries no text, by design.
     Other,
 }
@@ -131,6 +136,7 @@ impl FailureClass {
             Self::FileOutOfScope => TAG_FILE_OUT_OF_SCOPE.to_string(),
             Self::GuardRefused => TAG_GUARD_REFUSED.to_string(),
             Self::EditNoMatch => TAG_EDIT_NO_MATCH.to_string(),
+            Self::EntityOutside => TAG_ENTITY_OUTSIDE.to_string(),
             Self::Other => "other".to_string(),
         }
     }
@@ -181,6 +187,8 @@ pub const TAG_FILE_STALE: &str = "file-stale";
 pub const TAG_FILE_OUT_OF_SCOPE: &str = "file-out-of-scope";
 /// The tag [`FailureClass::EditNoMatch`] renders (#351).
 pub const TAG_EDIT_NO_MATCH: &str = "edit-no-match";
+/// The tag [`FailureClass::EntityOutside`] renders (#939).
+pub const TAG_ENTITY_OUTSIDE: &str = "entity-outside";
 /// The tag [`FailureClass::GuardRefused`] renders (#800). One tag for both hard guards: every reader
 /// treats them alike (a refusal, a call that never ran, nothing to wait for), and what distinguishes
 /// them for going forward is already carried in the refusal prose each produces.
@@ -233,6 +241,7 @@ pub fn class_of_refusal(kind: jack_tools::RefusalKind) -> FailureClass {
         jack_tools::RefusalKind::NotRead => FailureClass::FileNotRead,
         jack_tools::RefusalKind::OutOfScope => FailureClass::FileOutOfScope,
         jack_tools::RefusalKind::Stale => FailureClass::FileStale,
+        jack_tools::RefusalKind::EntityOutside => FailureClass::EntityOutside,
         jack_tools::RefusalKind::NoMatch | jack_tools::RefusalKind::NotUnique => {
             FailureClass::EditNoMatch
         }

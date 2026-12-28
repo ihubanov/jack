@@ -420,6 +420,14 @@ pub enum RefusalKind {
     NoMatch,
     /// The `old_string` occurs more than once and `replace_all` is false.
     NotUnique,
+    /// #939: the new text spells an entity (`&amp;`, `&lt;`, `&gt;`, `&quot;`) that stands in CODE
+    /// rather than inside a literal, where the shell or the language wanted the raw character. Its
+    /// own kind so a log can count how often the inner literal state misleads the model, without
+    /// reading the prose.
+    ///
+    /// Answerable without thinking, because the same call sent again UNCHANGED is written, so this
+    /// kind can never trap a model that had a reason.
+    EntityOutside,
 }
 
 impl Outcome {

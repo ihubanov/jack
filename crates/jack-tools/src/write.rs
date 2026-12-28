@@ -39,6 +39,9 @@ pub struct Write {
     /// #680: the session's created-path set. A file this tool writes is one the session made, so
     /// `Read`/`Grep` admit it back without the outside-read switch.
     created: CreatedPaths,
+    /// #939: the last call refused for an entity, so an unchanged resend is written. Shared with
+    /// `Edit` so the hatch covers both tools.
+    entity_memory: crate::edit::RefusalMemory,
 }
 
 impl Write {
@@ -49,7 +52,15 @@ impl Write {
             ledger,
             created: crate::ledger::new_created(),
             history: None,
+            entity_memory: crate::edit::RefusalMemory::default(),
         }
+    }
+
+    /// Share the entity refusal memory with `Edit` (#939).
+    #[must_use]
+    pub fn with_entity_memory(mut self, memory: crate::edit::RefusalMemory) -> Self {
+        self.entity_memory = memory;
+        self
     }
 
     /// Share the session's created-path set (#680).
@@ -184,6 +195,21 @@ impl Tool for Write {
         if let Some(history) = &self.history {
             let before = existed.then_some(original.as_bytes());
             history.snapshot(&path, before);
+        }
+        // #939: an entity standing in code, where the raw character was probably meant. An
+        // unchanged resend is written, so a model that has a reason can never be stuck here.
+        // The prior text carries the whole old file, so rewriting a file that already spells the
+        // entity anywhere is not refused for it.
+        if let Some(hit) =
+            crate::edit::entity_gate(content, &original, &path, Some(crate::edit::CODE))
+        {
+            let fingerprint = crate::edit::entity_fingerprint(&path, &original, content);
+            if !crate::edit::take_resend(&self.entity_memory, &fingerprint) {
+                return Outcome::harness_refusal(
+                    crate::edit::entity_refusal("Write", &hit),
+                    RefusalKind::EntityOutside,
+                );
+            }
         }
         if let Err(err) = std::fs::write(&path, content) {
             return Outcome::error(format!("Write: {file_path}: {err}"));
@@ -796,5 +822,84 @@ mod tests {
             .await;
         assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
         assert_eq!(std::fs::read_to_string(&ok_path).unwrap(), "ok");
+    }
+
+    /// #939 on `Write`: the entity stands in ordinary code of an existing plain-source file, so the
+    /// whole write is refused with its own kind and the file keeps its bytes.
+    #[tokio::test]
+    async fn an_entity_in_code_is_refused_and_the_file_kept() {
+        let target = path("entity-code.rs");
+        std::fs::write(&target, "let a = 1;\n").unwrap();
+        let ledger = new_ledger();
+        ledger::record(&ledger, &target);
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "content": "let a = 1 &amp; 2;\n" }),
+                &ctx(),
+            )
+            .await;
+        assert_eq!(out.refusal(), Some(RefusalKind::EntityOutside), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "let a = 1;\n");
+    }
+
+    /// The resend hatch on `Write` too: the same call again unchanged is written, once.
+    #[tokio::test]
+    async fn the_same_refused_write_sent_again_unchanged_is_written() {
+        let target = path("entity-resend.rs");
+        std::fs::write(&target, "let a = 1;\n").unwrap();
+        let ledger = new_ledger();
+        ledger::record(&ledger, &target);
+        let write = Write::new(ledger);
+        let input =
+            json!({ "file_path": target.to_str().unwrap(), "content": "let a = 1 &amp; 2;\n" });
+
+        assert_eq!(
+            write.call(input.clone(), &ctx()).await.refusal(),
+            Some(RefusalKind::EntityOutside)
+        );
+        let second = write.call(input.clone(), &ctx()).await;
+        let Outcome::Ok { content, .. } = &second else {
+            panic!("the unchanged resend must be written: {second:?}");
+        };
+        assert!(content.contains("was `&` meant?"), "{content}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "let a = 1 &amp; 2;\n"
+        );
+    }
+
+    /// An entity INSIDE a literal is left alone on `Write` as well: a shell line in single quotes
+    /// is the shape the measurement found most often, and it must stay writable on the first call.
+    #[tokio::test]
+    async fn an_entity_inside_a_literal_is_written_through() {
+        let target = path("entity-inside.rs");
+        std::fs::write(&target, "old\n").unwrap();
+        let ledger = new_ledger();
+        ledger::record(&ledger, &target);
+        let body = "grep 'a &amp; b' f\n";
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "content": body }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), body);
+    }
+
+    /// And an entity in a MARKUP file is the norm, so it is written through without a refusal.
+    #[tokio::test]
+    async fn an_entity_in_markup_is_written_through() {
+        let target = path("entity-page.html");
+        std::fs::write(&target, "a\n").unwrap();
+        let ledger = new_ledger();
+        ledger::record(&ledger, &target);
+        let out = Write::new(ledger)
+            .call(
+                json!({ "file_path": target.to_str().unwrap(), "content": "a &amp; b\n" }),
+                &ctx(),
+            )
+            .await;
+        assert!(matches!(out, Outcome::Ok { .. }), "{out:?}");
     }
 }

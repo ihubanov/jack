@@ -115,34 +115,445 @@ pub(crate) fn dotdot_refusal(tool: &str, file_path: &str) -> Option<String> {
 /// Whether the path is a format in which entity spelling is the NORM, so the hint would be noise.
 fn spells_entities(path: &std::path::Path) -> bool {
     matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
+        extension(path).as_deref(),
         Some("html" | "htm" | "xml" | "svg" | "md" | "markdown")
     )
 }
 
-/// #939: ONE advisory line when `new_text` spells an entity the text before it did not, in a file
-/// whose format does not spell entities on purpose.
+/// The only formats that REFUSE. A fixed list, not "everything but markup": in a template, a JSX
+/// or a data file an entity is legitimate or at least uncertain, so those keep the hint alone. The
+/// template families (`.php`, `.tsx`, `.jsx`, `.vue`, `.twig`, `.erb`), `.txt`/`.json`/`.yaml` and a
+/// file with no extension therefore never refuse.
+const REFUSING_EXTENSIONS: &[&str] = &[
+    "rs", "py", "sh", "bash", "zsh", "js", "mjs", "cjs", "ts", "go", "c", "h", "cc", "cpp", "cxx",
+    "hpp", "hh", "java", "rb", "cs", "kt", "kts", "swift", "scala", "dart", "lua", "pl", "pm",
+    "ex", "exs", "nim", "zig", "groovy", "fs", "r", "jl", "hs", "ml", "clj", "el", "lisp", "scm",
+    "vim", "sql",
+];
+
+fn extension(path: &std::path::Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+}
+
+fn refuses_entities(path: &std::path::Path) -> bool {
+    extension(path).is_some_and(|e| REFUSING_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// Which comment syntax the format knows. Ruled: a comment counts as INSIDE — an apostrophe or an
+/// entity in prose is not code — so both are written through with the hint.
+#[derive(Clone, Copy, PartialEq)]
+enum Comment {
+    Slash,
+    Hash,
+    Block,
+}
+
+fn comments_for(path: &std::path::Path) -> &'static [Comment] {
+    match extension(path).as_deref() {
+        Some(
+            "rs" | "js" | "mjs" | "cjs" | "ts" | "go" | "c" | "h" | "cc" | "cpp" | "cxx" | "hpp"
+            | "hh" | "java" | "cs" | "kt" | "kts" | "swift" | "scala" | "dart" | "zig" | "groovy"
+            | "fs" | "jl",
+        ) => &[Comment::Slash, Comment::Block],
+        Some(
+            "py" | "sh" | "bash" | "zsh" | "rb" | "pl" | "pm" | "ex" | "exs" | "nim" | "r" | "el"
+            | "lisp" | "scm" | "vim",
+        ) => &[Comment::Hash],
+        _ => &[],
+    }
+}
+
+/// The entities #939 knows, with the character each one was probably meant to be.
+const ENTITIES: &[(&str, char)] = &[
+    ("&amp;", '&'),
+    ("&lt;", '<'),
+    ("&gt;", '>'),
+    ("&quot;", '"'),
+];
+
+/// The first entity `new_text` spells that `prior` did not — the one the hint names.
+fn first_new_entity(new_text: &str, prior: &str) -> Option<(&'static str, char)> {
+    ENTITIES
+        .iter()
+        .copied()
+        .find(|(e, _)| new_text.contains(e) && !prior.contains(e))
+}
+
+/// #939: the one gate both tools ask. `None` when the call is written.
 ///
-/// The usual case is a model writing `&amp;` into a `.rs` file where a literal `&` was meant. The
-/// FIRST entity found wins, so the line stays one line. It never changes the text and never refuses
-/// — the write has already happened by the time this is called.
+/// `start` is the scan state at the point `new_text` begins: `None` when it cannot be decided, and
+/// the ruling is that an undecidable place is WRITTEN (with the hint), never refused. `Write` always
+/// passes `Some(Inner::Code)`; `Edit` derives it from the file text before the `old_string` match.
+pub(crate) fn entity_gate(
+    new_text: &str,
+    prior: &str,
+    path: &std::path::Path,
+    start: Option<Inner>,
+) -> Option<EntityHit> {
+    if !refuses_entities(path) || first_new_entity(new_text, prior).is_none() {
+        return None;
+    }
+    entity_in_code(new_text, path, start?)
+}
+
+/// #939: ONE advisory line when `new_text` spells an entity the text before it did not.
+///
+/// This is INDEPENDENT of the gate: the gate refuses an entity in code, but an entity inside a
+/// literal, in a template, or at an undecidable place is written — and the hint is the only warning
+/// it gets. Only a markup file, where an entity is the norm, gets no line.
+///
+/// The FIRST new entity wins, so the line stays one line. It never changes the text and never
+/// refuses; the write has already happened by the time this is called.
 pub(crate) fn entity_hint(new_text: &str, prior: &str, path: &std::path::Path) -> Option<String> {
     if spells_entities(path) {
         return None;
     }
-    const ENTITIES: &[(&str, char)] = &[
-        ("&amp;", '&'),
-        ("&lt;", '<'),
-        ("&gt;", '>'),
-        ("&quot;", '"'),
-    ];
-    ENTITIES.iter().find_map(|(entity, meant)| {
-        (new_text.contains(entity) && !prior.contains(entity))
-            .then(|| format!("\nThis text contains `{entity}`: was `{meant}` meant?"))
-    })
+    let (entity, meant) = first_new_entity(new_text, prior)?;
+    Some(format!(
+        "\nThis text contains `{entity}`: was `{meant}` meant?"
+    ))
+}
+
+/// Where the scan stands. `Code` is the only state in which an entity is a mistake; every other
+/// state is inside something and written through with the hint.
+///
+/// `Nested` is the inside of a `$( )` or a backtick span within a double-quoted string: everything
+/// there is inside the outer literal. The comment and raw states are inside too — a comment is ruled
+/// as inside, and an apostrophe in prose must not open a string.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Inner {
+    Code,
+    Double,
+    Single,
+    Backtick,
+    Nested,
+    LineComment,
+    BlockComment,
+    /// A raw or triple-quoted run: `q` closes it, once `n` of the `fill` char follow.
+    RawOpen {
+        q: u8,
+        fill: u8,
+        n: usize,
+    },
+}
+
+/// The state a `Write` starts in: a whole-file write replaces the file, so its text begins in code.
+pub(crate) const CODE: Inner = Inner::Code;
+
+/// One entity found standing in code.
+pub(crate) struct EntityHit {
+    /// The entity as it was spelled, for the refusal to name.
+    entity: &'static str,
+    /// The character it probably stood for.
+    meant: char,
+    /// The line it stood on, clipped, so the model sees its own text.
+    line: String,
+}
+
+/// The variable that names the recorded #939 case file, read only by the ignored replay test. It
+/// lives here and not inside the test module because the self-map scans a file's PRODUCTION region
+/// only, so a name spelled solely under `#[cfg(test)]` can never reach it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const CASES_ENV: &str = "JACK_939_CASES";
+
+/// #939: the first entity in `new_text` that stands in CODE.
+///
+/// The bytes are walked with a quote state, so an entity inside `'…'`, `"…"`, a backtick span or a
+/// `$( )` within one is inside a literal and passes. A backslash escapes the next byte inside a
+/// literal — including a line-ending one, which is what carries a continued string over a line — but
+/// there is no escape in code.
+///
+/// The format facts the scan needs, resolved ONCE per call: `extension()` allocates, so asking it
+/// again for every byte is what made a 1 MB file take 300 ms.
+struct Syntax {
+    comments: &'static [Comment],
+    raw: Raw,
+}
+
+/// Which raw run a format opens, if any.
+#[derive(PartialEq)]
+enum Raw {
+    None,
+    Py,
+    Rs,
+}
+
+fn syntax(path: &std::path::Path) -> Syntax {
+    let raw = match extension(path).as_deref() {
+        Some("py") => Raw::Py,
+        Some("rs") => Raw::Rs,
+        _ => Raw::None,
+    };
+    Syntax {
+        comments: comments_for(path),
+        raw,
+    }
+}
+
+/// The scan state of `file_text` at byte `until`, walked from CODE (a file begins in code) with the
+/// format's own comment syntax. This is how an `Edit` learns where its new text begins: an edit into
+/// the middle of a multi-line string, a raw string or a heredoc starts INSIDE it and must not be
+/// refused there. A `Write` has no file to walk — it passes [`CODE`] to `entity_gate` instead.
+pub(crate) fn state_at(file_text: &str, until: usize, path: &std::path::Path) -> Inner {
+    let bytes = file_text.as_bytes();
+    let syn = syntax(path);
+    let mut inner = Inner::Code;
+    let mut i = 0;
+    while i < until.min(bytes.len()) {
+        match step(bytes, &mut i, inner, &syn) {
+            Some(next) => inner = next,
+            None => break,
+        }
+    }
+    // A caller only cares whether it is code, and `Nested`/raw/comment all mean "inside".
+    inner
+}
+
+/// One scanner step: advances `i` by at least one, returns the state the scan goes on in.
+fn step(bytes: &[u8], i: &mut usize, inner: Inner, syn: &Syntax) -> Option<Inner> {
+    let c = bytes[*i];
+    let next = match inner {
+        Inner::Code => {
+            if let Some((n, block)) = comment_open(bytes, *i, syn) {
+                *i += n;
+                return Some(if block {
+                    Inner::BlockComment
+                } else {
+                    Inner::LineComment
+                });
+            }
+            // Python triple quotes and Rust raw strings open a run that may cross lines.
+            if let Some((skip, q, fill, n)) = raw_open(bytes, *i, syn) {
+                *i += skip;
+                return Some(Inner::RawOpen { q, fill, n });
+            }
+            let next = match c {
+                b'"' => Inner::Double,
+                b'\'' => Inner::Single,
+                b'`' => Inner::Backtick,
+                _ => Inner::Code,
+            };
+            *i += 1;
+            next
+        }
+        Inner::RawOpen { q, fill, n } => {
+            if c == q
+                && bytes.len() - *i > n
+                && bytes[*i + 1..*i + 1 + n].iter().all(|b| *b == fill)
+            {
+                *i += n + 1;
+                return Some(Inner::Code);
+            }
+            *i += 1;
+            Inner::RawOpen { q, fill, n }
+        }
+        Inner::LineComment => {
+            *i += 1;
+            if c == b'\n' {
+                Inner::Code
+            } else {
+                Inner::LineComment
+            }
+        }
+        Inner::BlockComment => {
+            if bytes[*i..].starts_with(b"*/") {
+                *i += 2;
+                return Some(Inner::Code);
+            }
+            *i += 1;
+            Inner::BlockComment
+        }
+        // The shell and Rust both know no escape inside single quotes.
+        Inner::Single => {
+            *i += 1;
+            if c == b'\'' {
+                Inner::Code
+            } else {
+                Inner::Single
+            }
+        }
+        // Inside double quotes a backtick is a markdown code span (a doc comment) or a shell
+        // substitution: the ruling counts it as inside either way, so it never closes the string.
+        Inner::Double => {
+            if c == b'\\' {
+                *i += 2;
+                return Some(inner);
+            }
+            if bytes[*i..].starts_with(b"$(") {
+                *i += 2;
+                return Some(Inner::Nested);
+            }
+            *i += 1;
+            if c == b'"' {
+                Inner::Code
+            } else {
+                inner
+            }
+        }
+        Inner::Backtick => {
+            if c == b'\\' {
+                *i += 2;
+                return Some(inner);
+            }
+            *i += 1;
+            if c == b'`' {
+                Inner::Code
+            } else {
+                inner
+            }
+        }
+        Inner::Nested => {
+            *i += 1;
+            if c == b')' {
+                Inner::Double
+            } else {
+                Inner::Nested
+            }
+        }
+    };
+    Some(next)
+}
+
+/// The comment opener at `i`, as the bytes it takes and whether it runs over lines.
+fn comment_open(bytes: &[u8], i: usize, syn: &Syntax) -> Option<(usize, bool)> {
+    let two = cbytes(bytes, i);
+    if two == b"//" && syn.comments.contains(&Comment::Slash) {
+        return Some((2, false));
+    }
+    if two == b"/*" && syn.comments.contains(&Comment::Block) {
+        return Some((2, true));
+    }
+    // A one-byte opener: checked against ONE byte, since `#` never fills the two-byte slice.
+    if bytes.get(i) == Some(&b'#') && syn.comments.contains(&Comment::Hash) {
+        return Some((1, false));
+    }
+    None
+}
+
+fn cbytes(bytes: &[u8], i: usize) -> &[u8] {
+    &bytes[i..(i + 2).min(bytes.len())]
+}
+
+/// An opener that runs over lines: Python `'''`/`"""` or a Rust `r"…"`/`r#"…"#`.
+/// Returns (bytes to skip, closing char, the repeated char that closes it, how many of those).
+fn raw_open(bytes: &[u8], i: usize, syn: &Syntax) -> Option<(usize, u8, u8, usize)> {
+    match syn.raw {
+        Raw::None => None,
+        Raw::Py => {
+            let q = *bytes.get(i)?;
+            if q != b'"' && q != b'\'' {
+                return None;
+            }
+            // Only a TRIPLE is a run; a single quote is the ordinary state.
+            if bytes[i..].starts_with(&[q, q, q]) {
+                Some((3, q, q, 2))
+            } else {
+                None
+            }
+        }
+        Raw::Rs => {
+            let mut k = i;
+            if bytes.get(k) == Some(&b'b') || bytes.get(k) == Some(&b'c') {
+                k += 1;
+            }
+            if bytes.get(k) != Some(&b'r') {
+                return None;
+            }
+            let mut hashes = 0;
+            k += 1;
+            while bytes.get(k) == Some(&b'#') {
+                hashes += 1;
+                k += 1;
+            }
+            (bytes.get(k) == Some(&b'"')).then(|| (k - i + 1, b'"', b'#', hashes))
+        }
+    }
+}
+
+/// Read ONE state step from `text` at the point `new_text` begins: the state a scan would be in
+/// after the text before the `old_string` match. `None` when the match is not in the file, which is
+/// the undecidable case the ruling writes.
+pub(crate) fn start_state(
+    file_text: &str,
+    old_string: &str,
+    path: &std::path::Path,
+) -> Option<Inner> {
+    let at = file_text.find(old_string)?;
+    Some(state_at(file_text, at, path))
+}
+
+/// The first entity in `new_text` that stands in CODE, from state `start`.
+pub(crate) fn entity_in_code(
+    new_text: &str,
+    path: &std::path::Path,
+    start: Inner,
+) -> Option<EntityHit> {
+    let bytes = new_text.as_bytes();
+    let syn = syntax(path);
+    let mut inner = start;
+    let mut i = 0;
+    while i < bytes.len() {
+        if inner == Inner::Code {
+            if let Some((entity, meant)) = ENTITIES
+                .iter()
+                .find(|(entity, _)| bytes[i..].starts_with(entity.as_bytes()))
+                .copied()
+            {
+                let start = new_text[..i].rfind('\n').map_or(0, |n| n + 1);
+                let end = new_text[i..].find('\n').map_or(new_text.len(), |n| i + n);
+                return Some(EntityHit {
+                    entity,
+                    meant,
+                    line: new_text[start..end].trim().chars().take(160).collect(),
+                });
+            }
+        }
+        inner = step(bytes, &mut i, inner, &syn)?;
+    }
+    None
+}
+
+/// The refusal for an entity in code. Names the offending value and the rule, as every refusal does.
+pub(crate) fn entity_refusal(tool: &str, hit: &EntityHit) -> String {
+    let entity = hit.entity;
+    let meant = hit.meant;
+    format!(
+        "<tool_use_error>{tool}: the new text spells `{entity}` in code, where the raw `{meant}` was \
+         probably meant. Anything outside a literal (`'…'`, `\"…\"`, a backtick span, a `$( )` inside \
+         one) counts as code and an entity there is written through as those bytes. Nothing was \
+         changed yet.\nLine:\n  {}\nSend the same call again unchanged to write it anyway.\
+         \n</tool_use_error>",
+        hit.line
+    )
+}
+
+/// #939: the last call refused for an entity, so the same call sent again unchanged can be written.
+///
+/// Held in the tool behind a mutex rather than derived from the text: "again" is a fact about the
+/// call ORDER, and the model that has a reason must never be able to get stuck on this refusal.
+pub(crate) type RefusalMemory = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
+/// The identity of one call for [`RefusalMemory`]: the path, the old text and the new text.
+pub(crate) fn entity_fingerprint(path: &std::path::Path, old: &str, new: &str) -> String {
+    format!("{}\u{0}{old}\u{0}{new}", path.display())
+}
+
+/// Whether `fingerprint` is the call that was just refused, taking the slot either way.
+///
+/// Returns true when this is the unchanged resend, and clears the memory so a third identical call
+/// is refused again — the hatch is a single retry, not a standing exemption.
+pub(crate) fn take_resend(memory: &RefusalMemory, fingerprint: &str) -> bool {
+    let Ok(mut slot) = memory.lock() else {
+        return false;
+    };
+    if slot.as_deref() == Some(fingerprint) {
+        *slot = None;
+        return true;
+    }
+    *slot = Some(fingerprint.to_string());
+    false
 }
 
 /// Emit the self-diagnosing `--debug` line for a read-before-write refusal (#780).
@@ -573,6 +984,8 @@ pub struct Edit {
     /// pre-edit bytes are captured before the write so `/rewind` can restore it (#232).
     history: Option<Arc<SessionHistory>>,
     description: String,
+    /// #939: the last call refused for an entity, so an unchanged resend is written instead.
+    entity_memory: RefusalMemory,
 }
 
 impl Edit {
@@ -593,7 +1006,16 @@ impl Edit {
             created: crate::ledger::new_created(),
             history: None,
             description: crate::description::edit(env),
+            entity_memory: RefusalMemory::default(),
         }
+    }
+
+    /// Share the entity refusal memory with `Write`, so an unchanged resend is written through
+    /// whichever tool sent it (#939).
+    #[must_use]
+    pub fn with_entity_memory(mut self, memory: RefusalMemory) -> Self {
+        self.entity_memory = memory;
+        self
     }
 
     /// Share the session's created-path set (#680).
@@ -790,6 +1212,21 @@ impl Tool for Edit {
                 did_show,
                 RefusalKind::NotUnique,
             );
+        }
+
+        // #939: an entity standing in code, where the raw character was probably meant. The state
+        // the new text begins in comes from the FILE, up to the match — an edit into the middle of
+        // a multi-line string, a raw string or a heredoc starts inside it and must not be refused.
+        // Where that cannot be decided (the match is not found) the call is written, with the hint.
+        let start = start_state(&original, old_string, &path);
+        if let Some(hit) = entity_gate(new_string, old_string, &path, start) {
+            let fingerprint = entity_fingerprint(&path, old_string, new_string);
+            if !take_resend(&self.entity_memory, &fingerprint) {
+                return Outcome::harness_refusal(
+                    entity_refusal("Edit", &hit),
+                    RefusalKind::EntityOutside,
+                );
+            }
         }
 
         let updated = if replace_all {
@@ -1216,20 +1653,24 @@ mod tests {
     }
 
     /// #939 part 2: a new string that spells an entity the old one did not, in a plain-source
-    /// file, gets ONE advisory line. The write still lands and the text itself is untouched.
+    /// file, gets ONE advisory line. Part 1 refuses the first call, so the line rides the unchanged
+    /// resend; the text itself is untouched by the hint.
     #[tokio::test]
     async fn an_entity_in_the_new_text_gets_one_advisory_line() {
         let path = file("hint.rs", "let a = 1 + 2;\n");
         let ledger = new_ledger();
         ledger::record(&ledger, &path);
-        let out = Edit::new(ledger)
-            .call(
-                json!({ "file_path": path.to_str().unwrap(), "old_string": "1 + 2", "new_string": "a &amp; b" }),
-                &ctx(),
-            )
-            .await;
+        let edit = Edit::new(ledger);
+        let input = json!({ "file_path": path.to_str().unwrap(), "old_string": "1 + 2", "new_string": "a &amp; b" });
+        let first = edit.call(input.clone(), &ctx()).await;
+        assert_eq!(
+            first.refusal(),
+            Some(RefusalKind::EntityOutside),
+            "part 1 refuses it first: {first:?}"
+        );
+        let out = edit.call(input, &ctx()).await;
         let Outcome::Ok { content, .. } = &out else {
-            panic!("an advisory line never refuses: {out:?}");
+            panic!("the resend is written: {out:?}");
         };
         assert!(content.contains("was `&` meant?"), "{content}");
         assert_eq!(
@@ -2315,5 +2756,447 @@ mod tests {
         assert!(read_would_refuse_limits(&path), "a NUL byte is binary");
         let text = file("unreadable-txt", "present\n");
         assert!(!read_would_refuse_limits(&text), "plain text is readable");
+    }
+
+    /// #939 part 1, shape 1 — the shape the measurement found most: an entity standing in ORDINARY
+    /// CODE of a `.rs` file. Refused, with its own typed kind, naming the offending value and the
+    /// rule, showing the model's own line, and nothing written.
+    #[tokio::test]
+    async fn an_entity_in_code_is_refused_with_its_own_kind() {
+        let path = file("refuse-code.rs", "let a = 1 + 2;\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "1 + 2", "new_string": "a &amp; b" }),
+                &ctx(),
+            )
+            .await;
+        assert_eq!(out.refusal(), Some(RefusalKind::EntityOutside), "{out:?}");
+        let Outcome::Error { message, .. } = &out else {
+            panic!("expected the refusal, got {out:?}");
+        };
+        assert!(message.contains("`&amp;`"), "names the value: {message}");
+        assert!(
+            message.contains("raw `&`"),
+            "names what was meant: {message}"
+        );
+        assert!(message.contains("a &amp; b"), "shows the line: {message}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "let a = 1 + 2;\n",
+            "nothing was written"
+        );
+    }
+
+    /// #939 condition 2: the SAME call sent again UNCHANGED is written, so a model that insists for
+    /// a reason can never get stuck. The hint rides on that write, once. The memory is a single
+    /// retry and not a standing exemption, so a third identical call is refused again.
+    #[tokio::test]
+    async fn the_same_refused_call_sent_again_unchanged_is_written() {
+        let path = file("resend.rs", "let a = 1 + 2;\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let edit = Edit::new(ledger);
+        let input = json!({ "file_path": path.to_str().unwrap(), "old_string": "1 + 2", "new_string": "a &amp; b" });
+
+        let first = edit.call(input.clone(), &ctx()).await;
+        assert_eq!(
+            first.refusal(),
+            Some(RefusalKind::EntityOutside),
+            "{first:?}"
+        );
+
+        let second = edit.call(input.clone(), &ctx()).await;
+        let Outcome::Ok { content, .. } = &second else {
+            panic!("the unchanged resend must be written: {second:?}");
+        };
+        assert!(
+            content.contains("was `&` meant?"),
+            "and says why: {content}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "let a = a &amp; b;\n"
+        );
+
+        // A different call now, so the memory must not carry over: the anchor is one the second
+        // write left behind, and the new text spells another entity.
+        let third = edit
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "b;", "new_string": "b &amp; c;" }),
+                &ctx(),
+            )
+            .await;
+        assert_eq!(
+            third.refusal(),
+            Some(RefusalKind::EntityOutside),
+            "one retry, not an exemption: {third:?}"
+        );
+    }
+
+    /// #939 shapes 2-5 — every place an entity is INSIDE a literal, so it is written through
+    /// untouched. Each row is a whole new string, so its opening quote is part of the text.
+    #[tokio::test]
+    async fn an_entity_inside_a_literal_is_written() {
+        let rows = [
+            ("single", "echo 'a &amp; b'\n"),
+            ("double", "echo \"a &amp; b\"\n"),
+            ("backtick", "echo `a &amp; b`\n"),
+            // inside `$( )` within double quotes is still inside, even its own code
+            ("nested", "echo \"x $(a &amp; b)\"\n"),
+            // a literal run on over the line by a trailing bare backslash keeps going
+            ("continued", "x = \"abc \\\n&amp; z\"\n"),
+        ];
+        for (name, new_text) in rows {
+            let path = file(&format!("inside-{name}.rs"), "PLACEHOLDER");
+            let ledger = new_ledger();
+            ledger::record(&ledger, &path);
+            let out = Edit::new(ledger)
+                .call(
+                    json!({ "file_path": path.to_str().unwrap(), "old_string": "PLACEHOLDER", "new_string": new_text }),
+                    &ctx(),
+                )
+                .await;
+            assert!(
+                matches!(out, Outcome::Ok { .. }),
+                "{name}: an entity inside a literal must not refuse: {out:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), new_text, "{name}");
+        }
+    }
+
+    /// Fault 1: the start state comes from the FILE, not from a hard-coded `Code`. An edit landing
+    /// in the middle of a multi-line string is inside one and must be written through.
+    #[tokio::test]
+    async fn an_edit_inside_a_multi_line_string_is_written() {
+        let body = "fn f() {\n    let s = \"one\n    two\n    three\";\n}\n";
+        let path = file("mid-string.rs", body);
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "    two", "new_string": "    four &amp; five" }),
+                &ctx(),
+            )
+            .await;
+        assert!(
+            matches!(out, Outcome::Ok { .. }),
+            "inside a multi-line string is inside: {out:?}"
+        );
+    }
+
+    /// Fault 1, the other side: the same entity in CODE is still refused, so reading the start state
+    /// did not simply switch the gate off.
+    #[tokio::test]
+    async fn an_entity_in_code_after_a_closed_string_is_still_refused() {
+        let body = "fn f() {\n    let s = \"x\";\n    let a = 1 + 2;\n}\n";
+        let path = file("after-string.rs", body);
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "1 + 2", "new_string": "a &amp; b" }),
+                &ctx(),
+            )
+            .await;
+        assert_eq!(out.refusal(), Some(RefusalKind::EntityOutside), "{out:?}");
+    }
+
+    /// Fault 1, undecidable: the `old_string` is not in the file, so the start cannot be read and the
+    /// call is WRITTEN — with the hint, which is the only warning it gets.
+    ///
+    /// Rowed on the two functions directly rather than through `Edit::call`: an `old_string` absent
+    /// from the file fails with "String to replace not found" before the entity rule is ever asked,
+    /// so this state cannot be driven through the tool. `None` and an unmatched `prior` are that
+    /// shape: the gate declines and the hint carries the warning.
+    #[test]
+    fn an_undecidable_start_gives_no_entity_gate_but_the_entity_hint() {
+        let path = std::path::Path::new("undecidable.rs");
+        assert!(
+            entity_gate("a &amp; b", "1 + 2", path, None).is_none(),
+            "an unreadable start is written rather than refused"
+        );
+        let hint = entity_hint("a &amp; b", "1 + 2", path).expect("the hint is the only warning");
+        assert!(hint.contains("was `&` meant?"), "with the hint: {hint}");
+    }
+
+    /// Fault 2: only the fixed source list refuses. In each of these an entity is right or at least
+    /// uncertain, so the call is written and only carries the hint.
+    #[tokio::test]
+    async fn a_non_source_extension_is_written_with_the_hint() {
+        let rows = [
+            ("page.php", "a &amp; b"),
+            ("view.tsx", "a &amp; b"),
+            ("view.jsx", "a &amp; b"),
+            ("page.vue", "a &amp; b"),
+            ("data.json", "{\"a\": \"&amp;\"}"),
+            ("conf.yaml", "k: &amp;"),
+            ("notes.txt", "a &amp; b"),
+            ("noext", "a &amp; b"),
+        ];
+        for (name, content) in rows {
+            let path = file(name, "PLACEHOLDER");
+            let ledger = new_ledger();
+            ledger::record(&ledger, &path);
+            let out = Edit::new(ledger)
+                .call(
+                    json!({ "file_path": path.to_str().unwrap(), "old_string": "PLACEHOLDER", "new_string": content }),
+                    &ctx(),
+                )
+                .await;
+            let Outcome::Ok { content: msg, .. } = &out else {
+                panic!("{name}: a non-source extension is written: {out:?}");
+            };
+            assert!(
+                msg.contains("was `&` meant?"),
+                "{name}: and still gets the hint: {msg}"
+            );
+        }
+    }
+
+    /// Fault 3: a comment counts as INSIDE, so an entity in prose is written — and so is an
+    /// apostrophe there, which must not open a string.
+    #[tokio::test]
+    async fn an_entity_in_a_comment_is_written() {
+        let rows = [
+            ("line-rs", "comments.rs", "// a &amp; b\n"),
+            ("block-rs", "blocks.rs", "/* a &amp; b */\n"),
+            ("hash-py", "hash.py", "# a &amp; b\n"),
+            (
+                "apostrophe",
+                "apos.rs",
+                "// the operator's `cd` &amp; cwd\n",
+            ),
+        ];
+        for (name, file_name, new_text) in rows {
+            let path = file(file_name, "PLACEHOLDER");
+            let ledger = new_ledger();
+            ledger::record(&ledger, &path);
+            let out = Edit::new(ledger)
+                .call(
+                    json!({ "file_path": path.to_str().unwrap(), "old_string": "PLACEHOLDER", "new_string": new_text }),
+                    &ctx(),
+                )
+                .await;
+            assert!(
+                matches!(out, Outcome::Ok { .. }),
+                "{name}: a comment is inside: {out:?}"
+            );
+        }
+    }
+
+    /// Fault 3, said plainly: the scanner knows `//`, `/* */` and `#` and nothing else, so a Rust
+    /// LIFETIME (`'a`) opens a single-quote state that only closes at the next apostrophe. It
+    /// therefore MISSES — the call is written and the hint is the only warning — and this row pins
+    /// that this is a miss and not a refusal.
+    #[tokio::test]
+    async fn a_lifetime_makes_the_scan_miss_and_the_call_is_still_written() {
+        let path = file("lifetime.rs", "fn f<'a>(s: &'a str) {}\n");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "fn f<'a>", "new_string": "fn f<'a, 'b>(\"x &amp; y\")" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Ok { content, .. } = &out else {
+            panic!("a miss is a write, never a refusal: {out:?}");
+        };
+        assert!(content.contains("was `&` meant?"), "{content}");
+    }
+
+    /// Fault 4: the hint is NOT the gate. An entity inside a literal is written, and that write
+    /// still carries the warning.
+    #[tokio::test]
+    async fn an_entity_inside_a_literal_still_gets_the_hint() {
+        let path = file("hint-literal.rs", "PLACEHOLDER");
+        let ledger = new_ledger();
+        ledger::record(&ledger, &path);
+        let out = Edit::new(ledger)
+            .call(
+                json!({ "file_path": path.to_str().unwrap(), "old_string": "PLACEHOLDER", "new_string": "echo 'a &amp; b'\n" }),
+                &ctx(),
+            )
+            .await;
+        let Outcome::Ok { content, .. } = &out else {
+            panic!("inside a literal is written: {out:?}");
+        };
+        assert!(content.contains("was `&` meant?"), "{content}");
+    }
+
+    /// Fault 5: a run that opens a raw/triple/template string and crosses lines is inside.
+    #[tokio::test]
+    async fn an_entity_inside_a_raw_or_triple_string_is_written() {
+        let rows = [
+            ("rust-raw", "raw.rs", "let s = r\"one\ntwo &amp; three\";\n"),
+            (
+                "rust-hashes",
+                "hashes.rs",
+                "let s = r#\"one\ntwo &amp; three\"#;\n",
+            ),
+            (
+                "py-triple",
+                "triple.py",
+                "s = \"\"\"one\ntwo &amp; three\"\"\"\n",
+            ),
+            (
+                "py-triple-single",
+                "triple2.py",
+                "s = '''one\ntwo &amp; three'''\n",
+            ),
+            (
+                "js-template",
+                "template.ts",
+                "const s = `one\ntwo &amp; three`;\n",
+            ),
+        ];
+        for (name, file_name, new_text) in rows {
+            let path = file(file_name, "PLACEHOLDER");
+            let ledger = new_ledger();
+            ledger::record(&ledger, &path);
+            let out = Edit::new(ledger)
+                .call(
+                    json!({ "file_path": path.to_str().unwrap(), "old_string": "PLACEHOLDER", "new_string": new_text }),
+                    &ctx(),
+                )
+                .await;
+            assert!(
+                matches!(out, Outcome::Ok { .. }),
+                "{name}: a raw run is inside: {out:?}"
+            );
+        }
+    }
+
+    /// Fault 6: the measurement, with THIS code. The 100 cases stay on the machine; each row of the
+    /// file is `refused<TAB>start<TAB>new_text` (start empty = undecidable) and the test replays it
+    /// through the real gate. Ignored by default, since it needs the file.
+    ///
+    /// `JACK_939_CASES=<file> cargo test -p jack-tools --lib the_case_file -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "needs JACK_939_CASES"]
+    async fn the_case_file_is_replayed_through_the_gate() {
+        let Ok(cases) = std::env::var(CASES_ENV) else {
+            panic!("set {CASES_ENV} to the case file");
+        };
+        let text = std::fs::read_to_string(&cases).unwrap();
+        let (mut wrong, mut refused, mut total) = (0, 0, 0);
+        for (n, row) in text.lines().enumerate() {
+            let mut f = row.split('\t');
+            let (Some(expect), Some(start), Some(new)) = (f.next(), f.next(), f.next()) else {
+                continue;
+            };
+            total += 1;
+            let path = std::path::Path::new("case.rs");
+            let from = match start {
+                "code" => Some(Inner::Code),
+                "double" => Some(Inner::Double),
+                "single" => Some(Inner::Single),
+                "backtick" => Some(Inner::Backtick),
+                _ => None,
+            };
+            let got = entity_gate(new, "", path, from).is_some();
+            if got {
+                refused += 1;
+            }
+            if (got && expect != "refuse") || (!got && expect == "refuse") {
+                wrong += 1;
+                println!("{:03} WRONG expect={expect} start={start} {new}", n + 1);
+                if wrong > 1 {
+                    break;
+                }
+            }
+        }
+        println!("cases {total}: refuse {refused}, wrong {wrong}");
+        assert!(wrong <= 1, "{wrong} wrong of {total}");
+    }
+
+    /// The scan must be linear and must always ADVANCE. The endless loop that froze a real session
+    /// was a branch that returned without raising `i`; these rows pin the awkward shapes and a time
+    /// limit, so a spin or a re-walk shows up here instead of at an operator's Edit.
+    fn timed(name: &str, new_text: &str, start: Inner, path: &std::path::Path) {
+        let began = std::time::Instant::now();
+        let _ = entity_in_code(new_text, path, start);
+        // A `start_state` walk as well, which is what `Edit` runs before the scan.
+        if let Some(at) = new_text.find('\n') {
+            let _ = state_at(new_text, at, path);
+        }
+        let took = began.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(200),
+            "{name}: {took:?} is over the 200 ms limit"
+        );
+    }
+
+    #[test]
+    fn the_scan_stays_linear_on_a_megabyte_of_quotes() {
+        let text = "\"".repeat(1024 * 1024);
+        timed(
+            "all quotes",
+            &text,
+            Inner::Code,
+            std::path::Path::new("big.rs"),
+        );
+    }
+
+    #[test]
+    fn the_scan_stays_linear_on_a_megabyte_of_multibyte_text() {
+        // 3-byte characters, so every index is a byte and some land mid-character.
+        let text = "ä".repeat(350_000);
+        timed(
+            "multibyte",
+            &text,
+            Inner::Code,
+            std::path::Path::new("big.rs"),
+        );
+    }
+
+    #[test]
+    fn a_text_ending_in_a_backslash_ends_the_walk() {
+        let text = format!("{}\\", "\"x".repeat(500_000));
+        timed(
+            "trailing backslash",
+            &text,
+            Inner::Double,
+            std::path::Path::new("big.rs"),
+        );
+        timed(
+            "trailing backslash, code",
+            &text,
+            Inner::Code,
+            std::path::Path::new("big.rs"),
+        );
+    }
+
+    #[test]
+    fn a_raw_run_left_open_to_the_end_ends_the_walk() {
+        let text = format!("r#\"{}", "x".repeat(500_000));
+        timed(
+            "open raw string",
+            &text,
+            Inner::Code,
+            std::path::Path::new("big.rs"),
+        );
+    }
+
+    #[test]
+    fn an_empty_needle_reads_the_state_at_the_start() {
+        let path = std::path::Path::new("empty.rs");
+        assert_eq!(start_state("abc\n", "", path), Some(Inner::Code));
+        assert_eq!(start_state("\"abc\n", "", path), Some(Inner::Code));
+    }
+
+    /// The shortest possible input, and one that opens a run and never closes it.
+    #[test]
+    fn a_tiny_or_unclosed_text_terminates() {
+        for text in [
+            "", "\\", "\"", "'", "`", "r#\"", "\"\"\"", "#", "//", "/*", "x",
+        ] {
+            for start in [Inner::Code, Inner::Double, Inner::Single, Inner::Backtick] {
+                let _ = entity_in_code(text, std::path::Path::new("tiny.rs"), start);
+                let _ = entity_in_code(text, std::path::Path::new("tiny.py"), start);
+            }
+        }
     }
 }
