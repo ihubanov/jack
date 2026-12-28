@@ -35,6 +35,9 @@ use serde_json::{json, Value};
 pub const PROJECTS_DIR: &str = "projects";
 /// The file extension of a transcript (spec §1).
 pub const TRANSCRIPT_EXT: &str = "jsonl";
+/// #981: the side file that types the paths Jack handed this session out, one per line. Beside the
+/// transcript, like `.reports.consumed`, and read on a resume instead of the prose.
+pub const TRANSCRIPT_HANDED_OUT_EXT: &str = "handed-out";
 
 /// One parsed transcript record, kept only as far as resume needs it.
 enum Record {
@@ -731,6 +734,19 @@ impl SessionStore {
         jack_config::report_tightened(privacy, self.home());
         fs::create_dir_all(self.project_dir())?;
         fs::copy(&parent, self.transcript_path(new_id))?;
+        // #981: the fork continues the parent's transcript, so it must continue the hand-out record
+        // beside it too — otherwise the copied "the rest is in <path>" lines point at files the
+        // fork no longer admits. Best-effort: a parent that predates the record has none.
+        let parent_record = self
+            .transcript_path(parent_id)
+            .with_extension(TRANSCRIPT_HANDED_OUT_EXT);
+        if parent_record.is_file() {
+            fs::copy(
+                &parent_record,
+                self.transcript_path(new_id)
+                    .with_extension(TRANSCRIPT_HANDED_OUT_EXT),
+            )?;
+        }
         Session::open(self.clone(), new_id, Some(new_id))
     }
 
@@ -760,6 +776,10 @@ impl SessionStore {
             self.lock_path(id),
             self.report_log_path(id),
             self.graph_path(id),
+            // #981: the handed-out record is id-keyed and derived the same way, so a delete takes
+            // it too — a reused id must not inherit the old session's admissions.
+            self.transcript_path(id)
+                .with_extension(TRANSCRIPT_HANDED_OUT_EXT),
         ] {
             if let Err(err) = fs::remove_file(&path) {
                 if err.kind() != io::ErrorKind::NotFound && failure.is_none() {
@@ -1423,6 +1443,12 @@ impl Session {
         // cue to refuse (naming the holder) or to fork instead.
         let lock = Some(Arc::new(store.lock_session(id)?));
         let path = store.transcript_path(id);
+        // #981: point the handed-out record at THIS session and forget any other one. The set is
+        // process memory, and one process can hold two sessions (`/resume`, `/clear`, a fork), so
+        // without the clear session A's paths would be admitted in session B — perhaps another
+        // project. Installed for every open, new session included, so the record always matches
+        // the transcript being written.
+        jack_tools::open_handed_out_store(path.with_extension(TRANSCRIPT_HANDED_OUT_EXT));
 
         // #850 (854.md F1): the budget belongs to the TRANSCRIPT, not to this handle. Initialised
         // to zero below, every `--resume` and every fork handed out a fresh 32 MiB, so the cap
@@ -1439,6 +1465,11 @@ impl Session {
         ): (Option<String>, Option<String>, usize, usize, usize, usize) = match existing {
             Some(_) if path.is_file() => {
                 let (_, last, last_asst) = Self::read_records(&path)?;
+                // #981: a resume is a NEW process and the handed-out set is memory, so without
+                // this the transcript hands back "the rest is in <path>" and the very first read
+                // of it is refused. Rebuilt from THIS session's own record — a typed side file,
+                // never a search in the prose.
+                jack_tools::rebuild_handed_out(&jack_tools::session_handed_out());
                 let (count, bytes) = store.recorded_image_totals(id)?;
                 // #920: the tool half is recounted on its own, in the same pass of the same
                 // records, so a resumed session continues BOTH allowances from what it holds.

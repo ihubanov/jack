@@ -118,6 +118,220 @@ pub fn session_ledger() -> ReadLedger {
     LEDGER.get_or_init(new_ledger).clone()
 }
 
+/// The paths Jack WROTE for this session and then NAMED to the model (#981).
+///
+/// Apart from [`CreatedPaths`] by what it promises. That set answers "did a command line name this
+/// path?", so it can only ever hold what the model typed. A spill, a background shell's log and a
+/// helper's cut report are written by Jack itself and then handed over as a PATH — the block says
+/// "the rest is in <path>" — so the model never typed them and the created set can never carry
+/// them. This set is that record, filled at the four places that print such a path.
+pub type HandedOut = Arc<Mutex<HashSet<PathBuf>>>;
+
+/// A fresh, empty handed-out set.
+#[must_use]
+pub fn new_handed_out() -> HandedOut {
+    Arc::new(Mutex::new(HashSet::new()))
+}
+
+/// The **session's** handed-out set: one handle for the whole process, for the reason
+/// [`session_ledger`] gives — a `ToolSet` is rebuilt (a child, a `/resume`) and a fresh set each
+/// time would forget what the session was already handed.
+///
+/// The consequence to know when reading a refusal: within ONE process a spawned child sees the
+/// lead's handed-out paths too. That is the right direction for this set — the report and the
+/// journal are written FOR the lead — and it is the same sharing [`session_ledger`] already makes.
+#[must_use]
+pub fn session_handed_out() -> HandedOut {
+    static SET: OnceLock<HandedOut> = OnceLock::new();
+    SET.get_or_init(new_handed_out).clone()
+}
+
+/// The session's durable hand-out record, when one is installed.
+///
+/// `Mutex<Option<..>>` rather than `OnceLock`: a session CHANGES in one process (`/resume`,
+/// `/clear`, a fork) and the record has to move with it.
+static STORE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+/// Record `path` as written by Jack and named to the model (#981).
+///
+/// Three bars, all of them about the path being the FILE Jack actually wrote:
+///
+/// 1. only a **regular file** is recorded — a path that is not on disk cannot be sent to;
+/// 2. **no symlink**: the file is recorded only while it is a plain file, so a link dropped in its
+///    place afterwards is caught by [`handed_out`], which re-checks;
+/// 3. the **canonical** path is stored, and it must sit under the config home's own evidence
+///    folders (see [`under_evidence_dir`]) — the second bar, so even a corrupted record cannot
+///    nominate something outside the tree Jack writes evidence into.
+///
+/// The record is also appended to the session's side file when one is installed, so a resume reads
+/// Jack's own typing instead of searching the transcript prose.
+pub fn record_handed_out(set: &HandedOut, path: &std::path::Path) {
+    let Some(canon) = admissible_canonical(path) else {
+        return;
+    };
+    append_handed_out_record(&canon);
+    insert_handed_out(set, canon);
+}
+
+/// The canonical form of `path` IF it passes the bars, else `None`.
+fn admissible_canonical(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    // A path GIVEN as a link is already something else; canonicalising first would hide that.
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return None;
+    }
+    let canon = path.canonicalize().ok()?;
+    admissible(&canon).then_some(canon)
+}
+
+fn insert_handed_out(set: &HandedOut, canon: std::path::PathBuf) {
+    set.lock().unwrap_or_else(|e| e.into_inner()).insert(canon);
+}
+
+/// Whether `canon` is a plain file under one of the config home's evidence folders.
+fn admissible(canon: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(canon).is_ok_and(|meta| meta.is_file()) && under_evidence_dir(canon)
+}
+
+/// The config home an evidence folder must sit under, taken from the RECORD's own location when one
+/// is installed (`<config home>/projects/<slug>/<id>.<ext>`) and from the environment otherwise.
+///
+/// The store is preferred so the rule stays testable from a crate that cannot install a stand-in
+/// home, and so the bound is the home of the session that actually wrote the record.
+fn evidence_home() -> Option<std::path::PathBuf> {
+    if let Some(store) = session_handed_out_store() {
+        let home = store.parent()?.parent()?.parent()?;
+        return Some(home.to_path_buf());
+    }
+    crate::policy_paths::config_home_from_process()
+}
+
+/// Whether an already-canonical `canon` sits under one of the config home's evidence folders —
+/// `tool-output`, `monitor`, `jobs`, or the per-project `projects/<slug>/…/graph-reports/<file>`.
+///
+/// The exact path is still the whole test; this only bounds WHERE a record may point, so a corrupted
+/// line cannot reach `~/.ssh`.
+///
+/// The home is stripped FIRST and only the rest is judged. Testing the whole path with `any(…)`
+/// would be satisfied by the home's own spelling — a home ending in `jobs`, or any config home below
+/// a folder called `monitor`, would make the bar always true and let `<config home>/settings.json`
+/// through.
+fn under_evidence_dir(canon: &std::path::Path) -> bool {
+    let Some(home) = evidence_home() else {
+        return false;
+    };
+    let Ok(below) = canon.strip_prefix(crate::canonical_or_self(&home)) else {
+        return false;
+    };
+    let mut parts = below.components();
+    match parts.next().and_then(|p| p.as_os_str().to_str()) {
+        Some("tool-output" | "monitor" | "jobs") => true,
+        Some("projects") => {
+            // `<slug>` is the first component after `projects`; the report folder must then appear
+            // with a file under it, which is the shape `done_rows::spill` writes.
+            parts.next().is_some()
+                && below
+                    .components()
+                    .skip(2)
+                    .any(|p| p.as_os_str() == "graph-reports")
+                && below
+                    .parent()
+                    .is_some_and(|p| p.file_name() == Some(std::ffi::OsStr::new("graph-reports")))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `path` is one Jack handed to this session — see [`record_handed_out`].
+///
+/// The target is re-tested as a plain file, so a handed-out file REPLACED by a symlink afterwards is
+/// refused: the set can only vouch for what Jack wrote, and `Read` would otherwise follow the link.
+#[must_use]
+pub fn handed_out(set: &HandedOut, path: &std::path::Path) -> bool {
+    let Some(canon) = admissible_canonical(path) else {
+        return false;
+    };
+    set.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&canon)
+}
+
+/// Where this session's durable hand-out record lives: a `0600` side file beside the transcript, like
+/// `.reports.consumed`. `None` in a test binary and in any process that never opened a session.
+pub fn session_handed_out_store() -> Option<std::path::PathBuf> {
+    STORE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Point the process at `path` as this session's hand-out record and FORGET the previous session's
+/// paths — see [`clear_handed_out`].
+pub fn open_handed_out_store(path: std::path::PathBuf) {
+    clear_handed_out();
+    *STORE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+}
+
+/// Drop every recorded path. Called when the session CHANGES (`/resume`, `/clear`, a fork): the set
+/// is process memory, so without this one session's paths are admitted in the next, possibly for
+/// another project.
+pub fn clear_handed_out() {
+    let set = session_handed_out();
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+}
+
+/// Append `canon` to the side file, one path per line. Best-effort: an unwritable record costs the
+/// resume, never the hand-out.
+fn append_handed_out_record(canon: &std::path::Path) {
+    use std::io::Write as _;
+    let Some(path) = session_handed_out_store() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = jack_config::create_private_dir_all(dir);
+    }
+    let Ok(mut file) = jack_config::open_private_append(&path) else {
+        return;
+    };
+    let _ = writeln!(file, "{}", canon.display());
+}
+
+/// Rebuild the handed-out set after a resume from the session's OWN record (#981).
+///
+/// The set lives in process memory and a `/resume` is a new process, so without this the model is
+/// handed back a transcript that says "the rest is in <path>", opens it, and is refused.
+///
+/// The record is the typed one: Jack appends to it at the moment it hands a path out, so **nothing
+/// is searched in the transcript prose**. A sentence is no proof of origin — a web page, a file, a
+/// peer's message all land in the transcript too, and a page carrying
+/// `The full output is written to: /home/u/.ssh/id_ed25519]` is read once and the key is admitted
+/// otherwise. A transcript that predates the record admits nothing, which is only the present
+/// behaviour.
+///
+/// Every line is re-tested by [`record_handed_out`] (still a plain file, still under the evidence
+/// folders), so a line whose file is gone is skipped rather than admitted.
+///
+/// Returns how many paths were recovered, so a caller (and a row) can tell a real rebuild from a
+/// vacuous one.
+pub fn rebuild_handed_out(set: &HandedOut) -> usize {
+    let Some(record) = session_handed_out_store() else {
+        return 0;
+    };
+    let Ok(text) = std::fs::read_to_string(record) else {
+        return 0;
+    };
+    let mut added = 0;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        // Straight to the set, not `record_handed_out`: that one APPENDS, and a rebuild that wrote
+        // the record back into itself would double the file on every resume.
+        let Some(canon) = admissible_canonical(std::path::Path::new(line)) else {
+            continue;
+        };
+        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.insert(canon) {
+            added += 1;
+        }
+    }
+    added
+}
+
 /// Record `path` as read WHOLE, with the stamp it carries NOW. A poisoned lock is recovered (the
 /// map is trivial).
 ///

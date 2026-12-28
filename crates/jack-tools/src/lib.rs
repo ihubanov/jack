@@ -901,7 +901,11 @@ pub use glob::Glob;
 #[cfg(feature = "grep-tool")]
 pub use grep::Grep;
 pub use home::{expand_tilde, expand_tilde_in, home_dir};
-pub use ledger::{new_ledger, session_ledger, License, ReadLedger};
+pub use ledger::{
+    clear_handed_out, handed_out, new_handed_out, new_ledger, open_handed_out_store,
+    rebuild_handed_out, record_handed_out, session_handed_out, session_handed_out_store,
+    session_ledger, HandedOut, License, ReadLedger,
+};
 pub use mcp_resources::{
     resources_tool_set, ListMcpResources, McpResourceContent, McpResourceEntry, McpResourceServers,
     ReadMcpResource, ResourcePayload, LIST_MCP_RESOURCES_DESCRIPTION, LIST_MCP_RESOURCES_TOOL_NAME,
