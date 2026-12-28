@@ -420,6 +420,12 @@ pub enum RefusalKind {
     NoMatch,
     /// The `old_string` occurs more than once and `replace_all` is false.
     NotUnique,
+    /// **#997 (C)**: the tool did its job and simply found nothing to report — a watch stopped by an
+    /// id that had already ended, a poll that had no news. The result is an `Error` so the model
+    /// reads it as one, but it is no error OF THE WORK: nothing was asked of a file and no command
+    /// failed. Typed here rather than judged from the tool's name, because the same tool can also
+    /// fail for a real reason (a bad `action`, a missing registry) and that must still block.
+    Quiet,
     /// #939: the new text spells an entity (`&amp;`, `&lt;`, `&gt;`, `&quot;`) that stands in CODE
     /// rather than inside a literal, where the shell or the language wanted the raw character. Its
     /// own kind so a log can count how often the inner literal state misleads the model, without
@@ -505,6 +511,21 @@ impl Outcome {
             message: message.into(),
             harness_authored: true,
             refusal: Some(refusal),
+        }
+    }
+
+    /// #997 (C): a failure the tool did its job to produce — a poll or a watch-stop that found
+    /// nothing. It is an `Error` so the model reads it as one, but it is no error of the WORK, so it
+    /// must not read as one at the stop gate either.
+    ///
+    /// `harness_authored` is set because the sentence is jack's own, and the class rides in
+    /// `refusal` so [`crate::tool_failure`] types it from the producer rather than from a tool name.
+    #[must_use]
+    pub fn quiet(message: impl Into<String>) -> Self {
+        Outcome::Error {
+            message: message.into(),
+            harness_authored: true,
+            refusal: Some(RefusalKind::Quiet),
         }
     }
 

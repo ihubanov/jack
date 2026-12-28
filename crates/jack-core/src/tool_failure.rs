@@ -100,6 +100,15 @@ pub enum FailureClass {
     /// `Edit` refused the call because `old_string` did not match the file as written — not found,
     /// or ambiguous without `replace_all` (`docs/spec/tools/edit-write.md` §4).
     EditNoMatch,
+    /// **#997 (C)**: the tool did its job and found nothing to report — a poll with no news, a
+    /// watch-stop on an id that had already ended. An `Error` the model reads as one, but no error
+    /// OF THE WORK, so [`crate::reasoning::is_refusal_tag`] covers it and the stop gate's axis A
+    /// does not block on it.
+    ///
+    /// Typed by the producer ([`jack_tools::Outcome::quiet`]) and never by the tool's NAME, because
+    /// `WatchOutput` also fails for real reasons — a bad `action`, a session with no registry — and
+    /// those must still block.
+    Quiet,
     /// #939: `Edit`/`Write` refused because the new text spells an entity (`&amp;` & co.) standing
     /// in code, where the raw character was probably meant. Its own class, so the `failure=` field
     /// can be counted — how often the inner literal state misleads the model is a number worth
@@ -136,6 +145,7 @@ impl FailureClass {
             Self::FileOutOfScope => TAG_FILE_OUT_OF_SCOPE.to_string(),
             Self::GuardRefused => TAG_GUARD_REFUSED.to_string(),
             Self::EditNoMatch => TAG_EDIT_NO_MATCH.to_string(),
+            Self::Quiet => TAG_QUIET.to_string(),
             Self::EntityOutside => TAG_ENTITY_OUTSIDE.to_string(),
             Self::Other => "other".to_string(),
         }
@@ -193,6 +203,10 @@ pub const TAG_ENTITY_OUTSIDE: &str = "entity-outside";
 /// treats them alike (a refusal, a call that never ran, nothing to wait for), and what distinguishes
 /// them for going forward is already carried in the refusal prose each produces.
 pub const TAG_GUARD_REFUSED: &str = "guard-refused";
+/// The tag [`FailureClass::Quiet`] renders (#997 C). It is in
+/// [`crate::reasoning::is_refusal_tag`]'s closed list, which is what keeps the stop gate's axis A
+/// off a poll that had nothing to say.
+pub const TAG_QUIET: &str = "quiet";
 
 /// Classify one failed tool call from its result text **and the producer's authorship flag** (#702).
 ///
@@ -245,6 +259,7 @@ pub fn class_of_refusal(kind: jack_tools::RefusalKind) -> FailureClass {
         jack_tools::RefusalKind::NoMatch | jack_tools::RefusalKind::NotUnique => {
             FailureClass::EditNoMatch
         }
+        jack_tools::RefusalKind::Quiet => FailureClass::Quiet,
     }
 }
 
@@ -871,6 +886,33 @@ mod tests {
         assert_eq!(
             classify("<tool_use_error>Something the classifier has never seen</tool_use_error>"),
             FailureClass::Other
+        );
+    }
+
+    /// **#997 (C) RED — run 2**: "'a tool result in this run was an ERROR (from WatchOutput)': a
+    /// watch or a poll that found nothing is no error of the work.
+    ///
+    /// The class is decided by the producer's TYPED refusal, never by the tool's name: `WatchOutput`
+    /// also fails for real reasons, and those must still block.
+    #[test]
+    fn a_quiet_poll_is_not_an_error_of_the_work() {
+        let quiet = classify_result(
+            "WatchOutput: no running watcher `s1`",
+            true,
+            Some(jack_tools::RefusalKind::Quiet),
+        );
+        assert_eq!(quiet, FailureClass::Quiet);
+        assert_eq!(quiet.tag(), crate::tool_failure::TAG_QUIET);
+        assert!(
+            crate::reasoning::is_refusal_tag(&quiet.tag()),
+            "axis A must not block on it, so the tag has to be in the refusal list"
+        );
+        // The control: a genuine WatchOutput misuse is a real error and still blocks.
+        let real = classify_result("WatchOutput: missing required `action`", true, None);
+        assert!(
+            !crate::reasoning::is_refusal_tag(&real.tag()),
+            "a malformed call is a real error: {}",
+            real.tag()
         );
     }
 

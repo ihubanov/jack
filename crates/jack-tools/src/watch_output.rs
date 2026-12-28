@@ -1687,7 +1687,9 @@ impl WatchOutputTool {
             ));
         };
         if !registry.stop(&id) {
-            return Outcome::error(format!(
+            // #997 (C): an id that had already ended. The stop did its job — there is simply
+            // nothing left to stop — so this is quiet, not an error of the work.
+            return Outcome::quiet(format!(
                 "WatchOutput: no running watcher `{id}`{}",
                 live_list(registry)
             ));

@@ -2806,8 +2806,13 @@ pub fn keep_asserted(criteria: &[DerivedCriterion], reply: &str) -> Vec<DerivedC
 pub enum Unverified {
     /// The criterion cites no call at all — nothing in the log was offered to show it holds.
     NoEvidence {
-        /// The criterion's own wording.
+        /// The criterion's own wording, untouched: a goal's text does not grow a sentence because a
+        /// check failed, or every later comparison against it drifts.
         text: String,
+        /// **#1006 (2)**: the one literal the log look could not find, when the goal names several
+        /// and some were found. Carried in the REASON, never appended to `text`. `None` for a goal
+        /// with a single literal: there the whole goal already says what is missing.
+        missing: Option<String>,
     },
     /// The cited id is not in the run's log: the call never happened, or it is outside the window
     /// the caller kept.
@@ -2904,7 +2909,7 @@ impl Unverified {
     #[must_use]
     pub fn text(&self) -> &str {
         match self {
-            Self::NoEvidence { text }
+            Self::NoEvidence { text, .. }
             | Self::Missing { text, .. }
             | Self::Failed { text, .. }
             | Self::Stale { text, .. }
@@ -2935,7 +2940,12 @@ impl Unverified {
     #[must_use]
     pub fn explain(&self) -> String {
         match self {
-            Self::NoEvidence { .. } => "no tool call was cited to show it".to_string(),
+            // **#1006 (2)**: the literal is named only where the goal carries several and some
+            // were found — the criterion text never grows, the name rides this reason.
+            Self::NoEvidence { missing, .. } => match missing {
+                Some(literal) => format!("no call in the log shows {literal}"),
+                None => "no tool call was cited to show it".to_string(),
+            },
             Self::Missing { id, .. } => {
                 format!("the cited call #{id} is not in the run's log")
             }
@@ -3957,28 +3967,51 @@ fn check_citations_inner(
                 continue;
             }
         }
-        let Some(id) = criterion.evidence else {
-            // #803: an absence/process criterion ("no subtasks spawned", "run in a single thread")
-            // is one no call can cite, so an uncited one is not a fault. This is [keep_provable]'s
-            // rule applied a second time, here rather than only at the deriver boundary, so a
-            // caller that hands criteria straight to `prove_goal_in` (a test seam, or a future
-            // path that skipped the filter) still cannot be refused on one. Inert on the shipped
-            // path, where the filter has already dropped these.
-            if is_self_evident(&criterion.text) || depends_on_outside_actor(&criterion.text) {
-                continue;
+        let id = match criterion.evidence {
+            Some(id) => id,
+            None => {
+                // #803: an absence/process criterion ("no subtasks spawned", "run in a single
+                // thread") is one no call can cite, so an uncited one is not a fault. This is
+                // [keep_provable]'s rule applied a second time, here rather than only at the deriver
+                // boundary, so a caller that hands criteria straight to `prove_goal_in` (a test
+                // seam, or a future path that skipped the filter) still cannot be refused on one.
+                // Inert on the shipped path, where the filter has already dropped these.
+                if is_self_evident(&criterion.text) || depends_on_outside_actor(&criterion.text) {
+                    continue;
+                }
+                // #800: with an EMPTY call log there is no call the model could ever have cited, so
+                // "no evidence cited" is not a fault the turn could repair by looking harder — it
+                // is "not checkable here". Refusing it was pure over-blocking, and it cost the
+                // operator a model call to be told to show a command that was never run. With a log
+                // the rule is unchanged: a criterion the deriver could have cited and did not is
+                // still refused.
+                if calls.is_empty() {
+                    continue;
+                }
+                // **#997 (2)**: before refusing, LOOK. The deriver cites a call when it finds one,
+                // but when it finds none the CODE never searched on its own — so a call whose output
+                // holds exactly what the goal names was refused anyway ("Not verified yet: … prints
+                // 462", run 8, with the call and the 462 both in the log).
+                //
+                // A goal without a literal, or whose literal stands only in the model's prose,
+                // stays refused exactly as today: this finds CALLS, never prose. The found call
+                // then falls through every check below — success, freshness, §4 — so a code-found
+                // citation is held to what a deriver citation is; it is a citation, not a pass.
+                //
+                // A goal naming several literals needs all of them. Where some were found, the
+                // refusal carries the one it could not find in the REASON (#1006 point 2): the
+                // criterion's own text is left exactly as the goal stated it.
+                match cite_from_log(&criterion.text, calls, last_change) {
+                    Ok(found) => found,
+                    Err(missing) => {
+                        unverified.push(Unverified::NoEvidence {
+                            text: criterion.text.clone(),
+                            missing,
+                        });
+                        continue;
+                    }
+                }
             }
-            // #800: with an EMPTY call log there is no call the model could ever have cited, so "no
-            // evidence cited" is not a fault the turn could repair by looking harder — it is "not
-            // checkable here". Refusing it was pure over-blocking, and it cost the operator a model
-            // call to be told to show a command that was never run. With a log the rule is
-            // unchanged: a criterion the deriver could have cited and did not is still refused.
-            if calls.is_empty() {
-                continue;
-            }
-            unverified.push(Unverified::NoEvidence {
-                text: criterion.text.clone(),
-            });
-            continue;
         };
         let Some(call) = calls.iter().find(|call| call.id == id) else {
             unverified.push(Unverified::Missing {
@@ -4627,43 +4660,71 @@ fn opening_quote(text: &str, open: char) -> Option<usize> {
 ///
 /// Quoted-first because a quoted span is the least ambiguous thing in the text; the fallback covers
 /// the runs' own wording shape (`the single word done`), where the demanded token is bare.
-fn demanded_literal(text: &str) -> Option<String> {
+/// Every literal a criterion demands, in reading order — a goal may name more than one ("Job 1
+/// prints 462 and Job 2 prints 663"), and the log look needs ALL of them, not whichever came first.
+///
+/// Composed from the same three shapes [`demanded_literal`] reads, all of them now gathered: every
+/// quoted span, every `the word X` marker, every all-caps token. Duplicates and empty spans are
+/// dropped so a goal does not have to satisfy the same literal twice.
+#[must_use]
+fn demanded_literals(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut push = |literal: &str| {
+        let literal = literal.trim().to_string();
+        if !literal.is_empty() && !found.contains(&literal) {
+            found.push(literal);
+        }
+    };
     for (open, close) in [('"', '"'), ('`', '`'), ('\'', '\'')] {
-        if let Some(start) = opening_quote(text, open) {
-            let rest = &text[start + open.len_utf8()..];
-            if let Some(end) = opening_quote(rest, close) {
-                let literal = rest[..end].trim();
-                if !literal.is_empty() {
-                    return Some(literal.to_string());
-                }
-            }
+        let mut rest = text;
+        while let Some(start) = opening_quote(rest, open) {
+            let after = &rest[start + open.len_utf8()..];
+            let Some(end) = opening_quote(after, close) else {
+                break;
+            };
+            let literal = &after[..end];
+            // A span holding the whole rest of the sentence is prose quoted back, not a demand;
+            // `demanded_literal`'s own shapes are short. Longer spans are still kept, since a quoted
+            // command line IS the demand — only an empty one is useless.
+            push(literal);
+            rest = &after[end + close.len_utf8()..];
         }
     }
     let lower = text.to_ascii_lowercase();
     for marker in ["single word ", "one word ", "the word "] {
-        if let Some(position) = lower.find(marker) {
-            let after = &text[position + marker.len()..];
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(marker) {
+            let at = from + offset;
+            let after = &text[at + marker.len()..];
             let token: String = after
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
                 .collect();
             if !token.is_empty() {
-                return Some(token);
+                push(&token);
             }
+            from = at + marker.len();
         }
     }
-    // #814: the deriver's own way of naming a demanded token, without quoting it — an all-caps
-    // word. That is how the fleet lanes write theirs ("a fleet-report READY has been sent"), so
-    // without this the communicative arm would be inert on exactly the goals it was written for.
-    // An acronym in an ordinary criterion ("served over HTTPS") is the same demand, so the rule
-    // costs nothing where it is not the intent.
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
-        .find(|word| {
-            word.len() >= 2
-                && word.chars().any(|c| c.is_ascii_uppercase())
-                && !word.chars().any(|c| c.is_ascii_lowercase())
-        })
-        .map(str::to_string)
+    // #814: the deriver's own way of naming a demanded token, without quoting it — an all-caps word.
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+        if word.len() >= 2
+            && word.chars().any(|c| c.is_ascii_uppercase())
+            && !word.chars().any(|c| c.is_ascii_lowercase())
+        {
+            push(word);
+        }
+    }
+    found
+}
+
+/// The ONE literal a reply-form criterion demands — the first of [`demanded_literals`], or `None`.
+///
+/// Kept as the single-literal view because the reply-form arm asks "did the reply carry THE word",
+/// which is one token by construction. The log look here needs all of them, which is why the list
+/// form exists.
+fn demanded_literal(text: &str) -> Option<String> {
+    demanded_literals(text).into_iter().next()
 }
 
 // --- #609 §4: `prove_goal` — the evidence gate, COMPOSED onto the #600 done-check --------------
@@ -5453,16 +5514,19 @@ impl VerifyLedger {
     ///
     /// #768's defect is that every monitor wake is a fresh `run`, so the deriver ran again and a
     /// re-worded list discarded the previous wake's work. Freezing the list **across** runs is the
-    /// fix. Freezing it **within** one run is a different thing and is wrong: #600's bound relies on
-    /// the deriver being asked again after a steer, because the run's call log has grown and a
-    /// criterion's citation is a position in it. Serving the mid-run cache would keep the
-    /// `evidence: None` the first derivation returned (nothing was in the log yet), so the criterion
-    /// could never be proved and the run would be steered a second time — the same livelock, one run
-    /// deep.
+    /// fix. Freezing it **within** one run is a different thing: #600's bound relies on the deriver
+    /// being asked again after a steer, because a citation is a position in a log that has grown, and
+    /// serving the mid-run cache keeps the `evidence: None` the first derivation returned.
+    ///
+    /// #997 (1) does want the within-run re-derivation to stop costing so much, and the measured
+    /// refusals of that kind are now answered on the other side: a goal returned uncited is looked
+    /// for in the log by [`cite_from_log`] before it is refused, so the re-worded list no longer
+    /// makes a proved goal be proved over. That leaves #600's re-ask intact — which a full mid-run
+    /// freeze of the text breaks (measured: 5 rows of `done_check_600` go red, the steer fires
+    /// twice).
     ///
     /// So: derived in an earlier run → reuse its texts (citations cleared by
-    /// [`Self::cached_criteria`]); derived in THIS run → `None`, meaning "derive it", exactly as
-    /// before #768.
+    /// [`Self::cached_criteria`]); derived in THIS run → `None`, meaning "derive it", as before.
     #[must_use]
     pub fn cached_criteria_across_runs(&self, key: u64) -> Option<Option<Vec<DerivedCriterion>>> {
         if self.derived_run == self.run_seq {
@@ -5847,13 +5911,22 @@ pub fn execution_evidence(
     // command that ran and it worked, so the single action IS the evidence the row wanted and the
     // count cannot be "too few" of anything.
     let ask_is_evidence = ask_named_the_command_that_ran(calls, ask);
+    // #997 (A): ONE fact again, for check (4) only, and the narrow one the issue asks for. A POOL
+    // row that orders no change is served by one successful command whose output stands here — its
+    // title is the lead's, it need not repeat the command, and whether the output answers the row is
+    // the goal check's question, not the count's. An engineering row (asks_for_change) keeps the bar.
+    let row_served = pool_row_served_by_its_own_output(calls, ask);
     let refusal = terminal_error(calls, goals)
         .or_else(|| parse_error_no_command(previous))
         .or_else(|| discarded_commands(previous))
         .or_else(|| {
             // (4) is a completion-claim bar; a maintenance turn makes no completion claim, and a
             // helper whose own ask named the command it ran has already met the bar.
-            if intent == TurnIntent::Maintenance || proved_by_absence || ask_is_evidence {
+            if intent == TurnIntent::Maintenance
+                || proved_by_absence
+                || ask_is_evidence
+                || row_served
+            {
                 None
             } else {
                 too_few_commands(calls, earlier)
@@ -5905,6 +5978,145 @@ fn ran_command(call: &ToolCall) -> Option<String> {
 /// one line the shell actually ran.
 fn collapsed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// **#997 (2)**: find the call whose own output holds the goal's demanded literal, so an uncited goal
+/// is refused only after the code has looked.
+///
+/// The deriver cites a call when it recognises one, and when it does not the old code went straight
+/// to "Not verified yet: …" — even with the call and its literal both sitting in the log (run 8: the
+/// goal named `prints 462`, the call printing 462 was there, and the goal was still refused).
+///
+/// Deliberately narrow, so it can only turn a refusal into the check the citation would have got:
+///
+/// * **A literal is required** ([`demanded_literal`] — a quoted span, a "the word X" demand, an
+///   all-caps token). A goal with nothing literal in it is not answerable this way, and guessing
+///   from its common words would match almost any call.
+/// * **Only a SUCCESSFUL, FRESH call.** A failed call proves nothing, and one older than the run's
+///   last state-changing call may have been invalidated — the same two bars the citation arm applies
+///   below, so the found id falls through those checks rather than bypassing them.
+/// * **Latest first**, so a re-run of the same command is the one cited, not the first attempt.
+///
+/// A prose-only goal therefore keeps its refusal, and the found call can still be refused below for
+/// being stale or failed: this finds citations, never passes.
+///
+/// **Search OUTPUT, not input** (#997 review). Name + input alone took `echo 462`, `grep -c 462 f`
+/// and any python line with the number in it for a proof; the input only says what was ASKED. So the
+/// search reads what the call PRINTED — its excerpt and the lines of a helper child — and the input is
+/// consulted in exactly one case: when the literal IS the command itself (`Job 1's Bash command
+/// python3 -c '…' ran`), where the command is the demanded fact.
+///
+/// **Nothing that only prints its own text** ([`crate::claims::prints_its_own_text`]) — `echo "3
+/// passed"` was never run, it is a note spelled into the call.
+///
+/// **Every literal, not the first** (#997 review). A goal naming two values ("prints 462 … 663") needs
+/// both, each in some fresh successful output of its own; one missing refuses, and the refusal names
+/// the one that was not found so the steer says what to show.
+///
+/// `Err(None)` is "nothing to search for" (no literal at all); `Err(Some(missing))` is "searched and
+/// this literal is nowhere in the output".
+#[allow(clippy::result_large_err)]
+fn cite_from_log(
+    text: &str,
+    calls: &[ToolCall],
+    last_change: Option<usize>,
+) -> Result<usize, Option<String>> {
+    let wanted: Vec<String> = demanded_literals(text)
+        .iter()
+        .map(|literal| collapsed(literal).to_ascii_lowercase())
+        .filter(|literal| !literal.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return Err(None);
+    }
+    let fresh =
+        |call: &&ToolCall| !call.failed && last_change.is_none_or(|boundary| call.id >= boundary);
+    // A literal that names the COMMAND itself is proved by the call having run it; every other
+    // literal ("462", "hello.html") must be in the OUTPUT. That is the operator's line: the input
+    // may match only where the input is the demanded fact.
+    let command_like = |literal: &str| {
+        literal.chars().any(|c| {
+            c.is_whitespace() || !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        })
+    };
+    let mut cited: Option<usize> = None;
+    let mut missing: Option<String> = None;
+    for literal in &wanted {
+        let hit = calls
+            .iter()
+            .rev()
+            .filter(fresh)
+            .find(|call| {
+                if command_like(literal) {
+                    if let Some(ran) = ran_command(call) {
+                        if collapsed(&ran).to_ascii_lowercase().contains(literal) {
+                            return true;
+                        }
+                    }
+                }
+                // A helper's own lines ARE its output, so they are read instead of its brief — the
+                // brief names the command whether or not anything ran.
+                let printed = if call.child_lines.is_empty() {
+                    ran_command(call)
+                        .is_none_or(|command| !crate::claims::prints_its_own_text(&command))
+                } else {
+                    true
+                };
+                if !printed {
+                    return false;
+                }
+                let mut output = collapsed(&call.excerpt).to_ascii_lowercase();
+                for line in &call.child_lines {
+                    output.push('\n');
+                    output.push_str(&collapsed(line).to_ascii_lowercase());
+                }
+                holds_whole_token(&output, literal)
+            })
+            .map(|call| call.id);
+        match hit {
+            Some(id) => cited = Some(cited.map_or(id, |seen: usize| seen.max(id))),
+            None => {
+                if missing.is_none() {
+                    missing = Some(literal.clone());
+                }
+            }
+        }
+    }
+    match cited {
+        Some(id) if missing.is_none() => Ok(id),
+        // **#1006 (2)**: the missing literal is named only where the goal holds SEVERAL and some
+        // were found — with one literal the goal already says what is missing, and naming it twice
+        // is noise. The criterion's own text stays as it is either way; the name rides the reason.
+        _ if wanted.len() >= 2 => Err(missing),
+        _ => Err(None),
+    }
+}
+
+/// Does `haystack` (lowercased, whitespace-collapsed) hold `needle` as WHOLE tokens?
+///
+/// **#997 review**: a substring hit is not a proof — `462` is not held by `14620`, nor by `4.462`,
+/// where the number is one digit run inside another. A hit counts only where the characters on both
+/// sides are outside the token; `.` is a token character too, so a decimal does not split a number.
+fn holds_whole_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let wordish = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '.';
+    let mut from = 0;
+    while let Some(offset) = haystack[from..].find(needle) {
+        let at = from + offset;
+        let end = at + needle.len();
+        let before_ok = haystack[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !wordish(c));
+        let after_ok = haystack[end..].chars().next().is_none_or(|c| !wordish(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = at + haystack[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// **#956b**: did the run's own ask name the command that actually ran, and did it succeed?
@@ -6053,6 +6265,78 @@ fn names_an_unrun_command(ask: &str, command: &str, calls: &[ToolCall]) -> bool 
                     || next.to_ascii_lowercase().starts_with("execut")
                     || next.to_ascii_lowercase().starts_with("relaunch")
             })
+    })
+}
+
+/// **#997 (A)**: the words a row uses when it orders a CHANGE, so its one row is not enough.
+///
+/// A reading row is served the moment its command ran and its output stands in the report: the
+/// goal check then says whether the output answers the row. An engineering row is not — one
+/// successful command never shows that an `Edit` landed, so it keeps the `<= 1` bar.
+const ROW_CHANGE_MARKERS: &[&str] = &[
+    "write", "create", "add", "edit", "fix", "change", "update", "delete", "remove", "move",
+    "rename", "install", "commit", "push", "revert", "replace", "patch", "chmod", "bump",
+];
+
+/// Does the row order a change to something?
+///
+/// Read from the row's own words, case-blind, because the deriver's `SubtaskKind` is not in hand
+/// here. A row that names no change word is treated as reading — the goal check is what then
+/// decides whether its output served it, so the doubt is resolved towards the check that can
+/// actually answer, not towards another refusal.
+fn row_asks_for_change(row: &str) -> bool {
+    let lower = row.to_ascii_lowercase();
+    ROW_CHANGE_MARKERS.iter().any(|needle| {
+        // Whole words, so `address` is not an `add` and `last updated` is not an `update` (#997
+        // review). The endings `s`/`es`/`ed`/`ing` still count, since a row writes "edits",
+        // "updated", "renaming" as often as the bare word. Missing a match is the safe direction:
+        // the row then reads as a reading row and keeps the goal check as its proof.
+        let mut from = 0;
+        while let Some(offset) = lower[from..].find(needle) {
+            let at = from + offset;
+            let end = at + needle.len();
+            let before_ok = lower[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+            let tail = lower[end..].trim_start_matches(['s', 'e', 'd', 'i', 'n', 'g']);
+            let after_ok = !lower[end..].starts_with(|c: char| c.is_alphanumeric())
+                || tail.len() < lower[end..].len();
+            if before_ok && after_ok {
+                return true;
+            }
+            from = at + needle.chars().next().map_or(1, char::len_utf8);
+        }
+        false
+    })
+}
+
+/// **#997 (A)**: is this pool row SERVED — one successful command whose output stands in the report?
+///
+/// Runs 3, 8 and 10 of the measure were refused at the helper with "only 1 real command(s) have
+/// executed" although the helper had run its row's one command and its output was in the report.
+/// The row's text was the lead's own title for it ("Job 1: run Bash python3 sleep(5) print(...)"),
+/// which does not repeat the command word for word, so [`ask_named_the_command_that_ran`] could not
+/// fire. The number was never the question for a row that only reads: whether the row is served is
+/// what the goal check answers, and the goal check needs a command that ran and answered.
+///
+/// Narrow on purpose: only a POOL row (the marker is in the ask), only when the row orders no
+/// change, and only on a call that did not fail, was not refused, IS a command, and left a
+/// non-empty output — a helper's own lines count as output too, since they exist only because a
+/// command of its own answered.
+fn pool_row_served_by_its_own_output(calls: &[ToolCall], ask: &str) -> bool {
+    if !ask.contains(ROW_MARKER) {
+        return false;
+    }
+    let row = collapsed(own_row(ask));
+    if row.is_empty() || row_asks_for_change(&row) {
+        return false;
+    }
+    calls.iter().any(|call| {
+        !call.failed
+            && !call.refused
+            && ran_command(call).is_some()
+            && (!call.excerpt.trim().is_empty() || !call.child_lines.is_empty())
     })
 }
 
@@ -8901,14 +9185,169 @@ mod tests {
             check_citations(&[citing("the CSV has three columns", None)], &sshd_run()),
             vec![Unverified::NoEvidence {
                 text: "the CSV has three columns".to_string(),
+                missing: None,
             }]
         );
         assert_eq!(
             Unverified::NoEvidence {
-                text: String::new()
+                text: String::new(),
+                missing: None,
             }
             .id(),
             None
+        );
+    }
+
+    /// **#997 (B) RED — run 6, run 8 and 0.2.5996 run 8**: "Not verified yet: … prints 462" although
+    /// the call printing 462 and its output were both in the log. The deriver cited nothing, and the
+    /// code never searched on its own, so an answerable goal was refused with no look at all.
+    #[test]
+    fn an_uncited_goal_whose_literal_the_log_holds_is_not_refused() {
+        let calls = vec![ToolCall::new("Bash", false, "462")
+            .with_input(r#"{"command":"python3 -c 'print(11*42)'"}"#)
+            .with_effect(0, false)];
+        assert_eq!(
+            check_citations(&[citing("the command prints \"462\"", None)], &calls),
+            Vec::new(),
+            "the call and its 462 are both in the log, so the code finds it"
+        );
+    }
+
+    /// Control for the same rule: a goal with no literal in it ("the work is done properly") is not
+    /// answerable by a search, so it keeps the refusal exactly as before.
+    #[test]
+    fn an_uncited_goal_with_no_literal_is_still_refused() {
+        assert_eq!(
+            check_citations(&[citing("the work is done properly", None)], &sshd_run()),
+            vec![Unverified::NoEvidence {
+                text: "the work is done properly".to_string(),
+                missing: None,
+            }]
+        );
+    }
+
+    /// Control for the same rule: the literal stands only in the model's own REPLY, never in a call,
+    /// so the search cannot find it and the goal is still refused.
+    #[test]
+    fn a_literal_only_in_the_reply_is_still_refused() {
+        assert_eq!(
+            check_citations(&[citing("the command prints \"462\"", None)], &sshd_run()),
+            vec![Unverified::NoEvidence {
+                text: "the command prints \"462\"".to_string(),
+                missing: None,
+            }],
+            "no call printed 462"
+        );
+    }
+
+    /// **#997 review (1) RED**: `echo 462` only spells the number in its own input, so it proves
+    /// nothing — the input says what was ASKED, and a print repeats what was given. Its excerpt holds
+    /// `462` all the same, so the `prints_its_own_text` bar is what stops it.
+    #[test]
+    fn an_echo_of_the_literal_is_not_a_proof() {
+        let echo = vec![ToolCall::new("Bash", false, "462")
+            .with_input(r#"{"command":"echo 462"}"#)
+            .with_effect(0, false)];
+        assert_eq!(
+            check_citations(&[citing("the command prints \"462\"", None)], &echo),
+            vec![Unverified::NoEvidence {
+                text: "the command prints \"462\"".to_string(),
+                missing: None,
+            }],
+            "an echo repeats the model's own words"
+        );
+    }
+
+    /// **#997 review (1) RED**: the literal in the ARGUMENTS only — `grep -c` puts the number in its
+    /// input and prints a count, so the call printed nothing that shows 462.
+    #[test]
+    fn a_grep_that_only_names_the_literal_in_its_arguments_is_not_a_proof() {
+        let count = vec![ToolCall::new("Bash", false, "3")
+            .with_input(r#"{"command":"grep -c 462 notes.txt"}"#)
+            .with_effect(0, false)];
+        assert_eq!(
+            check_citations(&[citing("the command prints \"462\"", None)], &count),
+            vec![Unverified::NoEvidence {
+                text: "the command prints \"462\"".to_string(),
+                missing: None,
+            }],
+            "the input proves nothing on its own"
+        );
+    }
+
+    /// **#997 review (3) RED**: a substring hit is not a token — 14620 is not 462, and 4.462 is a
+    /// decimal, not the number.
+    #[test]
+    fn a_longer_number_holding_the_literal_is_not_a_proof() {
+        for printed in ["14620", "4.462", "4620"] {
+            let call = vec![ToolCall::new("Bash", false, printed)
+                .with_input(r#"{"command":"python3 -c 'print(x)'"}"#)
+                .with_effect(0, false)];
+            assert_eq!(
+                check_citations(&[citing("the command prints \"462\"", None)], &call),
+                vec![Unverified::NoEvidence {
+                    text: "the command prints \"462\"".to_string(),
+                    missing: None,
+                }],
+                "{printed} is not 462"
+            );
+        }
+    }
+
+    /// **#997 review (2) RED**: a goal naming two literals needs BOTH. The one that is absent refuses,
+    /// and the refusal NAMES it, so the steer says what to show rather than repeating the goal.
+    #[test]
+    fn a_goal_naming_two_literals_needs_both() {
+        let only_the_first = vec![ToolCall::new("Bash", false, "462")
+            .with_input(r#"{"command":"python3 -c 'print(11*42)'"}"#)
+            .with_effect(0, false)];
+        assert_eq!(
+            check_citations(
+                &[citing(
+                    "Job 1 prints \"462\" and Job 2 prints \"663\"",
+                    None
+                )],
+                &only_the_first
+            ),
+            vec![Unverified::NoEvidence {
+                text: "Job 1 prints \"462\" and Job 2 prints \"663\"".to_string(),
+                missing: Some("663".to_string()),
+            }],
+            "job 1's output does not prove job 2"
+        );
+        // Both present, in two calls: the goal is cited, and nothing is refused.
+        let both = vec![
+            ToolCall::new("Bash", false, "462")
+                .with_input(r#"{"command":"python3 -c 'print(11*42)'"}"#)
+                .with_effect(0, false),
+            ToolCall::new("Bash", false, "663")
+                .with_input(r#"{"command":"python3 -c 'print(13*17*3)'"}"#)
+                .with_effect(1, false),
+        ];
+        assert_eq!(
+            check_citations(
+                &[citing(
+                    "Job 1 prints \"462\" and Job 2 prints \"663\"",
+                    None
+                )],
+                &both
+            ),
+            Vec::new()
+        );
+    }
+
+    /// **#997 review (1) GREEN**: a pooled helper — the Agent entry carries the CHILD's own line, and
+    /// the brief is not the evidence. This is the shape the measure actually failed on.
+    #[test]
+    fn a_pooled_helpers_printed_line_is_found_by_the_log_look() {
+        let pooled = vec![ToolCall::new("Agent", false, "Job 1 complete.")
+            .with_input("the brief, naming python3 -c print")
+            .with_child_lines(vec!["462".into()])
+            .with_effect(0, false)];
+        assert_eq!(
+            check_citations(&[citing("the command prints \"462\"", None)], &pooled),
+            Vec::new(),
+            "the child's own line is evidence; the brief is not"
         );
     }
 
@@ -8962,7 +9401,10 @@ mod tests {
     fn the_steer_is_bounded_and_never_panics() {
         let long = "z".repeat(10_000);
         let items: Vec<Unverified> = (0..10)
-            .map(|_| Unverified::NoEvidence { text: long.clone() })
+            .map(|_| Unverified::NoEvidence {
+                text: long.clone(),
+                missing: None,
+            })
             .collect();
         let steer = unverified_reason(&items);
         let lines: Vec<&str> = steer.lines().collect();
@@ -9266,7 +9708,13 @@ mod tests {
         // The final report must distinguish "never tried" from "tried and failed" from "older than
         // the last change" — a silent or undifferentiated report is the outcome #600 forbids.
         let explanations = [
-            (Unverified::NoEvidence { text: "a".into() }, "no tool call"),
+            (
+                Unverified::NoEvidence {
+                    text: "a".into(),
+                    missing: None,
+                },
+                "no tool call",
+            ),
             (
                 Unverified::Missing {
                     text: "b".into(),
@@ -9917,6 +10365,88 @@ mod tests {
             "it is check (4) that refuses, as before: {}",
             refusal.reason
         );
+    }
+
+    /// **#997 (A) RED — runs 3, 8 and 10 of the measure**: "only 1 real command(s) have executed"
+    /// fired at the helper although it had run its row's one command and that command's output stood
+    /// in the report.
+    ///
+    /// The row is the LEAD's own title for the work ("Job 1: run Bash python3 sleep(5) print(...)"),
+    /// so it does not repeat the command verbatim and `ask_named_the_command_that_ran` cannot fire.
+    /// For a row that only reads, one successful command whose output is here IS the row served;
+    /// whether the output answers the row is the goal check's question, not the count's.
+    #[test]
+    fn a_pool_row_is_served_by_its_one_command_under_the_leads_own_title() {
+        let calls = vec![ran("python3 -c 'import time; time.sleep(5); print(1)'")];
+        let ask = brief(
+            "Job 1: run Bash python3 sleep(5) print(...)",
+            "Job 2: run Bash `python3 -c 'print(6*7*11)'` and report output",
+        );
+        assert!(
+            !ask_named_the_command_that_ran(&calls, &ask),
+            "the title does not repeat the command, which is why this was refused"
+        );
+        assert_eq!(
+            execution_evidence(
+                &calls,
+                PreviousTurn::default(),
+                TurnIntent::Task,
+                0,
+                &[],
+                &ask
+            ),
+            None,
+            "one successful command whose output is here serves a reading row"
+        );
+    }
+
+    /// Control for the same rule: a pool row that orders a CHANGE keeps the bar. One read never
+    /// shows that an edit landed, so check (4) must still refuse it (the #998 control rows).
+    #[test]
+    fn a_pool_row_that_orders_a_change_keeps_the_bar() {
+        let calls = vec![ran("ls")];
+        let ask = brief(
+            "Job 1: fix the failing assertion in verify.rs and say why it broke",
+            "Job 2: run Bash `python3 -c 'print(6*7*11)'` and report output",
+        );
+        let refusal = execution_evidence(
+            &calls,
+            PreviousTurn::default(),
+            TurnIntent::Task,
+            0,
+            &[],
+            &ask,
+        )
+        .expect("an engineering row is not served by one read");
+        assert!(
+            refusal.reason.contains("only 1 real command"),
+            "it is check (4) that refuses: {}",
+            refusal.reason
+        );
+    }
+
+    /// Control for the same rule: the row's one command FAILED, so there is no output to stand on.
+    #[test]
+    fn a_pool_row_whose_one_command_failed_is_not_served() {
+        let calls = vec![
+            ToolCall::new("Bash", true, "Traceback (most recent call last)")
+                .with_input(r#"{"command":"python3 -c 'import nope'"}"#)
+                .with_effect(0, false),
+        ];
+        let ask = brief(
+            "Job 1: run Bash python3 nope",
+            "Job 2: run Bash `python3 -c 'print(6*7*11)'` and report output",
+        );
+        let refusal = execution_evidence(
+            &calls,
+            PreviousTurn::default(),
+            TurnIntent::Task,
+            0,
+            &[],
+            &ask,
+        )
+        .expect("a failed command is not the row served");
+        assert!(refusal.reason.contains("ERROR"), "{}", refusal.reason);
     }
 
     /// The row is bounded at the brief's next block. The derived-observations section is ANOTHER
@@ -10937,6 +11467,7 @@ mod tests {
             prove_goal(&[citing("hello.html is served on port 8080", None)], &log),
             vec![Unverified::NoEvidence {
                 text: "hello.html is served on port 8080".into(),
+                missing: None,
             }],
             "the pre-#803 verdict, unchanged"
         );
@@ -10990,6 +11521,7 @@ mod tests {
             before,
             vec![Unverified::NoEvidence {
                 text: REPLY_SHAPED.to_string(),
+                missing: None,
             }],
             "the pre-#661 verdict, unchanged: it is asked for evidence it cannot have"
         );
@@ -11107,6 +11639,7 @@ mod tests {
                 },
                 Unverified::NoEvidence {
                     text: "the CSV has three columns".to_string(),
+                    missing: None,
                 },
             ],
             "stale and uncited criteria keep exactly the verdict they had before the reply"
@@ -11188,6 +11721,7 @@ mod tests {
         let calls = sshd_run();
         let pre_661 = vec![Unverified::NoEvidence {
             text: REPLY_SHAPED.to_string(),
+            missing: None,
         }];
         // The control arm has to be the opt-out pinned explicitly now that the default is ON.
         let off = VerificationSettings {
@@ -11784,6 +12318,7 @@ mod tests {
             prove_goal_in_kinded(&one, &task, &sshd_run()),
             vec![Unverified::NoEvidence {
                 text: REPLY_SHAPED.to_string(),
+                missing: None,
             }],
             "armed without a reply, it keeps the shipped verdict rather than guessing"
         );
@@ -11818,6 +12353,7 @@ mod tests {
             prove_goal_in(&one, &task, &sshd_run()),
             vec![Unverified::NoEvidence {
                 text: REPLY_SHAPED.to_string(),
+                missing: None,
             }],
             "off, it keeps the shipped verdict: asked for evidence it cannot have"
         );
@@ -11956,6 +12492,7 @@ mod tests {
         );
         let one = unverified_summary(&[Unverified::NoEvidence {
             text: "a sweep artifact exists".into(),
+            missing: None,
         }]);
         assert!(
             one.starts_with("unverified: 1 acceptance criterion was"),
@@ -11963,7 +12500,10 @@ mod tests {
         );
         assert!(one.contains("a sweep artifact exists"), "{one}");
         let many = unverified_summary(&[
-            Unverified::NoEvidence { text: "a".into() },
+            Unverified::NoEvidence {
+                text: "a".into(),
+                missing: None,
+            },
             Unverified::Missing {
                 text: "b".into(),
                 id: 3,
@@ -11992,6 +12532,7 @@ mod tests {
     fn the_unverified_summary_is_bounded() {
         let items: Vec<Unverified> = (0..UNVERIFIED_SHOWN + 3)
             .map(|n| Unverified::NoEvidence {
+                missing: None,
                 text: format!("criterion {n}"),
             })
             .collect();
@@ -12182,6 +12723,7 @@ mod tests {
         );
         ledger.record_unverified(&[Unverified::NoEvidence {
             text: "a sweep artifact exists".into(),
+            missing: None,
         }]);
 
         ledger.begin_run();

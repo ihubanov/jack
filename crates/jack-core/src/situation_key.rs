@@ -309,6 +309,9 @@ pub fn class_of(class: &FailureClass) -> &'static str {
         FailureClass::FileStale | FailureClass::EditNoMatch => "file-stale",
         FailureClass::EntityOutside => "entity-outside",
         FailureClass::FileNotRead => "file-not-read",
+        // #997 (C): a poll or watch that found nothing. Its own member, not `Other`, so the key
+        // says "a watch came back quiet" rather than "something unknown failed".
+        FailureClass::Quiet => "quiet",
         FailureClass::FileNotFound => "file-missing",
         FailureClass::Timeout => "timeout",
         FailureClass::InvalidArguments => "invalid-call",
