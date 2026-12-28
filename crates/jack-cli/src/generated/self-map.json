@@ -218,6 +218,10 @@
           "path": "crates/jack-tools/src/probe_929.rs"
         },
         {
+          "name": "JACK_939_CASES",
+          "path": "crates/jack-tools/src/edit.rs"
+        },
+        {
           "name": "JACK_ACTIVE_WAIT_WARN_SECS",
           "path": "crates/jack-cli/src/vitals.rs"
         },
@@ -1140,10 +1144,6 @@
         {
           "name": "JACK_STALL_TERMINATE",
           "path": "crates/jack-core/src/stall_terminate.rs"
-        },
-        {
-          "name": "JACK_STATE_DIR",
-          "path": "crates/jack-sage/src/wire.rs"
         },
         {
           "name": "JACK_SUBTASK_STALL_SECS",
