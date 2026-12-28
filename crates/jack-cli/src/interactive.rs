@@ -9503,6 +9503,10 @@ async fn stop_running_agents(
     #[cfg(unix)]
     for id in jack_tools::active_waits::killable_ids() {
         jack_graph::workers::note_stopped_run(&id);
+        // #999: the same line the registry loop above writes. Without it a shell's noting is
+        // invisible in the seam, so "the key noted no shell id" and "it noted one and the report's
+        // id differs" print the same empty screen and a red row cannot say which it measured.
+        jack_provider::debug::log(&format!("89-note-stopped: id={} src=press", id));
     }
     #[cfg(unix)]
     let killed = jack_tools::kill_live_children();

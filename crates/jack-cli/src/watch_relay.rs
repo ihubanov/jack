@@ -47,7 +47,11 @@ pub fn notifier(
             // `done-*` closes it. Reporting an attention line as terminal would release the
             // end-of-run predicate while the job was still printing.
             terminal: latest.verdict.is_terminal(),
-            stopped_by_key: false,
+            // #999: this report carries a SHELL job id, and the shell's own completion can report
+            // the same id (see `shell_jobs::finished`). A hardcoded `false` let whichever path
+            // landed second decide that the key had not ended the run, so the report un-defered its
+            // batch and opened a turn of its own. Every path that reports a job id asks the mark.
+            stopped_by_key: jack_graph::workers::stopped_run_held(watch.id()),
             brief: None,
         });
         if let Some(change) = &on_change {
