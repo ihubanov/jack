@@ -5937,7 +5937,7 @@ fn collapsed(text: &str) -> String {
 ///   Where a span is ambiguous it is treated as a command, because the doubt is resolved towards
 ///   no excuse.
 fn ask_named_the_command_that_ran(calls: &[ToolCall], ask: &str) -> bool {
-    let ask = collapsed(ask);
+    let ask = collapsed(own_row(ask));
     if ask.is_empty() {
         return false;
     }
@@ -5973,6 +5973,47 @@ fn stands_whole(ask: &str, command: &str) -> bool {
             .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')));
         before_ok && after_ok
     })
+}
+
+/// The sentences `graph_workers::prompt_for` puts AFTER the row, either of which ends it.
+///
+/// Both are harness text, never work: the first closes a single-row brief, the second the sibling
+/// block, and the derived-observations block behind them belongs to another child.
+const ROW_CLOSERS: &[&str] = &[
+    "It is the only row:",
+    "Everything outside this row belongs to another helper.",
+];
+
+/// **#956b**: the child's OWN row, cut from the brief behind [`ROW_MARKER`].
+///
+/// The ask handed to [`ask_named_the_command_that_ran`] is the helper's whole first user turn: its
+/// row, the operator request quoted above it, and the sibling rows. Measured on the two-jobs smoke
+/// run — a helper whose row was "Job 2: run Bash `…print(13*17*3)` and report output", which ran
+/// exactly that once and succeeded, was refused twice with "only 1 real command(s) have executed in
+/// this whole run". Its count was honestly 1 and the row named the command it ran; the refusal came
+/// from [`names_an_unrun_command`], which read every backquoted span in the *whole* turn and found
+/// the SIBLING row's command (`…print(6*7*11)`), which this child was told not to run.
+///
+/// So the excuse is asked about the row alone — and the row alone means the text up to the brief's
+/// NEXT block, because two more of them carry commands the child does not own:
+/// [`ROW_CLOSERS`] is the "only row" / "everything outside" sentence, and the derived-observations
+/// block behind it is ANOTHER child's report (bracketed as untrusted, and it quotes tool output).
+///
+/// A lead's turn carries no marker and is read whole, exactly as before; so is a row naming no
+/// command, which keeps the old bar.
+fn own_row(ask: &str) -> &str {
+    let Some(at) = ask.rfind(ROW_MARKER) else {
+        return ask;
+    };
+    let row = &ask[at + ROW_MARKER.len()..];
+    match ROW_CLOSERS
+        .iter()
+        .filter_map(|closer| row.find(closer))
+        .min()
+    {
+        Some(end) => &row[..end],
+        None => row,
+    }
 }
 
 /// Whether the ask names a command that did NOT run, which voids the excuse even though the one
@@ -9773,6 +9814,148 @@ mod tests {
 
     /// The row text a graph helper is briefed with, exactly as the smoke run's read.
     const ONE_COMMAND_ASK: &str = "Job 1: run python3 -c 'print(6*7)' and report output";
+
+    /// A graph-subtask brief as `graph_workers::prompt_for` actually renders it: the operator's
+    /// quoted request and the SIBLING rows come first, then the marker, then the child's own row.
+    fn brief(row: &str, sibling: &str) -> String {
+        format!(
+            "Two independent jobs, plan them as two todo items and have both done.\n\n\
+             The operator asked for this, in their own words — this row is one part of that \
+             request:\n\nTwo independent jobs, plan them as two todo items and have both done. \
+             Job 1: run the Bash command\n\n\
+             The other rows of this plan:\n- {sibling}\n\
+             Another row may be running beside this one.\n\n\
+             {ROW_MARKER}\n{row}"
+        )
+    }
+
+    /// **#956b, the measured defect.** Run 9 of the two-jobs smoke: `subagent-0`'s row was "Job 2:
+    /// run Bash `python3 -c '…print(13*17*3)'` and report output", it ran exactly that once and it
+    /// succeeded — and was refused twice with "only 1 real command(s) have executed in this whole
+    /// run" before running the same command again at 21:49:05.
+    ///
+    /// The count was honestly 1, and the row named the command it ran, so the excuse existed. It
+    /// was VOIDED by the sibling row: `names_an_unrun_command` read every backquoted span in the
+    /// helper's whole first turn and found Job 1's `…print(6*7*11)`, which this child was told not
+    /// to run. Scoped to the row, the one command is the whole job.
+    #[test]
+    fn a_sibling_rows_command_does_not_void_the_excuse() {
+        let calls = vec![ran("python3 -c 'print(13*17*3)'")];
+        let ask = brief(
+            "Job 2: run Bash `python3 -c 'print(13*17*3)'` and report output",
+            "Job 1: run Bash `python3 -c 'print(6*7*11)'` and report output",
+        );
+        // Precondition: read as the WHOLE turn, the sibling's unrun span really does void it —
+        // asserted on `names_an_unrun_command` directly, so it does not depend on the fix.
+        assert!(
+            names_an_unrun_command(&ask, "python3 -c 'print(13*17*3)'", &calls),
+            "precondition: the sibling's command is in the brief and did not run"
+        );
+        assert_eq!(
+            execution_evidence(
+                &calls,
+                PreviousTurn::default(),
+                TurnIntent::Task,
+                0,
+                &[],
+                &ask
+            ),
+            None,
+            "the child's own row named the command it ran, so its one action is the whole job"
+        );
+    }
+
+    /// Control 1: the row's own named command FAILED. The count is not why it is not done, so check
+    /// (1) still refuses the claim about it.
+    #[test]
+    fn a_rows_named_command_that_failed_still_refuses() {
+        let calls = vec![
+            ToolCall::new("Bash", true, "Traceback (most recent call last)")
+                .with_input(r#"{"command":"python3 -c 'print(13*17*3)'"}"#)
+                .with_effect(0, true),
+        ];
+        let ask = brief(
+            "Job 2: run Bash `python3 -c 'print(13*17*3)'` and report output",
+            "Job 1: run Bash `python3 -c 'print(6*7*11)'` and report output",
+        );
+        let refusal = execution_evidence(
+            &calls,
+            PreviousTurn::default(),
+            TurnIntent::Task,
+            0,
+            &[],
+            &ask,
+        )
+        .expect("a failed named command is not evidence the row was served");
+        assert!(refusal.reason.contains("ERROR"), "{}", refusal.reason);
+    }
+
+    /// Control 2: a row naming NO command, for real work, keeps the bar as it was. One `ls` is not
+    /// evidence that an engineering row was done, and nothing in the row asks for a command.
+    #[test]
+    fn an_engineering_row_with_one_ls_still_refuses() {
+        let calls = vec![ran("ls")];
+        let ask = brief(
+            "Job 2: fix the failing assertion in verify.rs and say why it broke",
+            "Job 1: run Bash `python3 -c 'print(6*7*11)'` and report output",
+        );
+        assert!(
+            !ask_named_the_command_that_ran(&calls, &ask),
+            "the row names no command, so the one `ls` cannot stand in for the work"
+        );
+        let refusal = execution_evidence(
+            &calls,
+            PreviousTurn::default(),
+            TurnIntent::Task,
+            0,
+            &[],
+            &ask,
+        )
+        .expect("a one-action engineering row is still refused");
+        assert!(
+            refusal.reason.contains("only 1 real command"),
+            "it is check (4) that refuses, as before: {}",
+            refusal.reason
+        );
+    }
+
+    /// The row is bounded at the brief's next block. The derived-observations section is ANOTHER
+    /// child's report, bracketed as untrusted, and it quotes tool output — so a command it happens
+    /// to mention is not this child's work either.
+    #[test]
+    fn an_observation_block_behind_the_row_does_not_void_the_excuse() {
+        let calls = vec![ran("python3 -c 'print(13*17*3)'")];
+        let ask = format!(
+            "\n\n{ROW_MARKER}\nJob 2: run Bash `python3 -c 'print(13*17*3)'` and report output\
+             \n\nEverything outside this row belongs to another helper.\
+             \n\nDerived from these observations (another child's report):\n\n\
+             - the sibling used `python3 -c 'print(6*7*11)'`\n"
+        );
+        assert!(
+            execution_evidence(
+                &calls,
+                PreviousTurn::default(),
+                TurnIntent::Task,
+                0,
+                &[],
+                &ask
+            )
+            .is_none(),
+            "an observation's command is not the row's, so it cannot void the excuse"
+        );
+    }
+
+    #[test]
+    fn a_lead_turn_with_no_row_marker_is_read_whole() {
+        // A lead's ask carries no marker, so it is read exactly as before — the sibling scoping is
+        // the row's, never a wholesale loosening. The call is the ask's own command: with no
+        // backquoted span to compare, the fallback matches the command as a whole string.
+        let calls = vec![ran("python3 -c 'print(6*7)'")];
+        assert!(
+            ask_named_the_command_that_ran(&calls, ONE_COMMAND_ASK),
+            "no marker: the whole text is the ask, as before"
+        );
+    }
 
     #[test]
     fn a_helper_whose_own_ask_named_the_command_it_ran_is_not_refused() {
