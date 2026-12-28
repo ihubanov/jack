@@ -742,6 +742,16 @@ pub const FOLD_MARKER: &str = "\u{2026} folded: full report retained as evidence
 /// can tell it apart from a tool's own failure — the call did not fail, it was never started.
 pub const STOPPED_BY_OPERATOR: &str = "stopped by the operator";
 
+/// #942: what the lead is told about a key that ended its work, on the ONE request the key forced.
+///
+/// It said nothing before this: the guard was `delivered > stopped_at`, and right after the key the
+/// last delivered prompt is still the one from before it. So the model kept working with no idea it
+/// had been stopped — three to five requests, measured — each starting work nothing would outlive.
+pub const STOPPED_JUST_NOW: &str = "The operator stopped everything with ctrl+k. \
+     No subtask and no background command is running now, and none may start before the operator \
+     writes again. Report what you have: what is done, and what is left open — in one or two \
+     sentences, from what you already know. Work you begin now will not finish, so do not re-plan.";
+
 impl Default for ReportFold {
     fn default() -> Self {
         // #318: a SIZE guard, not a summary. The lead must READ what its child found — a research
@@ -5449,6 +5459,14 @@ pub struct Agent {
     /// user message instead, where `operator_words_of` and `latest_user_task` read model text
     /// (titles) back as the operator's words and a path in a title could grant a folder (#915).
     stop_line_for: Mutex<Option<u64>>,
+    /// #942 (1): the answer-stop generation this RUN started at, snapshotted by
+    /// [`Self::run_with_inner`]. A key that lands inside the answer ends it and settles the rows it
+    /// was holding, so by the time the check runs there is nothing open left and
+    /// [`Self::stopped_end_reason`] had lost its subject — the turn was handed back and the lead
+    /// started fresh helpers against a stop the operator had just given. A generation that MOVED
+    /// during the run is that missing witness: the key ended this very answer. A turn that merely
+    /// begins under an older stop starts at the current value and is released exactly as before.
+    run_stop_seen: AtomicU64,
     /// #431 probe: the seats and the block identity the `msg0..msg3=` slot hashes cannot see —
     /// where the fold's prefix stops, what the newest message is, and which recalled block this
     /// request carries. Hashes and id sets only, never a body (see [`RequestProbe`]).
@@ -6098,6 +6116,7 @@ impl Agent {
             user_turns: AtomicU64::new(0),
             last_shape: Mutex::new(None),
             stop_line_for: Mutex::new(None),
+            run_stop_seen: AtomicU64::new(0),
             request_probe: Mutex::new(RequestProbe::default()),
             prev_recall: Mutex::new(None),
             retry_tighten: AtomicBool::new(false),
@@ -6153,6 +6172,17 @@ impl Agent {
     pub fn with_hold(mut self, hold: Arc<jack_graph::workers::PoolHold>) -> Self {
         self.hold = Some(hold);
         self
+    }
+
+    /// #942 review 3: is this the LEAD (no `agent_id`)? Only the lead moves the two per-press
+    /// counters — `begin_turn`, `note_reply_was_text` and the claiming `answer_verdict` — because
+    /// helpers share the process-wide hold when no own cell is given: a helper's request otherwise
+    /// spends the lead's two-request allowance and its TEXT answer sets `reply_was_text`, which ends
+    /// the LEAD's turn. A helper that lives on under a stop keeps its own rules — the same
+    /// generation read still voids its answer when the key lands inside it, and the non-claiming
+    /// `answer_verdict` still says whether its calls may run.
+    fn is_lead(&self) -> bool {
+        self.config.agent_id.is_none()
     }
 
     /// #953: the cell this agent asks for the stop and the answer-stop counter — its own when one
@@ -8199,6 +8229,21 @@ impl Agent {
         // effect for this whole run; a write that lands mid-turn does not change one request shape
         // halfway through a tool round. This is the value every `stream_turn` below sends.
         let active_model = self.active_model();
+        // #942 (1): where the stop generation stands as this run BEGINS. A key that lands later is
+        // then visible as a generation that moved, which is how the end-of-turn check tells "the
+        // operator stopped this very answer" from "this turn merely opened under an older stop".
+        self.run_stop_seen
+            .store(self.hold().answer_stop_generation(), Ordering::SeqCst);
+        // #942 review (6): every turn counts its own two requests under a stop, so a turn opened by
+        // somebody else (a peer message, a schedule, a watch) while the stop stands is answered
+        // exactly as a keyed one — the sentence once, two requests, then over — instead of finding
+        // the count already spent by an earlier turn and having every call skipped without a word.
+        // #942 review 3: the LEAD only. A helper starting shares the process-wide hold, and a
+        // `begin_turn` here would zero the lead's count mid-answer so the lead's next request looked
+        // like a fresh first one.
+        if self.is_lead() {
+            self.hold().begin_turn();
+        }
         // #303 S4 / #201: a new user turn gets a fresh material-change key, so its first request
         // re-runs recall for its own cue.
         self.reset_mid_turn();
@@ -9179,6 +9224,12 @@ impl Agent {
             // leaves the answer's `Bash` unrun). A request assembled AFTER the key carries the stop
             // line and its calls run.
             let round_stop_seen = self.hold().answer_stop_generation();
+            // #942 review (2): cleared at every send — the marker describes the reply of THIS request.
+            // #942 review 3: the LEAD only, for the same reason as `begin_turn`: a helper sharing the
+            // hold would otherwise rewrite the marker that ends the LEAD's turn.
+            if self.is_lead() {
+                self.hold().note_reply_was_text(false);
+            }
             if jack_provider::debug::enabled() {
                 jack_provider::debug::log(&format!(
                     "gate932: SEND round={round_stop_seen} now={}",
@@ -10858,6 +10909,13 @@ impl Agent {
             self.record_correction(&messages);
 
             let calls = tool_calls(&turn.blocks);
+            // #942 review (2): what KIND of reply this is, for the text-only ending. Set here, where
+            // the reply is known, and cleared at every send; `stopped_end_reason` reads it.
+            // #942 review 3: the LEAD only — `stopped_end_reason` ends the LEAD's turn, and a
+            // helper's plain answer must not end it.
+            if self.is_lead() {
+                self.hold().note_reply_was_text(calls.is_empty());
+            }
             // #711 S4's bound: a reply that carries a tool call is followed by another model call,
             // so an interrupt taken at the assembly just past is now PROVEN to have had a
             // successor — it really did stop something while the turn still had work. Committed
@@ -10991,7 +11049,25 @@ impl Agent {
                     // Read per call and not once per round: the key can land anywhere inside it.
                     // A call skipped here never ran, so it answers no waiting failure (#957 D): the heads in
                     // `answering` are not taken, and the operator's stop is not the model ending the turn.
-                    if self.hold().answer_was_stopped(round_stop_seen) {
+                    // #942: what the key allows of THIS call. A request sent BEFORE the key is over
+                    // outright, whatever it holds. A request sent AFTER it is judged by the shared
+                    // verdict: the FIRST one answers the key, so its read-only calls still run (a
+                    // `Read` is how the lead says something true about what it has) while a `Bash`
+                    // or a dispatch stays stopped; the second one only relays, so nothing of it runs.
+                    let stop_now = if self.hold().answer_was_stopped(round_stop_seen) {
+                        true
+                    } else {
+                        // Through `self.hold()` — per AGENT (#942 review 3). A process-wide read let
+                        // a row in another thread set this one's count and skip these calls.
+                        match self.hold().answer_verdict(false) {
+                            jack_graph::workers::StopVerdict::Free => false,
+                            jack_graph::workers::StopVerdict::NewWork => {
+                                !crate::read_budget::is_read_only_call(&name, &input)
+                            }
+                            jack_graph::workers::StopVerdict::LeadOn => true,
+                        }
+                    };
+                    if stop_now {
                         if jack_provider::debug::enabled() {
                             jack_provider::debug::log(&format!(
                                 "gate932: SKIP {name} round={round_stop_seen} now={}",
@@ -15810,9 +15886,13 @@ impl Agent {
         )
     }
 
-    /// #932/#942 (1): the operator's stop is in force and something of it is still open, so the turn
-    /// ENDS instead of being handed back. `Some(reason)` is the line the operator gets; `None` means
-    /// the stop does not cover this turn.
+    /// #932/#942 (1): the operator's stop is in force and this turn has to end. `Some(reason)` is the
+    /// line the operator gets; `None` means the stop does not cover this turn.
+    ///
+    /// What ends the turn is no longer an open count. A plain TEXT answer ends it whatever the count,
+    /// because a text answer wants no tool and handing it back only let the lead go on working under
+    /// a key meant to end it; an answer that still wants tools ends on its second request. The count
+    /// has not gone away — it decides what the LINE says, not WHETHER there is one.
     ///
     /// Asked in ONE place and used by BOTH readers — the loop, ahead of every continuation arm of our
     /// own (a listed unverified check, a blocked reply with no plain ask, a narrated tool-free turn),
@@ -15825,23 +15905,84 @@ impl Agent {
     /// both items with the same text as before: running sleep(601) and running sleep(602)` — neither
     /// contains the other, so no containment test joins them.
     ///
-    /// Two limits, both deliberate. Nothing open ⇒ the check works exactly as it always did, because
-    /// the stop then excuses nothing. A stop the lead has already been released from (it read a
-    /// newer operator message) is lifted and this is inert.
+    /// Two limits. A stop the lead has already been released from (it read a newer operator
+    /// message) is lifted and this is inert. And the open-row count no longer decides WHETHER this
+    /// fires: a plain TEXT answer ends the turn whatever the count, because a text answer wants no
+    /// tool and handing it back only let the lead go on working under a key meant to end it. The
+    /// count still has its say in WHAT the operator is told — see [`Self::stop_line`], which reads
+    /// the live state from the registry and the shell table rather than from the reply, so a claim
+    /// like "sleep(601) is running" with nothing running is not left standing.
     fn stopped_end_reason(&self) -> Option<String> {
         if !self.hold().is_stopped() || self.hold().has_read_past_stop() {
             return None;
         }
-        // The UNTRUNCATED count (#942 review F-1): the cap is on the titles, so `open.len()` after
-        // the cut reported "8 items open" for any wider plan.
-        let (count, _) = self.open_row_titles();
-        if count == 0 {
+        // #942 review (2): a reply that was PLAIN TEXT ends the turn here, whatever the count. The
+        // count exists to bound answers that still want tools; a text answer wants none, so sending
+        // the lead back for a claims check, a done check or an open-row steer only let it go on
+        // working under a key meant to end it. Read through `self.hold()` — per AGENT (#942 review
+        // (3)): a process-wide read let another row's agent set the count for this one.
+        if self.hold().reply_was_text() {
+            return Some(self.stop_line());
+        }
+        // Two requests are the allowance, and THIS one was the second — so the turn is over. Not on
+        // the keyed answer itself: that one exists to report, and ending on it silenced the report
+        // the operator pressed the key to get. `keyed` alone therefore no longer ends.
+        if self.hold().stop_admitted() < 2 {
             return None;
         }
-        Some(format!(
-            "Stopped by you: {count} {} open. Write to go on.",
+        Some(self.stop_line())
+    }
+
+    /// How many things are still running right now — helpers and background commands from the
+    /// registry, monitors and live shells apart.
+    ///
+    /// Read from the state, never from the reply: the model writes "sleep(601) is running" and it
+    /// may have ended a second earlier, so the line the operator acts on has to be built from the
+    /// registry and the shell table. Process-wide tables are the honest source here — the key is
+    /// process-wide too, and a shell another row left alive is still one the operator can see.
+    fn live_count_now(&self) -> usize {
+        let snapshot = self.tasks.snapshot();
+        let tasks = snapshot
+            .iter()
+            .filter(|entry| entry.status.is_live() && !entry.is_monitor())
+            .count();
+        let monitors = snapshot
+            .iter()
+            .filter(|entry| entry.status.is_live() && entry.is_monitor())
+            .count();
+        // A shell group is not a registry entry at all (its report is keyed by job id), and
+        // `killable_ids` is the table of held waits that HAVE one — the same list the key walks.
+        #[cfg(unix)]
+        let shells = jack_tools::active_waits::killable_ids().len();
+        #[cfg(not(unix))]
+        let shells = 0usize;
+        tasks + monitors + shells
+    }
+
+    /// The line the operator gets when the stop ends the turn.
+    ///
+    /// It answers the two things they act on — whether anything still runs, and what is left open —
+    /// and both come from state (see [`Self::live_count_now`]). "Nothing is running" is only said
+    /// when that is checked, and a number is named when it is not: the whole point of the line is
+    /// that the operator can trust it over what the model claimed.
+    fn stop_line(&self) -> String {
+        let (count, _) = self.open_row_titles();
+        let live = self.live_count_now();
+        if live > 0 {
+            return format!(
+                "Stopped by you: {live} {} still running, {count} {} open. Write to go on.",
+                if live == 1 { "thing" } else { "things" },
+                if count == 1 { "item" } else { "items" }
+            );
+        }
+        if count == 0 {
+            return "Stopped by you: nothing is running and nothing is left open. Write to go on."
+                .to_string();
+        }
+        format!(
+            "Stopped by you: nothing is running, {count} {} open. Write to go on.",
             if count == 1 { "item" } else { "items" }
-        ))
+        )
     }
 
     fn spend_decomposition(
@@ -16810,7 +16951,17 @@ impl Agent {
         // Shape first: a fold may build or reuse the cached prefix, and the memory block is a delta
         // against exactly what that prefix carries. Then refresh the associative memo on a material
         // cue change, and only then append — the prefix bytes set here are never touched again.
-        let (mut out, folded) = self.shape_request(messages, &thread, &cue);
+        // #942 review (4): the verdict is claimed HERE, once per assembled REQUEST, and handed into
+        // the shaping rather than claimed inside it. Claiming in `append_stop_line` put the count on
+        // a function the shaping path reaches in more shapes than there are requests, and a claim
+        // must land exactly once per request or the two-request allowance is spent by one. A retry
+        // and the `--fallback-model` call re-send the BODY this returns without re-entering here
+        // (see the snapshot at the send), so they carry the number it was assembled with.
+        // #942 review 3: only the LEAD claims. A helper shares the process-wide hold, so a claim
+        // from it would spend the lead's two-request allowance; `false` still returns the verdict its
+        // calls are judged by, so a helper the key did not end keeps working under the same rules.
+        let stop_verdict = self.hold().answer_verdict(self.is_lead());
+        let (mut out, folded) = self.shape_request(messages, &thread, &cue, stop_verdict);
         log_rss_step("shape-request(fold)", messages.len());
         // #434 cause 2: every message pushed from here on is synthesized, and
         // [`Self::lift_synthetic_blocks`] moves that whole run above the live ask. The boundary is
@@ -17854,6 +18005,7 @@ impl Agent {
         messages: &[Message],
         thread: &jack_dynmem::ThreadKey,
         cue: &str,
+        stop_verdict: jack_graph::workers::StopVerdict,
     ) -> (Vec<Message>, bool) {
         // #675: clear FIRST. `shape_request_inner` sets these only on the path that builds a
         // memory block, so without this a request that recalled nothing would inherit the
@@ -17868,7 +18020,7 @@ impl Agent {
         // shape their first request through this function; the fold alone would cover only the
         // queued case and miss the ordinary one.
         let mut out = out;
-        self.append_stop_line(&mut out);
+        self.append_stop_line(&mut out, stop_verdict);
         // #675: the inner body prices the memory block while its items still exist; the fold flag
         // is only known once it has decided, so it is stamped here.
         //
@@ -17906,7 +18058,11 @@ impl Agent {
     /// prompt is the one from BEFORE it, and a line there would invite a re-plan that cannot lift the
     /// stop yet (#932 review). So the guard is `delivered > stopped_at`, not merely "a message was
     /// ever delivered".
-    fn append_stop_line(&self, out: &mut Vec<Message>) {
+    fn append_stop_line(
+        &self,
+        out: &mut Vec<Message>,
+        stop_verdict: jack_graph::workers::StopVerdict,
+    ) {
         if self.config.agent_id.is_some() || !self.hold().is_stopped() {
             return;
         }
@@ -17915,7 +18071,34 @@ impl Agent {
             .prompts
             .as_ref()
             .map_or(0, |queue| queue.delivered_operator_seq());
+        // #942: TWO sentences, one per situation, and WHICH one is due is the shared verdict's
+        // question rather than a second rule kept here.
+        //
+        //  (1) A request the KEY forced, before the operator has written: the model was never told
+        //      of the stop at all (`delivered > stopped_at` is false right after the key), so the
+        //      lead went on for three to five requests. It is now told once per TURN.
+        //      #942 review (6): also a turn opened by SOMEBODY ELSE while the stop stands — a peer
+        //      message, a schedule, a watch — because that turn finds the stop in force the same way
+        //      and used to have its calls skipped without a word.
+        //  (2) A request carrying a message READ after the stop: today's line, with the titles and
+        //      the invitation to send the plan again.
         if seq <= stopped_at {
+            // Free (nothing pressed, or the stop is read past) gets no sentence; LeadOn is a later
+            // request of a turn already told, and the per-turn claim below keeps it to one.
+            if stop_verdict == jack_graph::workers::StopVerdict::Free {
+                return;
+            }
+            if !self.hold().claim_turn_sentence() {
+                return;
+            }
+            out.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: STOPPED_JUST_NOW.to_string(),
+                }],
+                is_meta: true,
+                origin: Origin::HarnessContinuation,
+            });
             return;
         }
         {
@@ -29588,12 +29771,15 @@ mod tests {
         criteria: Vec<crate::verify::DerivedCriterion>,
         journal: jack_graph::Journal,
         claims_dir: &std::path::Path,
-    ) -> Agent {
+    ) -> (Agent, SharedStub) {
         // Several copies: a wrong refusal buys extra rounds and a dry script would mask the count.
         let mut stub = StubProvider::new(Quirks::VANILLA);
         for _ in 0..4 {
             stub = stub.with_script(end_turn_script(reply));
         }
+        // Handed back as well, so a row can count the REQUESTS the model was asked for: "the turn
+        // ended" is only proven by there being no second one.
+        let handle = SharedStub::new(stub);
         let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
             |_id: &str,
              _brief: &str,
@@ -29602,27 +29788,30 @@ mod tests {
                 crate::graph_workers::SubtaskRun::done("ran", 1)
             },
         );
-        Agent::new(
-            Box::new(SharedStub::new(stub)),
-            AgentConfig {
-                model: "stub-model".into(),
-                verify: crate::verify::VerificationSettings {
-                    gate: true,
-                    done_check: true,
-                    ..crate::verify::VerificationSettings::default()
+        (
+            Agent::new(
+                Box::new(handle.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    verify: crate::verify::VerificationSettings {
+                        gate: true,
+                        done_check: true,
+                        ..crate::verify::VerificationSettings::default()
+                    },
+                    // The refusal count is the assertion, so a turn cap would mask it.
+                    max_turns: None,
+                    ..Default::default()
                 },
-                // The refusal count is the assertion, so a turn cap would mask it.
-                max_turns: None,
-                ..Default::default()
-            },
+            )
+            .with_graph_journal(Some(journal))
+            .with_graph_workers(execute, claims_dir)
+            .with_criteria_deriver(Some(
+                Arc::new(FixedDeriver(criteria)) as Arc<dyn crate::verify::CriteriaDeriver>
+            ))
+            // Its callers press the process-wide key and hold `pool_hold_cell()` meanwhile.
+            .on_the_process_hold(),
+            handle,
         )
-        .with_graph_journal(Some(journal))
-        .with_graph_workers(execute, claims_dir)
-        .with_criteria_deriver(Some(
-            Arc::new(FixedDeriver(criteria)) as Arc<dyn crate::verify::CriteriaDeriver>
-        ))
-        // Its callers press the process-wide key and hold `pool_hold_cell()` meanwhile.
-        .on_the_process_hold()
     }
 
     /// An open (`None`-state) subtask, as the key leaves it behind.
@@ -29663,7 +29852,7 @@ mod tests {
         let (dir, journal, claims_dir) = pool_fixture("stopholds");
         open_row(&journal, "r1", ROW);
         open_row(&journal, "r2", "running sleep(602)");
-        let agent = stop_check_agent(
+        let (agent, _stub) = stop_check_agent(
             "DONE — both are started.",
             vec![crate::verify::DerivedCriterion::citing(CRITERION, None)],
             journal,
@@ -29696,7 +29885,9 @@ mod tests {
         // rule that made this gate fire. Counting only `r1`/`r2` and hardcoding 2 here read as an
         // off-by-one in the emitter when the emitter was right.
         let notices = observer.0.lock_ok().clone();
-        let line = "Stopped by you: 3 items open. Write to go on.";
+        // Nothing is live in this row (no shell armed, no monitor), so the line names zero things
+        // running beside the three open rows — and it says so from the state, not from the reply.
+        let line = "Stopped by you: nothing is running, 3 items open. Write to go on.";
         assert_eq!(
             notices.iter().filter(|notice| *notice == line).count(),
             1,
@@ -29718,7 +29909,7 @@ mod tests {
         let (dir, journal, claims_dir) = pool_fixture("stopevidence");
         open_row(&journal, "r1", "sleep(601)");
         // Cites a command the run never ran, so the claim arm has a gap to refuse on.
-        let agent = stop_check_agent(
+        let (agent, _stub) = stop_check_agent(
             "Done — `cargo test` passes and sleep(601) is running.",
             vec![crate::verify::DerivedCriterion::citing(
                 "sleep(601) is running",
@@ -29752,7 +29943,7 @@ mod tests {
         let _cell = pool_hold_cell();
         let (dir, journal, claims_dir) = pool_fixture("stopevidencekilled");
         // No `open_row` and no `close_row`: `s0` is exactly as ctrl+k leaves it.
-        let agent = stop_check_agent(
+        let (agent, _stub) = stop_check_agent(
             "Done — `cargo test` passes and sleep(601) is running.",
             vec![crate::verify::DerivedCriterion::citing(
                 "sleep(601) is running",
@@ -29777,17 +29968,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #942 row: the SAME evidence refusal with no open row still refuses exactly as today — the
-    /// stop excuses only work the key actually left undone.
+    /// #942 row: a stopped turn ENDS, and the line the operator reads is built from STATE.
+    ///
+    /// The reply claims `sleep(601) is running` while nothing runs. The text answer ends the turn
+    /// whatever the count, so no refusal and no second request — and the line must not parrot the
+    /// claim: with nothing live it says so from the registry and the shell table.
     #[tokio::test]
-    async fn the_same_evidence_refusal_still_refuses_with_no_open_row() {
+    async fn a_stopped_text_answer_ends_and_the_line_reads_the_state_not_the_reply() {
         let _cell = pool_hold_cell();
-        let (dir, journal, claims_dir) = pool_fixture("stopevidencenorows");
-        // `pool_fixture`'s own row is Running, and a Running row IS one the key stopped mid-flight —
-        // so it has to be closed for "nothing open" to mean anything. That is what ctrl+k leaves
-        // behind: rows still `Running`, which is why the count has to see that state at all.
+        let (dir, journal, claims_dir) = pool_fixture("stopstateline");
+        // `pool_fixture`'s own row is Running, and a Running row is one the key stopped mid-flight.
+        // Closed, so "nothing left open" is true and the line can be checked for both halves.
         close_row(&journal, "s0");
-        let agent = stop_check_agent(
+        // Nothing can be live here: no shell was armed, no monitor, one closed row.
+        let (agent, stub) = stop_check_agent(
             "Done — `cargo test` passes and sleep(601) is running.",
             vec![crate::verify::DerivedCriterion::citing(
                 "sleep(601) is running",
@@ -29796,7 +29990,53 @@ mod tests {
             journal,
             &claims_dir,
         );
+        let observer = NoticeObserver(std::sync::Mutex::new(Vec::new()));
         jack_graph::workers::stop_pool(queued_seq_now());
+
+        let result = agent
+            .run_with(vec![user_msg("run sleep(601)")], Some(&observer))
+            .await
+            .expect("the bounded run completes");
+
+        assert_eq!(
+            agent.stop_gate_tally().refusals(),
+            0,
+            "a text answer after the key ends the turn and is not refused (outcome {:?})",
+            result.outcome
+        );
+        assert_eq!(
+            stub.requests().len(),
+            1,
+            "and no further request follows the answer that ended it"
+        );
+        // The line reads the STATE, not the reply's claim that something is running.
+        let line = "Stopped by you: nothing is running and nothing is left open. Write to go on.";
+        let notices = observer.0.lock_ok().clone();
+        assert_eq!(
+            notices.iter().filter(|notice| *notice == line).count(),
+            1,
+            "the operator is told the real state, exactly once: {notices:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #942 row, the control: the SAME reply on the SAME criteria with NO stop is refused exactly
+    /// as today, so the row above cannot pass by the claim being unremarkable.
+    #[tokio::test]
+    async fn the_same_evidence_refusal_without_a_stop_still_refuses() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("stopstateline-control");
+        close_row(&journal, "s0");
+        let (agent, _stub) = stop_check_agent(
+            "Done — `cargo test` passes and sleep(601) is running.",
+            vec![crate::verify::DerivedCriterion::citing(
+                "sleep(601) is running",
+                None,
+            )],
+            journal,
+            &claims_dir,
+        );
+        // No `stop_pool`: the key was never pressed.
 
         let result = agent
             .run(vec![user_msg("run sleep(601)")])
@@ -29805,7 +30045,7 @@ mod tests {
 
         assert!(
             agent.stop_gate_tally().refusals() > 0,
-            "with nothing open the stop excuses nothing (outcome {:?})",
+            "unstopped, the claim is still checked and refused (outcome {:?})",
             result.outcome
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -29818,7 +30058,7 @@ mod tests {
         let _cell = pool_hold_cell();
         let (dir, journal, claims_dir) = pool_fixture("stopread");
         open_row(&journal, "r1", "sleep(601)");
-        let agent = stop_check_agent(
+        let (agent, _stub) = stop_check_agent(
             "Done — `cargo test` passes and sleep(601) is running.",
             vec![crate::verify::DerivedCriterion::citing(
                 "sleep(601) is running",
@@ -29869,6 +30109,10 @@ mod tests {
     /// #942 (2): while the stop holds, the lead's OWN `Agent` calls start nothing, and the refusal
     /// says why. A newer operator message, once read, releases it — the same one #932 state, so
     /// this is not a second flag.
+    ///
+    /// The release is the OPERATOR'S next message and not the key's own answer: under the rule this
+    /// PR lands the key's answer may still start something, but a helper started later, from a newer
+    /// message, has its own run and is not the lead's refused one.
     #[tokio::test]
     async fn a_stopped_lead_starts_no_helper_until_a_newer_message_is_read() {
         let _cell = pool_hold_cell();
@@ -29949,7 +30193,7 @@ mod tests {
         assert!(!messages.is_empty(), "the operator message must be folded");
 
         let mut out = messages.clone();
-        agent.append_stop_line(&mut out);
+        agent.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
 
         // The line exists, names the row, and carries the path — on its own meta message. Read as
         // raw text, not through `operator_words_of`: that reader stops at `is_meta` by design, which
@@ -30009,6 +30253,10 @@ mod tests {
             open_row(&journal, &format!("r{index}"), &format!("row {index}"));
         }
         jack_graph::workers::stop_pool(queued_seq_now());
+        // The line exists only once a turn ENDS, and what ends one now is a plain text answer
+        // (whatever the count), not the open rows on their own — so set that state the way the
+        // answer's own reader would.
+        agent.hold().note_reply_was_text(true);
 
         // 23 open: the count is the whole board, the list is the cap.
         let reason = agent
@@ -30032,7 +30280,7 @@ mod tests {
         assert!(!delivered.is_empty(), "the operator message must be folded");
 
         let mut out = Vec::new();
-        agent.append_stop_line(&mut out);
+        agent.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
         let line = out
             .iter()
             .flat_map(|message| &message.content)
@@ -30095,7 +30343,7 @@ mod tests {
         assert!(!messages.is_empty(), "the operator message must be folded");
 
         let mut out = messages.clone();
-        agent.append_stop_line(&mut out);
+        agent.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
         let line = out
             .iter()
             .filter(|message| message.is_meta)
@@ -30221,7 +30469,7 @@ mod tests {
         let mut surfaced = std::collections::HashSet::new();
         agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
         let mut out = messages.clone();
-        agent.append_stop_line(&mut out);
+        agent.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
         let line = out
             .iter()
             .filter(|message| message.is_meta)
@@ -30275,9 +30523,9 @@ mod tests {
         assert!(!messages.is_empty(), "the operator message must be folded");
 
         let mut out = messages.clone();
-        agent.append_stop_line(&mut out);
+        agent.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
         let after_first = out.len();
-        agent.append_stop_line(&mut out);
+        agent.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
 
         let lines = out
             .iter()
@@ -30311,7 +30559,7 @@ mod tests {
         assert!(!messages.is_empty(), "the child did fold the words");
 
         let mut out = messages.clone();
-        child.append_stop_line(&mut out);
+        child.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
         assert!(
             !out.iter().any(|message| {
                 message
@@ -30350,7 +30598,7 @@ mod tests {
         jack_graph::workers::stop_pool(queued_seq_now());
 
         let mut out = messages.clone();
-        agent.append_stop_line(&mut out);
+        agent.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
         assert!(
             !out.iter().any(|message| matches!(
                 message.content.first(),
@@ -30365,7 +30613,7 @@ mod tests {
         let mut surfaced = std::collections::HashSet::new();
         agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
         let mut out = messages.clone();
-        agent.append_stop_line(&mut out);
+        agent.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
         assert!(
             out.iter().any(|message| matches!(
                 message.content.first(),
@@ -30406,7 +30654,7 @@ mod tests {
         agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
 
         let mut out = messages.clone();
-        agent.append_stop_line(&mut out);
+        agent.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
         let line = out
             .iter()
             .filter(|message| message.is_meta)
@@ -37444,6 +37692,48 @@ mod tests {
              answered `stopped by the operator` and never ran. An agent asks the cell it holds, so \
              only that cell's press may end its answer. saw {:?}",
             seen.lock_ok()
+        );
+    }
+
+    /// #942 review 3, the SHARED hold: a child's request must not spend the lead's two.
+    ///
+    /// The allowance of two belongs to the LEAD's answer to the key. A helper shares the
+    /// process-wide hold (it is given no cell of its own), so before the lead gate `begin_turn`,
+    /// `note_reply_was_text` and the claiming `answer_verdict` ran for the helper too: its request
+    /// was counted as one of the lead's two, and its plain TEXT answer set `reply_was_text`, which
+    /// is what ENDS the lead's turn.
+    ///
+    /// The press is made here and the count read at the end, so the row is deterministic: one
+    /// press, one child turn, one number. Were a helper still claiming, the count would be 1 here;
+    /// gated, it stays 0.
+    #[tokio::test]
+    async fn a_childs_request_does_not_spend_the_leads_allowance() {
+        let _serial = pool_serial();
+        // A press resets the count, so the number read at the end is this row's alone.
+        jack_graph::workers::process_hold().stop(1);
+        // A CHILD (it carries an `agent_id`) with NO cell of its own, so it asks the process-wide
+        // hold the press landed on — the exact sharing this row measures.
+        let agent = Agent::new(
+            Box::new(StubProvider::new(Quirks::VANILLA).with_script(vec![
+                Event::TextDelta {
+                    text: "child done".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ])),
+            AgentConfig {
+                model: "stub-model".into(),
+                agent_id: Some("sub-shared-hold".into()),
+                ..Default::default()
+            },
+        );
+        agent.run(vec![]).await.expect("stub turn runs");
+        assert_eq!(
+            jack_graph::workers::process_hold().stop_admitted(),
+            0,
+            "a CHILD's request spent one of the lead's two: the count belongs to the lead's answer \
+             to the key, and a helper sharing the hold was claiming it"
         );
     }
 

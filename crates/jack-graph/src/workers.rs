@@ -476,6 +476,41 @@ pub struct PoolHold {
     /// than a flag, because the stop outlives the answer — `is_stopped()` stays true for hours
     /// while the operator writes nothing, and a flag would also stop every answer that came after.
     answer_stop: AtomicU64,
+    /// #942: how many requests THIS TURN has forced out since the press. The first one exists to
+    /// answer the key and may still act; from the second on the lead is only relaying, so it starts
+    /// nothing new and the turn ends.
+    ///
+    /// Per TURN, not per press (#942 review 6): a stop stands for hours while the operator writes
+    /// nothing, and a turn opened by somebody else in that time — a peer message, a schedule, a watch
+    /// — used to find the count already spent and had every call of every request skipped without a
+    /// word. Each turn now starts its own count at [`Self::begin_turn`], so a turn that finds the
+    /// stop in force is answered exactly as the keyed one is: the sentence once, two requests, then
+    /// the turn ends.
+    ///
+    /// A counter rather than a flag because the state FLIPS once, and only the number of requests
+    /// that followed the key says when. Reset by the press, by `resume`, and by a turn start.
+    admitted: AtomicU64,
+    /// #942 review (6): the sentence has been written to this turn already. Once per TURN — so a turn
+    /// opened by somebody else while the stop stands (a peer message, a schedule, a watch) is told
+    /// the stop once and not on both of its two requests. Cleared by [`Self::begin_turn`].
+    turn_told: AtomicBool,
+    /// #942 review (2): the reply to the request now in flight was TEXT ONLY — nothing asked for a
+    /// tool. A plain answer ENDS the turn there, whatever the count: without this a claims check, a
+    /// done check or an open-row steer sent the lead back and it went on working under a key that was
+    /// meant to end it. Cleared at every send, set when the reply is parsed.
+    turn_reply_was_text: AtomicBool,
+}
+
+/// #942: what the operator's stop allows of the request about to go out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopVerdict {
+    /// No stop in force, or the lead has read a newer operator message: ordinary rules.
+    Free,
+    /// The first request after the key. It answers the key, so it may still act — but it starts
+    /// nothing new and the turn ends with it.
+    NewWork,
+    /// A later request in the same stop: relaying only, so no call of it runs.
+    LeadOn,
 }
 
 impl PoolHold {
@@ -494,6 +529,8 @@ impl PoolHold {
         // seemed not to work is the normal human thing to do. An id is retired only by the end of
         // its run ([`Self::spend_stopped_run`]), a new session, or `'go on'` ([`Self::resume`]).
         self.stopped_at.store(at_seq, Ordering::SeqCst);
+        // #942: a new press starts its own count, so its first request is the answer to it.
+        self.admitted.store(0, Ordering::SeqCst);
         // #942: and end the answer this key lands in. Bumped LAST, after the mark and the set are
         // in place, so a loop that reads the new number and stops can never see a half-made stop.
         self.answer_stop.fetch_add(1, Ordering::SeqCst);
@@ -506,12 +543,87 @@ impl PoolHold {
         self.answer_stop.load(Ordering::SeqCst)
     }
 
+    /// #942 review (6): a turn is starting. Each turn counts its own two requests, so a turn opened
+    /// by somebody else while the stop stands is treated exactly as the keyed one — told once, two
+    /// requests, then over.
+    pub fn begin_turn(&self) {
+        self.admitted.store(0, Ordering::SeqCst);
+        self.turn_told.store(false, Ordering::SeqCst);
+        self.turn_reply_was_text.store(false, Ordering::SeqCst);
+    }
+
+    /// #942 review (2): record that the reply now being handled carried TEXT and no tool call. It is
+    /// the reply of the request in flight, so its send cleared it — a request that DID ask for tools
+    /// leaves it false and its calls are handled first.
+    pub fn note_reply_was_text(&self, text_only: bool) {
+        self.turn_reply_was_text.store(text_only, Ordering::SeqCst);
+    }
+
+    /// #942 review (2): was the reply to the request now in flight PLAIN TEXT? Then the turn ends
+    /// there, whatever the count — see [`Self::note_reply_was_text`].
+    #[must_use]
+    pub fn reply_was_text(&self) -> bool {
+        self.turn_reply_was_text.load(Ordering::SeqCst)
+    }
+
+    /// #942 review (6): take the turn's ONE sentence, `true` the first time. Once per turn, so a turn
+    /// opened by a third party is told the stop once rather than on both of its requests.
+    pub fn claim_turn_sentence(&self) -> bool {
+        !self.turn_told.swap(true, Ordering::SeqCst)
+    }
+
     /// #942: was the answer that started at `seen` ended by a ctrl+k since? `true` means nothing
     /// further of it may run: the rest of its calls are answered `stopped by the operator` and the
     /// turn ends so the operator's queued message is read at once.
     #[must_use]
     pub fn answer_was_stopped(&self, seen: u64) -> bool {
         self.answer_stop.load(Ordering::SeqCst) != seen
+    }
+
+    /// #942: may an answer call start right now, and does the request going out carry the stop
+    /// sentence? The ONE place the question is decided — asked by the dispatch gate, by every call
+    /// of a round, and by the request assembler that writes the line, so the three cannot drift.
+    ///
+    /// Counted, because "may the lead act" flips exactly once and the only thing that says when is
+    /// how many requests already followed the key. The FIRST request after a press is the answer to
+    /// the key: it may act (that is how a keyed answer reports) and it may start nothing new. From
+    /// the second on, the lead is relaying, so no call of it runs and the turn ends.
+    ///
+    /// `claim` is set by the request assembler only: it is the one caller that runs once per
+    /// REQUEST, and the count it takes is what remembers that this request exists. A dispatch or a
+    /// call asks without claiming, so measuring can never move the count.
+    ///
+    /// The allowance is TWO: the first request is the answer to the key and may still act, the
+    /// second reports what is open and may not, and the turn is over once that second one has been
+    /// answered — which is why [`Self::stop_admitted`] is what the loop top ends on.
+    pub fn answer_verdict(&self, claim: bool) -> StopVerdict {
+        // A stop the lead has read past is lifted, and one that was never pressed is inert.
+        if !self.is_stopped() || self.has_read_past_stop() {
+            return StopVerdict::Free;
+        }
+        if claim {
+            // Claimers count, and only they: exactly one per request that goes out.
+            let this = self.admitted.fetch_add(1, Ordering::SeqCst) + 1;
+            return if this == 1 {
+                StopVerdict::NewWork
+            } else {
+                StopVerdict::LeadOn
+            };
+        }
+        // A call is judged by the request it belongs to: while the FIRST one is in flight the key is
+        // still being answered, so its call runs; from the second on it is skipped.
+        if self.admitted.load(Ordering::SeqCst) >= 2 {
+            StopVerdict::LeadOn
+        } else {
+            StopVerdict::NewWork
+        }
+    }
+
+    /// #942: how many requests the current press has forced out. The turn ends once the SECOND one
+    /// has been answered — two requests is the whole allowance, so a model cannot keep talking.
+    #[must_use]
+    pub fn stop_admitted(&self) -> u64 {
+        self.admitted.load(Ordering::SeqCst)
     }
 
     /// #942 point 5: record one run id the key ENDED, so its completion report does not open a turn.
@@ -576,6 +688,9 @@ impl PoolHold {
             ended.clear();
         }
         self.stopped_at.store(0, Ordering::SeqCst);
+        // #942: the stop is over, so its count goes too — the next press and the next request
+        // after a later key must start from zero rather than inherit this stop's allowance.
+        self.admitted.store(0, Ordering::SeqCst);
     }
 
     /// #932: mirror the LEAD's read watermark. Written from the two places the lead reads an
@@ -659,6 +774,9 @@ static PROCESS_HOLD: PoolHold = PoolHold {
     read_seq: AtomicU64::new(0),
     ended: std::sync::Mutex::new(Vec::new()),
     answer_stop: AtomicU64::new(0),
+    admitted: AtomicU64::new(0),
+    turn_told: AtomicBool::new(false),
+    turn_reply_was_text: AtomicBool::new(false),
 };
 
 /// The process hold, for a caller arming a pool with it.
@@ -764,6 +882,21 @@ pub fn answer_stop_generation() -> u64 {
 #[must_use]
 pub fn answer_was_stopped(seen: u64) -> bool {
     PROCESS_HOLD.answer_was_stopped(seen)
+}
+
+/// #942: what the operator's stop allows of the request about to go out. The one decision point —
+/// asked by the dispatch gate, by every call of a round, and (claiming) by the request assembler
+/// that writes the stop sentence.
+#[must_use]
+pub fn answer_verdict(claim: bool) -> StopVerdict {
+    PROCESS_HOLD.answer_verdict(claim)
+}
+
+/// #942: how many requests this press has forced out. The turn ends once the second has been
+/// answered — two requests are the whole allowance, so the lead cannot keep talking.
+#[must_use]
+pub fn stop_admitted() -> u64 {
+    PROCESS_HOLD.stop_admitted()
 }
 
 /// Lift an operator stop, so a pool may dispatch again.
