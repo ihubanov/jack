@@ -5226,6 +5226,10 @@ async fn run_child_for_report(
     if !last_assistant_text(&first.messages).is_empty()
         || first.outcome == TurnOutcome::Aborted
         || matches!(first.outcome, TurnOutcome::ChildBound(_))
+        // #960: a helper ended by its own fence is finished too, and for a stronger reason — the
+        // nudge would ask it for one more attempt, which is exactly the third spelling a helper
+        // that can run no program cannot make.
+        || matches!(first.outcome, TurnOutcome::FenceEnded { .. })
         || !can_take_nudge(&first.messages)
     {
         return Ok(first);
@@ -5523,7 +5527,29 @@ fn append_bound_note(
         text.push_str("\n\n");
         text.push_str(&bound.note(partial));
     }
+    // #960: the fence note travels the same way and for the same reason — the report is real, so
+    // it is not an error, but `is_error: false` alone reads as done. The note is what says the type
+    // could not do the job and names the one that can, so the lead cannot mistake a read-only
+    // helper's honest "I could not run it" for a finished task.
+    if let TurnOutcome::FenceEnded { refusals } = result.outcome {
+        text.push_str("\n\n");
+        text.push_str(&fence_note(refusals));
+    }
     text
+}
+
+/// #960: the line appended to a report from a helper ended by its own read-only fence.
+///
+/// Three facts the lead needs and the report cannot contain: the helper is not done (the count), it
+/// will never manage (a read-only type runs no program), and the cure (dispatch a type that can).
+/// Its refusals are stated as the fence working rather than as faults, so the lead does not spend a
+/// round "repairing" them.
+pub fn fence_note(refusals: u8) -> String {
+    format!(
+        "[read-only fence: NOT finished — this helper had no program to run, so the fence refused \
+         {refusals} of its attempts and it was stopped to report. Its refusals are the fence working \
+         and are no error to repair. Dispatch `general-purpose` for this work.]"
+    )
 }
 
 /// #313: the sentence appended to a report whose follow-up pass failed, in the same plain shape
@@ -12726,6 +12752,192 @@ mod report_313_tests {
             3,
         );
         assert_eq!(final_report(&run), "FINDINGS");
+    }
+
+    /// #960 item 3: a helper ended by its own fence DID answer, so the spawn is not an error — but
+    /// it could not do the job. The note is the only thing that carries that, so it must say all
+    /// three of: not finished, why it never will be, and which type can. Silently reading as done is
+    /// the defect.
+    #[test]
+    fn a_fence_ended_report_says_not_finished_and_names_the_type_that_can() {
+        let run = result(
+            vec![
+                user("task"),
+                assistant(vec![ContentBlock::Text {
+                    text: "I could not run the program.".into(),
+                }]),
+            ],
+            TurnOutcome::FenceEnded { refusals: 2 },
+            6,
+        );
+        let text = append_bound_note(final_report(&run), &run, &crate::ChildPartial::Report);
+        assert!(text.starts_with("I could not run the program."), "{text}");
+        assert!(
+            text.contains("NOT finished"),
+            "must not read as done: {text}"
+        );
+        assert!(
+            text.contains("no program to run"),
+            "the cause must be named: {text}"
+        );
+        assert!(
+            text.contains("general-purpose"),
+            "the cure must be named: {text}"
+        );
+        assert!(
+            text.contains("no error to repair"),
+            "its refusals are the fence working, not a fault: {text}"
+        );
+    }
+
+    /// The note is not glued on for a run that did NOT fence itself out, or every child would carry
+    /// it.
+    #[test]
+    fn an_ordinary_finish_carries_no_fence_note() {
+        let run = result(
+            vec![
+                user("task"),
+                assistant(vec![ContentBlock::Text {
+                    text: "DONE".into(),
+                }]),
+            ],
+            TurnOutcome::EndTurn,
+            3,
+        );
+        let text = append_bound_note(final_report(&run), &run, &crate::ChildPartial::Report);
+        assert_eq!(text, "DONE");
+    }
+
+    /// A runner whose first `refused` calls are the read-only fence refusing, and every call after
+    /// that succeeds. Enough to drive the loop: the fence arm reads the producer's prefix off the
+    /// result, so the engine does not have to be real here.
+    struct FenceRunner {
+        refused: usize,
+        made: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ToolRunner for FenceRunner {
+        async fn run(&self, _call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
+            let n = self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let refused = n < self.refused;
+            ToolOutput {
+                harness_authored: false,
+                floor_refused: false,
+                guard_refused: false,
+                refusal: None,
+                content: if refused {
+                    format!(
+                        "{}: no program here",
+                        jack_perm::READ_ONLY_FENCE_REFUSED_PREFIX
+                    )
+                } else {
+                    "file1.html\nfile2.html".into()
+                },
+                blocks: None,
+                transcript: None,
+                is_error: refused,
+                outcome: None,
+            }
+        }
+    }
+
+    fn one_bash_call(id: &str) -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: id.into(),
+                name: Some("Bash".into()),
+                arguments_json: serde_json::json!({"command": "python3 x.py"}).to_string(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    fn fence_text_turn(text: &str) -> Vec<Event> {
+        vec![
+            Event::TextDelta { text: text.into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]
+    }
+
+    /// Build the child for these rows: `refused` fence refusals first, then one call that works,
+    /// then the write-up text — the whole thing over the REAL loop, not over the rule's helper.
+    fn fenced_child(
+        refused: usize,
+        scripts: usize,
+    ) -> (Agent, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut provider = StubProvider::new(Quirks::VANILLA);
+        for i in 0..scripts {
+            provider = provider.with_script(one_bash_call(&format!("b{i}")));
+        }
+        provider = provider.with_script(fence_text_turn("I could only read the tree."));
+        let agent = Agent::new(
+            Box::new(provider),
+            crate::AgentConfig {
+                max_turns: Some(40),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![jack_provider::ToolDefinition {
+                name: "Bash".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({"type": "object"}),
+            }],
+            Box::new(FenceRunner {
+                refused,
+                made: std::sync::Arc::clone(&made),
+            }),
+        );
+        (agent, made)
+    }
+
+    /// #960, over the real loop: three replies in which every call was fenced out, then the model
+    /// answers the write-up with text and no call. That answer is an `EndTurn` on the wire, and it
+    /// never returns to the round boundary — so the ending has to be applied where the answer is
+    /// read, or the helper reports as done. The lead's copy of the report must say NOT finished.
+    #[tokio::test]
+    async fn three_refused_replies_then_a_write_up_end_the_helper() {
+        let (child, _made) = fenced_child(3, 3);
+        let run = run_child_for_report(&child, "helper", vec![user("do the thing")], None)
+            .await
+            .expect("the child runs");
+        assert!(
+            matches!(run.outcome, TurnOutcome::FenceEnded { refusals: 3 }),
+            "the write-up ends a fenced-out helper, got {:?}",
+            run.outcome
+        );
+        let report = append_bound_note(final_report(&run), &run, &crate::ChildPartial::Report);
+        assert!(
+            report.contains("NOT finished"),
+            "the lead must not read this as done: {report}"
+        );
+    }
+
+    /// The control: refusals interrupted by a call that WORKED. Nothing got refused three times in
+    /// a row, so the helper finished normally — `EndTurn`, and no fence note on the report.
+    #[tokio::test]
+    async fn a_working_call_between_refusals_keeps_the_run_a_plain_end_turn() {
+        let (child, made) = fenced_child(2, 3);
+        let run = run_child_for_report(&child, "helper", vec![user("do the thing")], None)
+            .await
+            .expect("the child runs");
+        assert_eq!(
+            made.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "two refusals then the `ls` that works"
+        );
+        assert_eq!(run.outcome, TurnOutcome::EndTurn, "it really did finish");
+        let report = append_bound_note(final_report(&run), &run, &crate::ChildPartial::Report);
+        assert_eq!(
+            report, "I could only read the tree.",
+            "no note on a helper that simply finished: {report}"
+        );
     }
 
     #[test]

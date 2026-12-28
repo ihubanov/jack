@@ -67,7 +67,7 @@ pub use no_local_build::{
 pub use readonly::{
     git_is_read_only, has_write_option, is_descriptor_word, is_read_only_command, ssh_is_read_only,
     writes_via_redirection, NoNestedJackEngine, ReadOnlyBashEngine, NESTED_JACK_REFUSAL,
-    READ_ONLY_COMMANDS,
+    READ_ONLY_COMMANDS, READ_ONLY_FENCE_REFUSED_PREFIX,
 };
 pub use remote_shim::{
     apply_if_armed, local_build_evasion_note, local_build_evasion_probe, session_shim,

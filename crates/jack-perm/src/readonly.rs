@@ -47,6 +47,7 @@
 //! over the documented contract, not a kernel boundary — the sandbox (`jack-sandbox`) remains the
 //! enforcement of last resort.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -189,15 +190,89 @@ const WRITE_OPTIONS: &[(&str, &[&str])] = &[("git", &["--output"]), ("xxd", &["-
 /// other type keeps the inner engine directly, so nothing about a general child's `Bash` changes.
 pub struct ReadOnlyBashEngine {
     inner: Arc<dyn PermissionEngine>,
+    /// #960: how many `Bash` programs this helper's fence has refused. Reading commands are never
+    /// refused, so they cannot move this; only a command the fence stopped does.
+    refusals: AtomicU8,
 }
 
 impl ReadOnlyBashEngine {
     /// Constrain `inner` so a non-read-only `Bash` command is denied.
     #[must_use]
     pub fn new(inner: Arc<dyn PermissionEngine>) -> Self {
-        Self { inner }
+        Self {
+            inner,
+            refusals: AtomicU8::new(0),
+        }
+    }
+
+    /// Refuse one `Bash` line, counting it, with the half of the answer its own command word
+    /// deserves (#960).
+    ///
+    /// The count is the fence's own and is telemetry only: it moves here and nowhere else, and the
+    /// loop keeps its own separate tally of consecutive refused replies. `verification` keeps its
+    /// own engine (it CAN run programs) and is out of scope.
+    ///
+    /// EVERY refusal carries the marker prefix, so the loop tallies markers rather than reading
+    /// `jack-perm` prose. The tail is chosen from the line itself: a command word that is a
+    /// **program** earns "no other spelling will help", because that is true — but a word that is
+    /// already a READING command was allowed by the word rule and only its line was not, and for
+    /// those the tired sentence is a lie: the operator measured helpers that went on to make 300,
+    /// 85 and 64 more calls after two refusals, mostly on `git`, `ls`, `sed` and `grep` in a form
+    /// the fence does not take. Those get told WHAT in the line is refused and that the plain form
+    /// works instead.
+    fn refuse(&self, command: &str, body: String) -> Decision {
+        self.refusals.fetch_add(1, Ordering::Relaxed);
+        let tail = match judged_word(command) {
+            Some(word) if READ_ONLY_COMMANDS.contains(&word.as_str()) => {
+                let (what, cure) = if scan(command).unsafe_token {
+                    (
+                        "a redirection or a command substitution in the line is not read-only",
+                        "the plain form works: the same command with no `>` and no `$(...)`",
+                    )
+                } else {
+                    (
+                        "an option or a wrapper in the line is not read-only",
+                        "the plain form works: the same command without that option",
+                    )
+                };
+                format!("`{word}` is a reading command and is allowed by name, but {what}. {cure}.")
+            }
+            Some(word) => format!(
+                "`{word}` is not a program this helper can run: read-only sub-agents run reading \
+                 commands only. This helper can run no program at all, so no other spelling of \
+                 `{command}` will help."
+            ),
+            None => "The line names no command word at all, so nothing can be judged read-only."
+                .to_string(),
+        };
+        Decision::Deny {
+            reason: format!("{READ_ONLY_FENCE_REFUSED_PREFIX}: {body} {tail}"),
+        }
     }
 }
+
+/// The command word the fence actually judged: the first word of the first segment that is not a
+/// `cd` and not a `VAR=value` wrapper (both are skipped by the same rules as the verdict itself).
+///
+/// Used only to choose the refusal's wording, never to decide it — a `None` here is a line with no
+/// word to explain, not a second verdict.
+fn judged_word(command: &str) -> Option<String> {
+    scan(command).segments.iter().find_map(|segment| {
+        let word = unquote(segment.split_whitespace().next()?);
+        (!word.is_empty() && word != "cd" && !is_assignment(&word)).then_some(word)
+    })
+}
+
+/// #960: the marker at the head of EVERY program refusal, so the loop can tell this fence apart
+/// from any other denial.
+///
+/// A helper that can run no program cannot be steered towards one, and until this marker existed
+/// the loop could not tell the fence's refusals apart from any other denial: the reason is
+/// `jack-perm` prose, so a text read in the loop is a guess. The prefix is written by the producer,
+/// the same contract `BUILTIN_REDIRECT_DENIAL_PREFIX` uses, and the loop only reads it back — it
+/// counts the markers, folds them per reply, and ends the run only after three refused replies in
+/// a row.
+pub const READ_ONLY_FENCE_REFUSED_PREFIX: &str = "read-only-fence-refused";
 
 #[async_trait]
 impl PermissionEngine for ReadOnlyBashEngine {
@@ -208,21 +283,21 @@ impl PermissionEngine for ReadOnlyBashEngine {
             // deferred. Deferring it let the one check this decorator exists to make fall
             // through to an inner engine that knows nothing about the read-only posture.
             let Some(command) = request.input.get("command").and_then(|v| v.as_str()) else {
-                return Decision::Deny {
-                    reason: "Permission to use Bash has been denied: read-only sub-agents may \
-                             not run a Bash request whose `command` is missing or is not a \
-                             string."
+                return self.refuse(
+                    "",
+                    "Permission to use Bash has been denied: read-only sub-agents may not run a \
+                     Bash request whose `command` is missing or is not a string."
                         .to_string(),
-                };
+                );
             };
             if !is_read_only_command(command) {
-                return Decision::Deny {
-                    reason: format!(
-                        "Permission to use Bash has been denied: read-only sub-agents may \
-                         not run a command that writes or is not recognised as read-only \
-                         ({command:?})."
+                return self.refuse(
+                    command,
+                    format!(
+                        "Permission to use Bash has been denied: read-only sub-agents may not run \
+                         a command that writes or is not recognised as read-only ({command:?})."
                     ),
-                };
+                );
             }
         }
         self.inner.evaluate(request, ctx).await
@@ -1374,5 +1449,150 @@ mod tests {
             engine.evaluate(&req("cargo test"), &ctx()).await,
             Decision::Deny { .. }
         ));
+    }
+
+    // #960: a helper that can run no program is told so on the FIRST refusal, and the second one
+    // ends it. The measured helper answered the fence by rewriting the same program (`python3 -c …`,
+    // then `python3 --version`), each time as if the spelling had been the problem.
+    async fn reason_of(engine: &ReadOnlyBashEngine, command: &str) -> String {
+        match engine.evaluate(&req(command), &ctx()).await {
+            Decision::Deny { reason } => reason,
+            other => panic!("expected a refusal for {command:?}, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fenced_program_is_told_that_no_spelling_will_help() {
+        let engine = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        let reason = reason_of(&engine, "python3 -c 'print(1)'").await;
+        assert!(
+            reason.starts_with(READ_ONLY_FENCE_REFUSED_PREFIX),
+            "every refusal carries the marker: {reason}"
+        );
+        assert!(
+            reason.contains("can run no program at all") && reason.contains("no other spelling"),
+            "a PROGRAM refusal says no spelling will help: {reason}"
+        );
+        assert!(
+            reason.contains("`python3` is not a program this helper can run"),
+            "the refusing word is named: {reason}"
+        );
+    }
+
+    /// #960: the sentence "no other spelling will help" is only true when the WORD is a program. A
+    /// reading word is allowed by name and only its LINE was refused, so telling it to stop would
+    /// end helpers that go on to succeed: the operator measured three that made 300, 85 and 64 more
+    /// calls after a second refusal, mostly on `git`, `ls`, `sed` and `grep`.
+    #[tokio::test]
+    async fn a_refused_reading_line_names_what_in_the_line_and_says_the_plain_form_works() {
+        let engine = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        // A redirection (a write) and a command substitution, on an allowlisted reading word.
+        for command in [
+            "grep -rn 'fn main' src > /tmp/out.txt",
+            "grep -rn 'fn main' $(find . -name '*.rs')",
+        ] {
+            let reason = reason_of(&engine, command).await;
+            assert!(
+                reason.contains(
+                    "`grep` is a reading command and is allowed by name, but a \
+                                 redirection or a command substitution"
+                ),
+                "the redirection/substitution is named for {command:?}: {reason}"
+            );
+            assert!(
+                reason.contains("the plain form works"),
+                "the cure is offered for {command:?}: {reason}"
+            );
+            assert!(
+                !reason.contains("can run no program at all"),
+                "and it does not claim the helper can run nothing: {reason}"
+            );
+        }
+    }
+
+    /// The other half of the same distinction: a refused OPTION on a reading word. `git log
+    /// --output=` is a real file write through an allowlisted reading command.
+    #[tokio::test]
+    async fn a_refused_option_names_the_option_and_not_the_program() {
+        let engine = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        let reason = reason_of(&engine, "git log --output=/tmp/x.txt").await;
+        assert!(
+            reason.contains("an option or a wrapper in the line is not read-only"),
+            "the option is what is refused, not the program: {reason}"
+        );
+        assert!(
+            reason.contains("the plain form works"),
+            "and the plain form is offered: {reason}"
+        );
+        assert!(
+            reason.starts_with(READ_ONLY_FENCE_REFUSED_PREFIX),
+            "it is still a fence refusal: {reason}"
+        );
+    }
+
+    /// The fence itself no longer decides an ending — the loop does, on a streak across replies —
+    /// so the SECOND program refusal is worded exactly like the first. What must hold is that both
+    /// carry the marker, because a missing marker on any of them is a missed reply in the tally.
+    #[tokio::test]
+    async fn the_second_fenced_program_is_worded_like_the_first() {
+        let engine = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        const FIRST: &str = "python3 -c 'print(1)'";
+        const SECOND: &str = "python3 --version";
+        let first = reason_of(&engine, FIRST).await;
+        let second = reason_of(&engine, SECOND).await;
+        assert!(
+            second.starts_with(READ_ONLY_FENCE_REFUSED_PREFIX),
+            "the second refusal still carries the marker: {second}"
+        );
+        assert!(
+            second.contains("can run no program at all") && second.contains("no other spelling"),
+            "the second program refusal repeats the true sentence: {second}"
+        );
+        // The command is quoted TWICE (once in the body, once in the tail), so both occurrences are
+        // normalized out and what remains must be identical: this is what would drift if the
+        // wording were ever assembled conditionally on a count instead of on the command's word.
+        let norm = |reason: &str, command: &str| reason.replace(command, "<CMD>");
+        assert_eq!(
+            norm(&first, FIRST),
+            norm(&second, SECOND),
+            "the two program refusals differ only in the command",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reading_command_between_programs_stays_allowed() {
+        // The helper's ordinary work is reading, and the fence must not start refusing it just
+        // because a program was refused before.
+        let engine = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        let _ = reason_of(&engine, "python3 -c 'print(1)'").await;
+        for reading in [
+            "ls -la src",
+            "git log --oneline -3",
+            "grep -rn 'fn main' src",
+        ] {
+            assert_eq!(
+                engine.evaluate(&req(reading), &ctx()).await,
+                Decision::Allow,
+                "a reading command stays allowed: {reading:?}"
+            );
+        }
+        let reason = reason_of(&engine, "python3 --version").await;
+        assert!(
+            reason.starts_with(READ_ONLY_FENCE_REFUSED_PREFIX),
+            "and the next program refusal is still marked: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_count_is_per_helper() {
+        // A fresh engine is a fresh helper: one refusal is not yet the end of it.
+        let first = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        let second = ReadOnlyBashEngine::new(Arc::new(RulesEngine::allow_all()));
+        let _ = reason_of(&first, "python3 -c 'print(1)'").await;
+        let reason = reason_of(&second, "python3 --version").await;
+        assert!(
+            !reason.contains("ending now"),
+            "another helper's refusal must not count here: {reason}"
+        );
     }
 }
