@@ -337,6 +337,39 @@ pub const UNVERIFIED_CONTINUE: &str = "You listed work as unverified that you ca
      the turn with a check you could have run. If something genuinely cannot be checked from here, \
      say plainly what it is and the one thing the user can do about it.";
 
+/// **#1007 (B)**: the continuation for a turn whose own plan holds rows nobody is on.
+///
+/// The pool dispatches one round per call, so rows the round did not reach are left behind and the
+/// turn ends over them. The 0.2.6037 run said "Job 2 is still running in the background" over a row
+/// that had never been dispatched, and nothing ever started it afterwards.
+///
+/// ONE steer names them ALL — five by title, then "and N more" — because a steer per row costs the
+/// plan a round per row. The rows are named because a steer that only says "something is open" is
+/// the question the lead already answered, and the instruction is both-sided: the lead may have done
+/// the row itself in its own calls, so it is told to mark that completed rather than to redo it.
+/// `MAX_STEERED_NAMES` is the cut; the rest are counted.
+#[must_use]
+pub fn unstarted_row_continue(rows: &[String]) -> String {
+    let mut named = rows
+        .iter()
+        .take(MAX_STEERED_NAMES)
+        .map(|row| format!("\"{row}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if rows.len() > MAX_STEERED_NAMES {
+        named.push_str(&format!(" and {} more", rows.len() - MAX_STEERED_NAMES));
+    }
+    format!(
+        "Your plan still holds work nobody is on: {named}. Not running — no helper is working on it, \
+         and the turn would end over it. For each: if you have already done it yourself in this \
+         turn, mark it completed; if not, do it or start a helper now, and report what it shows. Do \
+         not say that it is running while nothing is."
+    )
+}
+
+/// How many rows a single steer names before it counts the rest.
+pub const MAX_STEERED_NAMES: usize = 5;
+
 /// **#738**: the continuation handed to a reply that reports being blocked but never says what the
 /// user can do about it.
 ///
@@ -969,6 +1002,26 @@ mod tests {
         // The exact final text from `circuit-fibsqrt` that ended the run after four turns.
         let text = "I'll start by reading the simulator and the example gates file.";
         assert_eq!(decide(text), Decision::Continue);
+    }
+
+    /// **#1007 B**: ONE steer names every row — five by title, then "and N more" — and its
+    /// instruction is both-sided, because the lead may have done the row itself in its own calls.
+    #[test]
+    fn one_steer_names_every_open_row_and_counts_the_rest() {
+        let two = unstarted_row_continue(&["Job 1: a".into(), "Job 2: b".into()]);
+        assert!(two.contains("\"Job 1: a\", \"Job 2: b\""), "{two}");
+        assert!(!two.contains("more"), "{two}");
+        assert!(two.contains("mark it completed"), "{two}");
+        assert!(two.contains("Do not say that it is running"), "{two}");
+
+        let many: Vec<String> = (1..=8).map(|n| format!("Job {n}")).collect();
+        let steer = unstarted_row_continue(&many);
+        assert!(steer.contains("\"Job 5\""), "the fifth is named: {steer}");
+        assert!(
+            !steer.contains("\"Job 6\""),
+            "the sixth is counted: {steer}"
+        );
+        assert!(steer.contains("and 3 more"), "{steer}");
     }
 
     #[test]

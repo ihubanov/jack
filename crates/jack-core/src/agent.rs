@@ -6677,6 +6677,158 @@ impl Agent {
         }
     }
 
+    /// #1007 (D): fold ONE pool round's report into the turn.
+    ///
+    /// Reached from the loop top (#723/#977/#980) and from the `EndTurn` exit. The exit is the case
+    /// that matters: `await_graph_pool` there used to be `let _ =`, so a round that took an open row
+    /// at the very end and FINISHED it was thrown away — `unstarted_rows` was empty afterwards, no
+    /// steer, and the turn ended on the reply the lead had already written ("Job 2 is still
+    /// running") with the finished row's own output reaching nobody.
+    ///
+    /// One function for both places, so the two cannot drift. Returns `true` when the round moved
+    /// something into the lead's context (a finished row, a parked one, a failed one); the exit goes
+    /// on with the model when it does, so the lead answers WITH the result.
+    fn fold_pool_report(
+        &self,
+        report: &jack_graph::workers::RunReport,
+        messages: &mut Vec<Message>,
+        used: &mut Vec<crate::verify::ToolCall>,
+        replan: &mut crate::planner_budget::ReplanBudget,
+        observer: Option<&dyn TurnObserver>,
+        turns: u32,
+    ) -> bool {
+        if report.pending > 0 || report.exhausted > 0 {
+            if let Some(obs) = observer {
+                obs.notice(&format!(
+                    "graph subtasks: {} finished, {} failed, {} still open — waiting",
+                    report.done, report.exhausted, report.pending
+                ));
+            }
+        }
+        // A failed row is the parent's to act on: one line in its context, so its next
+        // request sees the failure without the operator having to press ^K and ask.
+        //
+        // #774: and it is a RE-PLAN, so it spends from the same per-ask budget and is
+        // refused on the same in-flight shape as the branch steer above. This arm had NO
+        // bound at all before: while one row stayed `Exhausted` it pushed a "Re-plan:"
+        // directive on EVERY loop iteration, which is the hammer in the #774 session —
+        // eleven steers in 2.5 hours, most of them reaching a main thread that was
+        // mid-read and had nothing new to plan from.
+        // #782: the CITING steer happens at most once per failure set. #774's budget
+        // already bounded the count, but it let a second and third steer re-word the
+        // same rows; the ladder below turns the second one into a report instead.
+        if report.exhausted > 0
+            && replan.may_inject(messages)
+            && replan.may_cite(&Self::failed_ids(report))
+            && self.planner_inputs_moved(replan)
+        {
+            // #723 (a): name the row AND its reason. "todo-x failed" tells the parent
+            // nothing it can act on; "todo-x: ended on its read budget" tells it the brief
+            // asked for more reading than the budget allows, which is what a re-plan needs.
+            let failed: Vec<String> = report
+                .tasks
+                .iter()
+                .filter(|task| task.outcome == Some(jack_graph::workers::Outcome::Exhausted))
+                .map(
+                    |task| match report.reasons.iter().find(|(id, _)| *id == task.id) {
+                        Some((_, why)) => format!("{}: {}", task.id, why.trim()),
+                        None => task.id.clone(),
+                    },
+                )
+                .collect();
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: format!(
+                        "{} graph subtask(s) ended without completing: {}. Re-plan: do the \
+                         work yourself, or decompose it again with a brief that fits the \
+                         budget.",
+                        failed.len(),
+                        failed.join("; ")
+                    ),
+                }],
+                is_meta: true,
+                origin: Origin::TaskNotification,
+            });
+            // #774: charged on the far side of the push, exactly as site 1 charges — this
+            // directive really reached the transcript, so the count the operator sees and
+            // the bound both move by one.
+            replan.spend();
+            // #782: and remember the set and the TURN it was named on. The record is what
+            // the ladder compares against later ("are these rows still failing?") and the
+            // turn is what keeps the escalation out of the same round as the steer,
+            // which the model has not read yet.
+            replan.record_cited(Self::failed_rows(report), turns);
+        }
+        // #977: the SUCCESS half. The arm above is the only thing this block did with
+        // `report.done` — a line on the screen, and only while rows were pending — so a
+        // finished row's report reached nothing the model reads. It is a `Report`, not
+        // an `Operator`, and it is the same class a background helper's report takes:
+        // meta, foldable into the report ledger, and latched for its taint. Each row
+        // enters once (the ledger is what holds the fold line), and the whole round is
+        // one message rather than one per row.
+        // #980: a round whose only movement is a row PROMOTED to the background moves
+        // `report.parked`, never `report.done` — the placeholder is not a result. Gate
+        // on this too, or a round that handed the work to a helper said nothing at all
+        // and the lead was left with its own stale `[~]` row.
+        if report.done > 0 || report.parked > 0 {
+            if let Some(journal) = self.graph_journal.as_ref() {
+                if let Ok(graph) = journal.replay() {
+                    let done = self.done_reported.lock_ok().take_new(report);
+                    // #956 (1): each finished row's own printed lines enter the LEAD's
+                    // evidence, one entry per row, before the block is pushed. The pool
+                    // starts the run and the row never touches the lead's `used` list,
+                    // so without this a line the child really printed was invisible to
+                    // both the goal and the claim check. It is not the lead's own
+                    // command: `wrote` stays false, and the entry is matched on its
+                    // child lines alone (`ToolCall::haystack`).
+                    for row in &done {
+                        let lines = crate::done_rows::child_lines_of(&graph, row);
+                        if lines.is_empty() {
+                            continue;
+                        }
+                        let position = used.len();
+                        used.push(
+                            crate::verify::ToolCall::new("Agent", false, "")
+                                .with_child_lines(lines)
+                                .with_effect(position, false),
+                        );
+                    }
+                    if let Some(message) = crate::done_rows::message(
+                        &graph,
+                        &done,
+                        journal.path().parent(),
+                        self.graph_claims.as_deref(),
+                    ) {
+                        // The text is the children's own, so it taints exactly as a
+                        // helper's folded report does — the subtraction is the same
+                        // pair of steps `note_tool_output` applies for one.
+                        let text = message_text(&message);
+                        let brief = self.wide_brief(messages);
+                        self.note_tool_output(&text, &brief, &serde_json::Value::Null);
+                        jack_provider::debug::log(&format!(
+                            "jack-fold: #977 done-rows rows={} chars={}",
+                            done.len(),
+                            text.len()
+                        ));
+                        messages.push(message);
+                    }
+                    // The same ledger, the parked half: a row enters once, so neither
+                    // this line nor the settle behind it names the row again.
+                    let parked = self.done_reported.lock_ok().take_new_parked(report);
+                    if let Some(message) = crate::done_rows::parked_message(&graph, &parked) {
+                        jack_provider::debug::log(&format!(
+                            "jack-fold: #977 parked-rows rows={}",
+                            parked.len()
+                        ));
+                        messages.push(message);
+                    }
+                }
+            }
+        }
+        report.done > 0 || report.parked > 0 || report.exhausted > 0
+    }
+
     /// #744: tally a pool report into the run's counters and the debug log.
     ///
     /// Extracted so the blocking path and the yieldable one account for a round in exactly one
@@ -8541,6 +8693,11 @@ impl Agent {
         // that only ever lists leftovers still ends the run instead of spinning.
         let mut unverified_continues: u32 = 0;
         let mut plain_ask_continues: u32 = 0;
+        // **#1007 (B)**: the rows this run has already been told are open and that nobody is on.
+        // Once per ROW, not per run and not by a count: the steer is a hand-back to the lead, and a
+        // lead that will not run the row anyway still ends the turn instead of being spun. Shared by
+        // the pool attempt and the steer, so a row the pool takes is not also named.
+        let mut steered_open_rows: Vec<String> = Vec::new();
         // #767: an error RESULT anywhere in this user turn is a blocking condition — the model owes
         // a reaction to it (a fix, a re-plan, or a question) and a next-step announcement beside one
         // is already explained. A refusal before execution (#378 read budget, §11.5 dispatch guard)
@@ -8801,138 +8958,14 @@ impl Agent {
                     pool_round.clear();
                 }
                 if let Some(report) = pooled {
-                    if report.pending > 0 || report.exhausted > 0 {
-                        if let Some(obs) = observer {
-                            obs.notice(&format!(
-                                "graph subtasks: {} finished, {} failed, {} still open — waiting",
-                                report.done, report.exhausted, report.pending
-                            ));
-                        }
-                    }
-                    // A failed row is the parent's to act on: one line in its context, so its next
-                    // request sees the failure without the operator having to press ^K and ask.
-                    //
-                    // #774: and it is a RE-PLAN, so it spends from the same per-ask budget and is
-                    // refused on the same in-flight shape as the branch steer above. This arm had NO
-                    // bound at all before: while one row stayed `Exhausted` it pushed a "Re-plan:"
-                    // directive on EVERY loop iteration, which is the hammer in the #774 session —
-                    // eleven steers in 2.5 hours, most of them reaching a main thread that was
-                    // mid-read and had nothing new to plan from.
-                    // #782: the CITING steer happens at most once per failure set. #774's budget
-                    // already bounded the count, but it let a second and third steer re-word the
-                    // same rows; the ladder below turns the second one into a report instead.
-                    if report.exhausted > 0
-                        && replan.may_inject(&messages)
-                        && replan.may_cite(&Self::failed_ids(&report))
-                        && self.planner_inputs_moved(&mut replan)
-                    {
-                        // #723 (a): name the row AND its reason. "todo-x failed" tells the parent
-                        // nothing it can act on; "todo-x: ended on its read budget" tells it the brief
-                        // asked for more reading than the budget allows, which is what a re-plan needs.
-                        let failed: Vec<String> = report
-                            .tasks
-                            .iter()
-                            .filter(|task| {
-                                task.outcome == Some(jack_graph::workers::Outcome::Exhausted)
-                            })
-                            .map(|task| {
-                                match report.reasons.iter().find(|(id, _)| *id == task.id) {
-                                    Some((_, why)) => format!("{}: {}", task.id, why.trim()),
-                                    None => task.id.clone(),
-                                }
-                            })
-                            .collect();
-                        messages.push(Message {
-                            role: Role::User,
-                            content: vec![ContentBlock::Text {
-                                text: format!(
-                                    "{} graph subtask(s) ended without completing: {}. Re-plan: do the \
-                                     work yourself, or decompose it again with a brief that fits the \
-                                     budget.",
-                                    failed.len(),
-                                    failed.join("; ")
-                                ),
-                            }],
-                            is_meta: true,
-                            origin: Origin::TaskNotification,
-                        });
-                        // #774: charged on the far side of the push, exactly as site 1 charges — this
-                        // directive really reached the transcript, so the count the operator sees and
-                        // the bound both move by one.
-                        replan.spend();
-                        // #782: and remember the set and the TURN it was named on. The record is what
-                        // the ladder compares against later ("are these rows still failing?") and the
-                        // turn is what keeps the escalation out of the same round as the steer,
-                        // which the model has not read yet.
-                        replan.record_cited(Self::failed_rows(&report), turns);
-                    }
-                    // #977: the SUCCESS half. The arm above is the only thing this block did with
-                    // `report.done` — a line on the screen, and only while rows were pending — so a
-                    // finished row's report reached nothing the model reads. It is a `Report`, not
-                    // an `Operator`, and it is the same class a background helper's report takes:
-                    // meta, foldable into the report ledger, and latched for its taint. Each row
-                    // enters once (the ledger is what holds the fold line), and the whole round is
-                    // one message rather than one per row.
-                    // #980: a round whose only movement is a row PROMOTED to the background moves
-                    // `report.parked`, never `report.done` — the placeholder is not a result. Gate
-                    // on this too, or a round that handed the work to a helper said nothing at all
-                    // and the lead was left with its own stale `[~]` row.
-                    if report.done > 0 || report.parked > 0 {
-                        if let Some(journal) = self.graph_journal.as_ref() {
-                            if let Ok(graph) = journal.replay() {
-                                let done = self.done_reported.lock_ok().take_new(&report);
-                                // #956 (1): each finished row's own printed lines enter the LEAD's
-                                // evidence, one entry per row, before the block is pushed. The pool
-                                // starts the run and the row never touches the lead's `used` list,
-                                // so without this a line the child really printed was invisible to
-                                // both the goal and the claim check. It is not the lead's own
-                                // command: `wrote` stays false, and the entry is matched on its
-                                // child lines alone (`ToolCall::haystack`).
-                                for row in &done {
-                                    let lines = crate::done_rows::child_lines_of(&graph, row);
-                                    if lines.is_empty() {
-                                        continue;
-                                    }
-                                    let position = used.len();
-                                    used.push(
-                                        crate::verify::ToolCall::new("Agent", false, "")
-                                            .with_child_lines(lines)
-                                            .with_effect(position, false),
-                                    );
-                                }
-                                if let Some(message) = crate::done_rows::message(
-                                    &graph,
-                                    &done,
-                                    journal.path().parent(),
-                                ) {
-                                    // The text is the children's own, so it taints exactly as a
-                                    // helper's folded report does — the subtraction is the same
-                                    // pair of steps `note_tool_output` applies for one.
-                                    let text = message_text(&message);
-                                    let brief = self.wide_brief(&messages);
-                                    self.note_tool_output(&text, &brief, &serde_json::Value::Null);
-                                    jack_provider::debug::log(&format!(
-                                        "jack-fold: #977 done-rows rows={} chars={}",
-                                        done.len(),
-                                        text.len()
-                                    ));
-                                    messages.push(message);
-                                }
-                                // The same ledger, the parked half: a row enters once, so neither
-                                // this line nor the settle behind it names the row again.
-                                let parked = self.done_reported.lock_ok().take_new_parked(&report);
-                                if let Some(message) =
-                                    crate::done_rows::parked_message(&graph, &parked)
-                                {
-                                    jack_provider::debug::log(&format!(
-                                        "jack-fold: #977 parked-rows rows={}",
-                                        parked.len()
-                                    ));
-                                    messages.push(message);
-                                }
-                            }
-                        }
-                    }
+                    self.fold_pool_report(
+                        &report,
+                        &mut messages,
+                        &mut used,
+                        &mut replan,
+                        observer,
+                        turns,
+                    );
                 }
             }
             // #782 item 3, the rung above the citing steer: the informed re-plan has been spent and
@@ -13812,6 +13845,123 @@ impl Agent {
             // ever cleared the signature, which is what lets the refusal rest on `dead == 0` and
             // makes a signature that keeps ending here stop being refused. Recorded here because
             // this is the exit every path reaches with `stop_pending` still in scope.
+            // **#1007 (B): the turn does not end "done" while its own plan holds a row nobody is
+            // on.** The pool offers ONE round per call by design (#723), so a row that round did not
+            // reach stays open and, without this, nothing ever starts it — 0.2.6037 ended a turn
+            // saying "Job 2 is still running in the background" over a row that had never been
+            // dispatched. The row is handed to the pool FIRST (that is the real fix); only a row
+            // still unattended afterwards is named to the lead, at most once per row, so a lead that
+            // will not run it still ends instead of spinning.
+            //
+            // Skipped where the ending is already right: a turn that is not `EndTurn`, a hand-off
+            // turn (no claim about the task), a run with real background work (#596 — the relay turn
+            // settles it), and a session with no graph store. A parked row, or one a live child works
+            // on, is `attended` and never listed, so both keep ending the turn as they do today.
+            //
+            // **And while the operator's stop is in force** (`stopped_end_reason`): a ctrl+k must
+            // not be argued with, so neither the pool round nor the steer runs. `is_handoff_turn`
+            // covers only a turn whose calls are ALL hand-off ones (spawn a helper, park, ask); the
+            // wider case — a turn that ends with a question or a wait on the operator — is
+            // `is_waiting_turn(reply)`, a reply the operator answers in the next message.
+            //
+            // **#1007 (D): the round offered here is not thrown away.** This used to be
+            // `let _ = self.await_graph_pool(...)`, so a round that took an open row at the very
+            // end and FINISHED it left `unstarted_rows` empty — no steer — and the turn ended on
+            // the reply the lead had written before the row moved ("Job 2 is still running"), with
+            // the finished row's own output reaching nobody. The report is folded by the SAME
+            // function the loop top uses; if it moved a row the lead gets its block and the loop
+            // goes on to answer with it. `None` is a yield to a queued operator prompt: go on, as
+            // at the top, rather than end over a round that is still running. A round that moved
+            // nothing ends the turn exactly as before.
+            if outcome == TurnOutcome::EndTurn
+                && !background_outstanding
+                && !crate::verify::is_handoff_turn(&used)
+                && self.graph_journal.is_some()
+                && self.graph_execute.is_some()
+                && self.graph_claims.is_some()
+                && self.stopped_end_reason().is_none()
+                && !crate::verify::is_waiting_turn(&turn_text(&turn.blocks))
+            {
+                let pooled = self.await_graph_pool(&mut pool_round).await;
+                // Same pairing as the loop top: the wait row comes down when the round really is
+                // over, and stays up while it is still running behind a yield.
+                if pool_round.pending.is_none() {
+                    pool_round.clear();
+                }
+                let moved = match pooled {
+                    Some(report) => self.fold_pool_report(
+                        &report,
+                        &mut messages,
+                        &mut used,
+                        &mut replan,
+                        observer,
+                        turns,
+                    ),
+                    // `None` is only a keep-going when a round is genuinely still running behind
+                    // a yield. No pool at all (width 1, or the stop) moved nothing and must fall
+                    // through to the steer below instead of looping the exit.
+                    None => pool_round.pending.is_some(),
+                };
+                if moved {
+                    // `force_non_stream` is set by every other arm that continues from here; this
+                    // one continues too, so a streamed retry cannot drop the block just folded in.
+                    force_non_stream = true;
+                    continue;
+                }
+                // Pairs, because the ledger is keyed by the row's ID and the steer names its TITLE —
+                // pushing the title and filtering on the id would never match and would steer the
+                // same row over and over.
+                let rows = self
+                    .graph_journal
+                    .as_ref()
+                    .and_then(|journal| journal.replay().ok())
+                    .map(|graph| {
+                        crate::done_rows::unstarted_rows(&graph, self.graph_claims.as_deref())
+                            .into_iter()
+                            .filter(|row| !steered_open_rows.contains(row))
+                            .map(|row| {
+                                let title = crate::done_rows::row_title(&graph, &row);
+                                (row, title)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                // ONE steer for the whole turn, naming every row: a steer per row costs a round per
+                // row, and a plan with eight open rows cost eight rounds.
+                if !rows.is_empty() {
+                    for (id, _) in &rows {
+                        steered_open_rows.push(id.clone());
+                    }
+                    let titles = rows
+                        .iter()
+                        .map(|(_, title)| title)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    jack_provider::debug::log(&format!(
+                        "open-plan-row: round={turns} rows={} action=continue",
+                        titles.len()
+                    ));
+                    if let Some(obs) = observer {
+                        obs.notice(&format!(
+                            "{} plan row(s) nobody is on were left — continuing instead of ending",
+                            titles.len()
+                        ));
+                    }
+                    messages.push(Message {
+                        role: Role::User,
+                        content: vec![ContentBlock::Text {
+                            text: crate::narration::unstarted_row_continue(&titles),
+                        }],
+                        // Harness feedback, not the user's words: never a cue or a pin (#228).
+                        is_meta: true,
+                        origin: Origin::HarnessContinuation,
+                    });
+                    // Same reason as every other continuation arm: a streamed retry can drop the
+                    // very tool call this is asking for.
+                    force_non_stream = true;
+                    continue;
+                }
+            }
             if let Some(window) = self.reasoning.as_ref().filter(|w| w.settings().stops) {
                 if let Some((sig, _action)) = stop_pending.as_ref() {
                     window.record_stop_dead_if_stuck(sig, false);
@@ -27126,6 +27276,57 @@ mod tests {
         journal
     }
 
+    /// A two-row plan the pool can really claim, in two ROUNDS.
+    ///
+    /// Rows are left **`Open`** — `journal_with_readers` marks them `Running` at ts 2, which is the
+    /// un-started shape `unstarted_rows` names but also one a round cannot claim — and the SECOND
+    /// row declares a write set, so it is a shared-checkout WRITER. Rows of different classes do not
+    /// share a round: the head reader decides and the walk stops at the writer. Round one therefore
+    /// takes `s0` alone and `s1` is still open when the lead ends its turn — the exact shape the exit
+    /// has to fold instead of dropping.
+    fn journal_with_open_readers(subtasks: usize, dir: &std::path::Path) -> jack_graph::Journal {
+        let journal = jack_graph::Journal::new(dir.join("open.graph.jsonl"));
+        let node = |id: &str, kind: jack_graph::NodeKind, fields: serde_json::Value| {
+            jack_graph::GraphEvent::Node {
+                id: id.to_string(),
+                kind,
+                ts: 1,
+                fields,
+            }
+        };
+        journal
+            .append(&node(
+                "goal",
+                jack_graph::NodeKind::Goal,
+                serde_json::json!({ "summary": "goal" }),
+            ))
+            .expect("goal");
+        for index in 0..subtasks {
+            let id = format!("s{index}");
+            // s0 a reader, s1 a shared-checkout writer: different classes, so different rounds.
+            let writes: Vec<String> = if index == 0 {
+                Vec::new()
+            } else {
+                vec!["a.rs".to_string()]
+            };
+            journal
+                .append(&node(
+                    &id,
+                    jack_graph::NodeKind::Subtask,
+                    serde_json::json!({ "summary": id, "write_set": writes }),
+                ))
+                .expect("subtask");
+            journal
+                .append(&jack_graph::GraphEvent::Edge {
+                    from: "goal".to_string(),
+                    to: id.clone(),
+                    kind: jack_graph::EdgeKind::Spawns,
+                })
+                .expect("edge");
+        }
+        journal
+    }
+
     /// #782 P0: the subtask wait is armed by the SUBTASK WORK, not by the pool's width.
     ///
     /// The bug the operator reported is a bare `[run: 1 agent] Thinking 14m20s` standing where a
@@ -27171,9 +27372,13 @@ mod tests {
                 crate::graph_workers::SubtaskRun::done("read it", 5)
             },
         );
+        // THREE scripts, not two: the two rows here are `Running` with nobody on them, so the
+        // `EndTurn` exit now folds one round and spends one further call before the turn may end.
+        // With two the stub ran dry and the run ended on a transport failure, not on its own reply.
         let provider = SharedStub::new(
             StubProvider::new(Quirks::VANILLA)
                 .with_script(probe_tool_round())
+                .with_script(end_turn_script("done"))
                 .with_script(end_turn_script("done")),
         );
         let agent = Agent::new(
@@ -27233,6 +27438,416 @@ mod tests {
                 .count(),
             "every arm is closed by a clear, got {events:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#1007 B, the RED row**: the turn does not end "done" over a plan row nobody started.
+    ///
+    /// The 0.2.6037 run held two rows, the pool reached one, and the lead ended the turn saying the
+    /// other was "still running in the background" — over a row that had never been dispatched, and
+    /// nothing ever started it afterwards.
+    ///
+    /// The row here is a `Running` row with no lease, child or marker, and the pool is pinned to one
+    /// worker so it cannot take it: the shape the evidence shows. The lead's first `EndTurn` must be
+    /// handed back with a continuation NAMING the row; its second is taken, because the steer is once
+    /// per row and never a loop.
+    #[tokio::test]
+    async fn a_turn_does_not_end_over_a_row_nobody_started() {
+        let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
+            .iter()
+            .map(|key| (key.to_string(), std::env::var(key).ok()))
+            .collect();
+        std::env::set_var("JACK_GRAPH", "1");
+        std::env::set_var("JACK_GRAPH_MAX_WORKERS", "1");
+
+        let dir = std::env::temp_dir().join(format!(
+            "jack-1007-open-row-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let journal = journal_with_readers(1, &dir);
+
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            |_id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
+                crate::graph_workers::SubtaskRun::done("read it", 5)
+            },
+        );
+        // Two endings and nothing else: the first is the one that must be handed back.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script("done"))
+                .with_script(end_turn_script("done")),
+        );
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, dir.join("claims"));
+
+        let run = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "do the task".into(),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            }])
+            .await
+            .expect("the turn completes");
+
+        for key in ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"] {
+            match saved
+                .iter()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, v)| v.clone())
+            {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        // The stub's own `done` text also arrives as a `HarnessContinuation` message, so the filter
+        // is on the steer's own opening, not on the origin alone.
+        let steers: Vec<String> = run
+            .messages
+            .iter()
+            .filter(|message| message.origin == Origin::HarnessContinuation)
+            .filter_map(|message| match message.content.first() {
+                Some(ContentBlock::Text { text }) => Some(text.clone()),
+                _ => None,
+            })
+            .filter(|text| text.contains("work nobody is on"))
+            .collect();
+        assert_eq!(
+            steers.len(),
+            1,
+            "exactly one steer, and not one per round: {steers:?}"
+        );
+        assert!(
+            steers[0].contains("s0"),
+            "the steer names the row: {steers:?}"
+        );
+        assert_eq!(run.turns, 2, "the ending was handed back once, then taken");
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#1007 D, the RED row**: a round the EXIT offered is folded, not thrown away.
+    ///
+    /// The hole: the exit arm called `let _ = self.await_graph_pool(...)`. A round that took the
+    /// last open row there and FINISHED it left `unstarted_rows` empty — no steer — and the turn
+    /// ended on the reply the lead had already written ("the second is still running"), with the
+    /// finished row's own output reaching nobody. The work was done and the operator never saw it.
+    ///
+    /// Shape: two rows and width 1, so the first round takes `s0` only and the lead ends the first
+    /// model call over `s1`. At the exit the pool must be allowed to take `s1`; its block must stand
+    /// in the request BEFORE the final reply, and the row must have run exactly once.
+    ///
+    /// RED over the real loop before the fix: `moved` is never true, so the run ends on the lead's
+    /// "still running" reply and the block is missing from the request.
+    #[tokio::test]
+    async fn a_round_offered_at_the_exit_is_folded_not_dropped() {
+        let _cell = pool_hold_cell();
+        let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
+            .iter()
+            .map(|key| (key.to_string(), std::env::var(key).ok()))
+            .collect();
+        // WIDTH 2, not 1: `run_graph_pool` returns early at `pool_workers() <= 1`, so a width-1 pin
+        // arms no pool at all. The stagger between the two rows comes from their classes, not here.
+        std::env::set_var("JACK_GRAPH", "1");
+        std::env::set_var("JACK_GRAPH_MAX_WORKERS", "2");
+
+        let dir = std::env::temp_dir().join(format!(
+            "jack-1007-exit-fold-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let journal = journal_with_open_readers(2, &dir);
+        let claims_dir = dir.join("claims");
+        std::fs::create_dir_all(&claims_dir).expect("claims");
+
+        // How often each row really ran. Exactly once each, or the exit round re-ran work.
+        let ran: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let counted = std::sync::Arc::clone(&ran);
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            move |id: &str,
+                  _brief: &str,
+                  _writes: Option<Vec<String>>,
+                  _iso: Option<crate::agents::Isolation>| {
+                counted.lock().expect("count").push(id.to_string());
+                crate::graph_workers::SubtaskRun::done("read it", 5)
+            },
+        );
+
+        // The lead ends its first call over the second row: the defect's own words.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script(
+                    "First row is done; the second is still running.",
+                ))
+                .with_script(end_turn_script("Both rows are done.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, claims_dir);
+
+        let run = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "do the task".into(),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            }])
+            .await
+            .expect("the turn completes");
+
+        for key in ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"] {
+            match saved
+                .iter()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, v)| v.clone())
+            {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        let position = |needle: &str| -> Option<usize> {
+            run.messages.iter().position(|message| {
+                message.content.iter().any(|block| match block {
+                    ContentBlock::Text { text } => text.contains(needle),
+                    _ => false,
+                })
+            })
+        };
+        // The finished row's block — the #977 report names the row it carries.
+        let block = position("s1").expect("the second row's own report reached the lead");
+        let last_assistant = run
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::Assistant)
+            .expect("there is a reply");
+        assert!(
+            block < last_assistant,
+            "the block must stand in the request BEFORE the final reply (block {block}, reply {last_assistant})"
+        );
+        assert_eq!(
+            run.turns, 2,
+            "the exit round goes on once for the model, and the reply after it is taken"
+        );
+        let mut seen = ran.lock().expect("count").clone();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec!["s0".to_string(), "s1".to_string()],
+            "each row ran exactly once — the exit round must not re-run the finished one"
+        );
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#1007 D, the control**: with nothing open the exit arm adds no request at all.
+    ///
+    /// The fold must not become a second round trip on every ending: no rows, no pool movement, the
+    /// turn ends on the lead's one call exactly as before.
+    #[tokio::test]
+    async fn an_exit_with_nothing_open_adds_no_request() {
+        let _cell = pool_hold_cell();
+        let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
+            .iter()
+            .map(|key| (key.to_string(), std::env::var(key).ok()))
+            .collect();
+        std::env::set_var("JACK_GRAPH", "1");
+        std::env::set_var("JACK_GRAPH_MAX_WORKERS", "1");
+
+        let dir = std::env::temp_dir().join(format!(
+            "jack-1007-exit-none-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let journal = journal_with_open_readers(0, &dir);
+        let claims_dir = dir.join("claims");
+        std::fs::create_dir_all(&claims_dir).expect("claims");
+
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            |_id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
+                crate::graph_workers::SubtaskRun::done("read it", 5)
+            },
+        );
+        // One ending and NO second script: a further request would have to reuse it.
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA).with_script(end_turn_script("The task is done.")),
+        );
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, claims_dir);
+
+        let run = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "do the task".into(),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            }])
+            .await
+            .expect("the turn completes");
+
+        for key in ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"] {
+            match saved
+                .iter()
+                .find(|(name, _)| name == key)
+                .and_then(|(_, v)| v.clone())
+            {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+
+        assert_eq!(run.turns, 1, "nothing was open, so no second request");
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#1007 B, change 2**: with the operator's stop in force (ctrl+k) neither the pool attempt nor
+    /// the steer runs. A stop must not be argued with — the run ends `Waiting` on the operator, in one
+    /// turn, and the open row is left for the turn their next message opens.
+    #[tokio::test]
+    async fn a_stop_in_force_is_not_steered_over() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("stoppedsteer");
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script("done"))
+                .with_script(end_turn_script("done")),
+        );
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(readers_execute(), claims_dir)
+        // It presses the process-wide key and holds `pool_hold_cell()` meanwhile (#953).
+        .on_the_process_hold();
+
+        jack_graph::workers::stop_pool(queued_seq_now());
+        let run = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "do the task".into(),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            }])
+            .await
+            .expect("the turn completes");
+
+        let steers = run
+            .messages
+            .iter()
+            .filter(|message| message.origin == Origin::HarnessContinuation)
+            .filter_map(|message| match message.content.first() {
+                Some(ContentBlock::Text { text }) => Some(text.clone()),
+                _ => None,
+            })
+            .filter(|text| text.contains("work nobody is on"))
+            .count();
+        assert_eq!(steers, 0, "the stop is not argued with by a steer");
+        assert_eq!(run.turns, 1, "and not by a pool round either");
+        assert!(
+            matches!(run.outcome, TurnOutcome::Waiting { .. }),
+            "the turn ends waiting on the operator: {:?}",
+            run.outcome
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **#1007 B, change 2**: a turn that ends by putting a question to the operator is not steered
+    /// either — the operator's answer opens the next turn, and rows are started there.
+    #[tokio::test]
+    async fn a_turn_that_asks_the_operator_is_not_steered_over() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("askedsteer");
+        let provider = SharedStub::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(end_turn_script("The tree is clean — over to you."))
+                .with_script(end_turn_script("done")),
+        );
+        let agent = Agent::new(
+            Box::new(provider),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(readers_execute(), claims_dir);
+
+        let run = agent
+            .run(vec![Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "do the task".into(),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            }])
+            .await
+            .expect("the turn completes");
+
+        let steers = run
+            .messages
+            .iter()
+            .filter(|message| message.origin == Origin::HarnessContinuation)
+            .filter_map(|message| match message.content.first() {
+                Some(ContentBlock::Text { text }) => Some(text.clone()),
+                _ => None,
+            })
+            .filter(|text| text.contains("work nobody is on"))
+            .count();
+        assert_eq!(steers, 0, "a question to the operator is not overridden");
+        assert_eq!(run.turns, 1, "the turn is the operator's: {steers}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -27552,6 +28167,18 @@ mod tests {
         if jack_graph::workers::pool_may_lift_stop() {
             jack_graph::workers::resume_pool();
         }
+    }
+
+    /// A worker that just succeeds, for the rows that only care whether the pool took a row.
+    fn readers_execute() -> crate::graph_workers::GraphExecute {
+        std::sync::Arc::new(
+            |_id: &str,
+             _brief: &str,
+             _writes: Option<Vec<String>>,
+             _iso: Option<crate::agents::Isolation>| {
+                crate::graph_workers::SubtaskRun::done("read it", 5)
+            },
+        )
     }
 
     fn pool_agent(journal: jack_graph::Journal, claims_dir: &std::path::Path) -> Agent {
