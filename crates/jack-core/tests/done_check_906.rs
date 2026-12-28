@@ -1100,6 +1100,93 @@ async fn an_interactive_run_still_yields_on_the_same_question() {
     );
 }
 
+/// **#1020 point 9: the question is handled whether or not a proof is MISSING.** Every row above
+/// reaches the question arm on the back of a refusal — the row's single command trips the #600
+/// pre-check, or the criteria are unproved — so the question was only ever handled as a side effect
+/// of a refusal. Here the goal is PROVED and fresh (two real commands, the claim citing the second,
+/// so the pre-check is satisfied and nothing is stale) and the reply still asks: an attached reader
+/// is still handed the next move.
+#[tokio::test]
+async fn a_question_is_waited_on_even_when_every_goal_is_proved() {
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c0", "Bash", bash("jack spawn recheck")))
+            .with_script(tool_turn("c1", "Bash", bash("jack spawn second")))
+            .with_script(text_turn(ASKING_REPLY)),
+    );
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
+        "a re-check is dispatched in the background",
+        Some(1),
+    )])]);
+    let recorder = Recorder::default();
+    let result = agent_headless(
+        provider,
+        deriver,
+        Box::new(ReplayRunner::replaying(vec![ok("spawned"), ok("spawned")])),
+        false,
+    )
+    .run_with(vec![user(LOGIN_REQUEST)], Some(&recorder))
+    .await
+    .expect("the run completes");
+
+    assert!(
+        matches!(result.outcome, TurnOutcome::Waiting { .. }),
+        "proved or not, the reply asked the operator and an attached one owns the move: {:?}",
+        result.outcome
+    );
+    // Nothing is wrong with the evidence, so this is not a correction ROUND: the deferral is the
+    // whole finding, and the answer above is the one that matters. (`steers` counts refusals; the
+    // rows further up reach this arm only on the back of one, which is why they can count it.)
+    assert_eq!(
+        steers(&recorder).len(),
+        0,
+        "a proved turn owes no correction round on top of the deferral: {:?}",
+        steers(&recorder)
+    );
+}
+
+/// The headless half of the same shape: nobody is attached, so a PROVED turn that asks is continued
+/// on the best stated assumption rather than left standing.
+#[tokio::test]
+async fn a_proved_turn_that_asks_is_still_continued_headless() {
+    let _gate = headless_gate().await;
+    let sink = line_sink();
+    let before_lines = headless_continuations(&sink).len();
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn("c0", "Bash", bash("jack spawn recheck")))
+            .with_script(tool_turn("c1", "Bash", bash("jack spawn second")))
+            .with_script(text_turn(ASKING_REPLY))
+            .with_script(text_turn("Assumed the whole list; done.")),
+    );
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![criterion(
+        "a re-check is dispatched in the background",
+        Some(1),
+    )])]);
+    let recorder = Recorder::default();
+    let result = agent_headless(
+        provider,
+        deriver,
+        Box::new(ReplayRunner::replaying(vec![ok("spawned"), ok("spawned")])),
+        true,
+    )
+    .run_with(vec![user(LOGIN_REQUEST)], Some(&recorder))
+    .await
+    .expect("the run completes");
+
+    let after_lines = headless_continuations(&sink).len();
+    assert_eq!(
+        after_lines - before_lines,
+        1,
+        "a proved turn that asks is continued, not ended — #918 holds on a passing turn too"
+    );
+    assert!(
+        !matches!(result.outcome, TurnOutcome::Waiting { .. }),
+        "a headless run has nobody to wait for: {:?}",
+        result.outcome
+    );
+}
+
 /// **#147 acceptance.** The opening report: an unattended run ended on "Which do you want?" after
 /// 501 s of a 5400 s budget, so 89% of the time was thrown away with nobody to collect the answer.
 ///

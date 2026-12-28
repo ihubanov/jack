@@ -98,6 +98,7 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::count_advice::CountsAct;
 use crate::MutexExt;
 
 /// The environment switch. Default **off**; off must be byte-identical to today (§13).
@@ -485,7 +486,10 @@ pub struct ReasoningSettings {
     /// The counting itself runs in BOTH arms — only the line is behind this switch — so the A/B
     /// reads from the logs alone whether a line changed the next call's outcome. It changes what is
     /// shown, never what is picked, so the pick stays the model's either way.
-    pub counts_act: bool,
+    ///
+    /// [`crate::count_advice::CountsAct::Split`] draws the arm per TURN (see [`crate::count_advice::split_on`]), so one
+    /// session is its own control instead of two lanes being compared.
+    pub counts_act: CountsAct,
 }
 
 impl Default for ReasoningSettings {
@@ -509,7 +513,7 @@ impl Default for ReasoningSettings {
             stops_swap: false,
             stops_force: false,
             side_thinking: SIDE_THINKING_DEFAULT,
-            counts_act: false,
+            counts_act: crate::count_advice::CountsAct::Off,
         }
     }
 }
@@ -566,9 +570,16 @@ impl ReasoningSettings {
             settings.side_thinking = side_thinking_or_default(&value);
         }
         // #957 acting half. Read through the advice module's own constant, beside the counting it
-        // switches: the count runs either way, only the line is behind it.
+        // switches: the count runs either way, only the line is behind it. The third value is the
+        // per-turn SPLIT, which is not a truthy spelling and so is matched before the parser.
         if let Some(value) = get(crate::count_advice::ENV_REASONING_COUNTS_ACT) {
-            settings.counts_act = truthy(&value);
+            settings.counts_act = if crate::count_advice::is_split(&value) {
+                crate::count_advice::CountsAct::Split
+            } else if truthy(&value) {
+                crate::count_advice::CountsAct::On
+            } else {
+                crate::count_advice::CountsAct::Off
+            };
         }
         // #318: the stop refusal and its swap sub-arm. The same `truthy` parser as their siblings,
         // so `0` is off and `1` is on rather than a third spelling of "off" existing here alone.
