@@ -2289,11 +2289,19 @@ pub fn agent_tool_runner(
                     // The id stays FIRST so the footer can still split prefix-then-id and key its
                     // round row; a brief with no title ends after the id and reads as before.
                     description: {
+                        // #952 (2): a not-operator plan brackets its row, and the open marker opens
+                        // with a blank line, so the title is the first line that is neither blank nor
+                        // a marker — never simply line 1. Markers all start with the bracket token.
                         let title = prompt
                             .lines()
-                            .next()
+                            .map(str::trim)
+                            .find(|line| {
+                                !line.is_empty()
+                                    && !line.starts_with(
+                                        jack_perm::peer_origin::UntrustedText::NOT_OPERATOR_ASK_TOKEN,
+                                    )
+                            })
                             .unwrap_or("")
-                            .trim()
                             .chars()
                             .take(SUBTASK_TITLE_MAX)
                             .collect::<String>();
