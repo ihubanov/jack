@@ -32291,7 +32291,33 @@ fn gate974_a_helper_stopped_mid_model_call_makes_no_further_request() {
         sess.grid_text(),
         stop_seam_lines(&home)
     );
-    let before = seen.lock().unwrap().len();
+    // Only the HELPER's own requests count, not every conversation's. After the dispatch the LEAD
+    // also asks again, so `seen.len()` counts two conversations and a lead round can redden the row
+    // for a reason that has nothing to do with the helper being stopped. A request belongs to the
+    // helper exactly when its first user text is the child marker (`hold again`) — the same key the
+    // server below classifies by.
+    let child_requests = || -> usize {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                let text = String::from_utf8_lossy(request);
+                prompt_text(&first_user_blocks(&text)).contains("hold again")
+            })
+            .count()
+    };
+    // Press only once the request that brought `sleep 30` has been ANSWERED. The tool's text reaches
+    // the screen while its answer is still streaming, so a press on the text alone can land before
+    // the helper holds the sleep — a wall-clock sleep only makes that rarer, it does not end it. The
+    // `sleep 30` on the grid says the call was assembled, and one recorded helper request says its
+    // answer arrived; together they are the state this row measures.
+    await_or_block!(
+        sess.wait_until(|s| { s.grid_text().contains("sleep 30") && child_requests() >= 1 }),
+        "the helper never got to hold its sleep with its answer in:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    let before = child_requests();
     sess.send(&[0x0b]);
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
@@ -32302,10 +32328,10 @@ fn gate974_a_helper_stopped_mid_model_call_makes_no_further_request() {
     );
     std::thread::sleep(Duration::from_secs(5));
     assert_eq!(
-        seen.lock().unwrap().len(),
+        child_requests(),
         before,
-        "the stopped helper made another request, so the press did not end its turn:\n--- gate \
-         log:\n{}",
+        "the stopped helper made another request, so the press did not end its turn (helper \
+         requests before the press: {before}):\n--- gate log:\n{}",
         stop_seam_lines(&home)
     );
     witness("a helper stopped mid-model-call is counted as an agent and makes no further request");
@@ -32390,17 +32416,34 @@ fn gate967_a_call_of_a_request_sent_before_the_key_does_not_start() {
         None,
         vec![text_turn_body("G942_M3_DONE")],
         Vec::new(),
-        // No helper on this row: its own call streams while the key lands, so one queue is enough.
-        None,
+        // Answers KEYED PER CONVERSATION (#942 M2): with one shared queue whichever conversation
+        // asks first takes the next body off the list, so the lead could be served the subtask's
+        // held answer. No helper is dispatched here, so its queue stays empty.
+        Some(("gate967 helper", Vec::new(), Vec::new())),
     );
     let probe = home.join("m3_red");
+    // Wait for the REQUEST, not the screen. `waiting on 1 subtask` is drawn BEFORE the held request
+    // is sent, so a key fired the instant that footer appears lands too early: measured here, the
+    // held request went out 74 ms AFTER the key, and a request sent after the key carries the stop
+    // line and its call rightly RUNS — the row then fails on correct behaviour. `seen` is appended
+    // per model request (the lead's plan is 1 and the subtask's held request is 2), so its presence
+    // is what "the request is out" means.
+    await_or_block!(
+        sess.wait_until(|_| seen.lock().unwrap().len() >= 2),
+        "the held request was never sent (only {} model request(s) seen), so the key below would \
+         race the send instead of landing after it:\n{}\n--- gate log:\n{}",
+        seen.lock().unwrap().len(),
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
     sess.send(&[0x0b]);
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
         "`ctrl+k` was never acknowledged, so the key did not land while the answer streamed:\n{}",
         sess.grid_text()
     );
-    sess.settle_after_key("G932_KEYED_DONE");
+    // The keyed round is the LEAD's; with the answers split it takes the lead's own next body.
+    sess.settle_after_key("G942_M3_DONE");
     // Well past the call's own duration, so a call that WAS going to start has started.
     std::thread::sleep(Duration::from_secs(4));
 
