@@ -418,6 +418,106 @@ async fn two_independent_undecidable_proofs_do_not_stale_each_other() {
     );
 }
 
+// --- #1035 (2): the measured shape, an exit code echoed beside each job ------------------------
+//
+// The runs of #1035 appended `; echo "exit=$?"` to report the exit, and the noon `=` rule judged the
+// `$?` like any word: the echo alone answered "changed", job 2 staled job 1's proof, and the final
+// check asked for work already done. A reader cannot change anything, wherever its words point.
+
+#[tokio::test]
+async fn an_echoed_exit_code_beside_each_job_does_not_stale_the_other() {
+    // Run 6's shape exactly: job 1, job 2, claim — each with its exit code echoed. Neither echo
+    // writes, so the disk says both proofs still describe the tree and nothing is owed.
+    let root = Fixture::new();
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "c1",
+                "Bash",
+                bash("python3 job1.py; echo \"exit=$?\""),
+            ))
+            .with_script(tool_turn(
+                "c2",
+                "Bash",
+                bash("python3 job2.py; echo \"exit=$?\""),
+            ))
+            .with_script(text_turn("Job 1 prints 462 and job 2 prints 663.")),
+    );
+    let deriver = ScriptedDeriver::scripted(vec![Some(vec![
+        criterion("`python3 job1.py` prints 462", Some(0)),
+        criterion("`python3 job2.py` prints 663", Some(1)),
+    ])]);
+    let recorder = Recorder::default();
+    let result = agent(provider, deriver.clone(), root.path())
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run completes");
+
+    let steers = steers(&recorder);
+    assert!(
+        steers.is_empty(),
+        "the echoed exits wrote nothing, so no proof went stale: {steers:?}"
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert_eq!(deriver.asked(), 1, "the check ran once, not in a loop");
+}
+
+#[tokio::test]
+async fn an_echoed_exit_code_does_not_hide_a_script_that_really_writes() {
+    // The control: the same echo on a command that DOES edit the tree. The reader exemption must
+    // not swallow the write, so the proof from before it is still stale and the claim is refused.
+    let root = Fixture::new();
+    let provider = SharedStub::new(
+        StubProvider::new(Quirks::VANILLA)
+            .with_script(tool_turn(
+                "c1",
+                "Bash",
+                bash("python3 job1.py; echo \"exit=$?\""),
+            ))
+            .with_script(tool_turn(
+                "c2",
+                "Bash",
+                bash("python3 edit.py; echo \"exit=$?\""),
+            ))
+            .with_script(text_turn(
+                "Job 1 prints 462. The script edited tracked.txt.",
+            ))
+            .with_script(tool_turn(
+                "c3",
+                "Bash",
+                bash("python3 job1.py; echo \"exit=$?\""),
+            ))
+            .with_script(text_turn("Re-ran it: job 1 prints 462.")),
+    );
+    let deriver = ScriptedDeriver::scripted(vec![
+        Some(vec![criterion("`python3 job1.py` prints 462", Some(0))]),
+        Some(vec![criterion("`python3 job1.py` prints 462", Some(2))]),
+    ]);
+    let recorder = Recorder::default();
+    let result = agent(provider, deriver, root.path())
+        .run_with(vec![user(REQUEST)], Some(&recorder))
+        .await
+        .expect("the run completes");
+
+    let steers = steers(&recorder);
+    assert_eq!(
+        steers.len(),
+        1,
+        "edit.py really wrote, so the earlier proof is stale: {steers:?}"
+    );
+    assert!(
+        steers[0].contains("`python3 job1.py` prints 462"),
+        "the steer quotes the uncovered criterion: {}",
+        steers[0]
+    );
+    assert_eq!(result.outcome, TurnOutcome::EndTurn);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("tracked.txt")).unwrap(),
+        "edited by the script",
+        "the runner really wrote, so the control measured a real change"
+    );
+}
+
 // --- the issue's own control: a script that really writes is still a change -------------------
 
 #[tokio::test]

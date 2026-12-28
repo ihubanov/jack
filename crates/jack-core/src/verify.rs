@@ -5100,6 +5100,14 @@ fn prove_goal_inner(
     // (2) §4's evidence bar, only for the criteria #600 did not already refuse. Re-refusing them
     // would report two reasons for one defect and make the steer longer than it needs to be.
     //
+    // The boundary is the one (1) itself uses: the id of the run's last state-changing call. It is
+    // handed to the finder below so a value printed BEFORE an edit cannot close the goal — #1019's
+    // control, seen from behind.
+    let last_change = calls
+        .iter()
+        .rposition(|call| call.wrote)
+        .map(|pos| calls[pos].id);
+    //
     // "Already refused" is matched on `(text, cited id)` — the same pair `unverified_reason` quotes
     // to identify an item, and the pair `check_citations` copies straight off the criterion. If two
     // criteria are identical in both, they are the same claim and refusing both is correct anyway.
@@ -5195,6 +5203,22 @@ fn prove_goal_inner(
                     });
                     continue;
                 }
+            }
+            // **#1035 (3)**: a goal cited to a text of the model where a successful call of this run
+            // PRINTED the value the goal asks for. The citation points at the model's sentence
+            // instead of at the output — a wrong PLACE, not a missing proof — so the log is asked for
+            // the proof itself before the bar refuses it, as #1006 does for its own arm. The bar is
+            // otherwise untouched: a log that does not hold it is refused exactly as today.
+            //
+            // The SAME finder (1) uses is asked, so there is one rule for "the log holds it" rather
+            // than a second, weaker one beside it: whole tokens (`462` is not `14620`), every
+            // demanded literal (one missing is a refusal), the freshness boundary (`last_change`, so
+            // a value printed BEFORE an edit is stale, #1019's control seen from behind) and a
+            // helper's child lines, which are its output.
+            if matches!(claim, Evidence::Observation { source, .. } if !source.is_observing())
+                && cite_from_log(&criterion.text, calls, last_change).is_ok()
+            {
+                continue;
             }
             unverified.push(Unverified::NotEvidence {
                 text: criterion.text.clone(),
@@ -6195,6 +6219,30 @@ fn ran_command(call: &ToolCall) -> Option<String> {
     (!command.is_empty()).then(|| command.to_string())
 }
 
+/// **#1039**: the readable part of a shell call's command when the argument JSON no longer parses,
+/// because [`ToolCall::with_input`] keeps only the first 400 characters of it. Reads the text after
+/// `"command":"` up to the cut and unescapes it, so a long `cat <<EOF` note is still recognised as a
+/// note rather than taken for a clean run of its own text. `None` when nothing readable stands there.
+fn cut_command(input: &str) -> Option<String> {
+    let rest = input.split_once("\"command\":")?.1.trim_start();
+    let mut command = String::new();
+    let mut chars = rest.strip_prefix('"')?.chars();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' => match chars.next() {
+                Some('n') => command.push('\n'),
+                Some('t') => command.push('\t'),
+                Some(other) => command.push(other),
+                None => break,
+            },
+            '"' => break,
+            other => command.push(other),
+        }
+    }
+    let command = command.trim().to_string();
+    (!command.is_empty()).then_some(command)
+}
+
 /// Whitespace-collapsed text, so a row that wraps a long command over two lines still matches the
 /// one line the shell actually ran.
 fn collapsed(text: &str) -> String {
@@ -6274,8 +6322,19 @@ fn cite_from_log(
                 // A helper's own lines ARE its output, so they are read instead of its brief — the
                 // brief names the command whether or not anything ran.
                 let printed = if call.child_lines.is_empty() {
-                    ran_command(call)
-                        .is_none_or(|command| !crate::claims::prints_its_own_text(&command))
+                    // **#1039**: a shell call whose command cannot be read is NOT taken for a clean
+                    // print. `with_input` cuts at 400 characters, so the argument JSON of a long
+                    // `cat <<EOF` note no longer parses and the note counted as a proof of its own
+                    // text. Judge the readable part instead — and nothing readable means no proof.
+                    if COMMAND_TOOLS.iter().any(|tool| tool == &call.name) {
+                        match ran_command(call).or_else(|| cut_command(&call.input)) {
+                            Some(command) => !crate::claims::prints_its_own_text(&command),
+                            None => false,
+                        }
+                    } else {
+                        ran_command(call)
+                            .is_none_or(|command| !crate::claims::prints_its_own_text(&command))
+                    }
                 } else {
                     true
                 };
@@ -13124,9 +13183,14 @@ mod tests {
 
     /// A recorded CI waiter: the command that ran and the output it printed. The run id and the state
     /// are real text, so the parser is exercised rather than a stand-in for it.
+    ///
+    /// **#1039**: the input is the real argument JSON, as the tool writes it. A bare command string
+    /// put into the input could not be read back by [`ran_command`], so the row passed for a reason
+    /// the product does not have.
     fn ci_call(id: usize, command: &str, output: &str) -> ToolCall {
+        let input = serde_json::json!({ "command": command }).to_string();
         ToolCall::new("Bash", false, output)
-            .with_input(command)
+            .with_input(&input)
             .with_effect(id, false)
     }
 
@@ -13169,6 +13233,109 @@ mod tests {
     // run, a run still going, and a green run for someone else's commit must not close the row.
 
     const HEAD: &str = "30e65fe11";
+
+    // --- #1035 (3): the citation points at the model's sentence, the proof stands in the log.
+
+    /// The live shape: the goal is about a job's output, and the deriver cited the model's own
+    /// sentence rather than the call that printed it. The value stands in the output of a
+    /// successful, non-print call, so the goal is a wrong PLACE, not an unproved claim.
+    #[test]
+    fn a_goal_cited_to_the_models_words_closes_when_the_log_holds_the_value() {
+        let calls = vec![ci_call(0, "python3 job1.py", "462")];
+        let out = prove_goal(&[asserted("it prints 462", 0)], &calls);
+        assert!(
+            out.is_empty(),
+            "the value stands in the run's own output: {out:?}"
+        );
+    }
+
+    /// The control: the same criterion with the value NOT in the log is refused exactly as today.
+    #[test]
+    fn a_goal_cited_to_the_models_words_stays_refused_when_the_log_lacks_the_value() {
+        let calls = vec![ci_call(0, "python3 job1.py", "0")];
+        let out = prove_goal(&[asserted("it prints 462", 0)], &calls);
+        assert_eq!(out.len(), 1, "nothing printed 462: {out:?}");
+    }
+
+    /// And a print-only call must not settle it: the model's own `echo` types the value, so the
+    /// output is the model's words coming back rather than an observation. No command literal in
+    /// the goal here, so the ONLY reason to refuse is the echo.
+    #[test]
+    fn an_echo_of_the_value_does_not_close_a_model_cited_goal() {
+        let calls = vec![ci_call(0, "echo 462", "462")];
+        let out = prove_goal(&[asserted("it prints 462", 0)], &calls);
+        assert_eq!(out.len(), 1, "an echo is the model's own words: {out:?}");
+    }
+
+    /// **#1039**: the same echo rule, on a command too long to fit the 400-character input cut — the
+    /// argument JSON no longer parses there, so `ran_command` answers `None` and the old code took the
+    /// call for a clean print of its own text. A 900-character `cat <<EOF` note is still a note.
+    #[test]
+    fn a_long_heredoc_note_with_the_value_at_its_end_is_still_no_proof() {
+        let filler = "n".repeat(900);
+        let command = format!("cat <<'EOF' > note.md\n{filler}\n462\nEOF");
+        assert!(command.chars().count() > 400, "the point is the cut");
+        let calls = vec![ci_call(0, &command, "462")];
+        let out = prove_goal(&[asserted("it prints 462", 0)], &calls);
+        assert_eq!(out.len(), 1, "a note prints its own words: {out:?}");
+    }
+
+    /// And the other way, so the cut does not refuse everything long: a 900-character python line
+    /// really runs something, and the 462 in its output stands.
+    #[test]
+    fn a_long_python_line_that_prints_the_value_still_closes_it() {
+        let filler = "n".repeat(900);
+        let command = format!("python3 -c 'print(\"{filler}\", 462)'");
+        assert!(command.chars().count() > 400, "the point is the cut");
+        let calls = vec![ci_call(0, &command, "462")];
+        let out = prove_goal(&[asserted("it prints 462", 0)], &calls);
+        assert!(out.is_empty(), "the line ran and printed it: {out:?}");
+    }
+
+    /// The freshness boundary is `cite_from_log`'s, so a value printed BEFORE an edit is stale —
+    /// #1019's control seen from behind. The finder beside it used to have no boundary at all.
+    #[test]
+    fn a_value_printed_before_an_edit_does_not_close_a_model_cited_goal() {
+        let printed_then_edited = vec![
+            ci_call(0, "python3 job1.py", "462"),
+            ToolCall::new("Edit", false, "ok")
+                .with_input("edit.py")
+                .with_effect(1, true),
+        ];
+        let out = prove_goal(&[asserted("it prints 462", 0)], &printed_then_edited);
+        assert_eq!(out.len(), 1, "edit.py ran after the value: {out:?}");
+    }
+
+    /// A substring is not a proof: `462` is not held by `14620`. The old finder was a plain
+    /// `contains`, so this passed vacuously.
+    #[test]
+    fn a_digit_run_is_not_a_whole_token() {
+        let calls = vec![ci_call(0, "python3 job1.py", "14620")];
+        let out = prove_goal(&[asserted("it prints 462", 0)], &calls);
+        assert_eq!(out.len(), 1, "14620 does not print 462: {out:?}");
+    }
+
+    /// And EVERY demanded value must stand: finding one of two is not the proof.
+    #[test]
+    fn one_of_two_demanded_values_is_not_enough() {
+        let calls = vec![ci_call(0, "python3 job1.py", "462")];
+        let out = prove_goal(&[asserted("it prints 462 and prints 663", 0)], &calls);
+        assert_eq!(out.len(), 1, "663 was never printed: {out:?}");
+    }
+
+    /// A helper's child lines ARE its output, so a value in them closes the goal — the same way
+    /// #956 settles a claim from a pooled row.
+    #[test]
+    fn a_pooled_helpers_child_line_closes_a_model_cited_goal() {
+        let calls = vec![
+            ToolCall::new("Agent", false, "run the job and report its number")
+                .with_input("run job1")
+                .with_effect(0, false)
+                .with_child_lines(vec!["462".to_string()]),
+        ];
+        let out = prove_goal(&[asserted("it prints 462", 0)], &calls);
+        assert!(out.is_empty(), "the helper printed it: {out:?}");
+    }
 
     #[test]
     fn a_green_run_for_the_head_sha_is_evidence() {
