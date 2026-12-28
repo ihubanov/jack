@@ -58,8 +58,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jack_core::reasoning::{
-    FailureRecord, Generation, GenerationStatus, Lesson, LessonFileStore, LessonPointer,
-    LessonScope, LessonStorage, PairedOutcome, StoreError, Trial, JACK_LESSONS_PER_SET,
+    CountRecord, FailureRecord, Generation, GenerationStatus, Lesson, LessonFileStore,
+    LessonPointer, LessonScope, LessonStorage, PairedOutcome, StoreError, Trial,
+    JACK_LESSONS_PER_SET,
 };
 use serde_json::{json, Value};
 
@@ -1578,6 +1579,16 @@ impl LessonStorage for NodeLessonStore {
 
     fn failures(&self, scope: &LessonScope) -> Result<Vec<FailureRecord>, StoreError> {
         self.fallback.failures(scope)
+    }
+
+    // #957 D: the counts ride the same fallback as the failure log — a note, local to the file, and
+    // never worth a push to the node.
+    fn record_count(&self, scope: &LessonScope, record: &CountRecord) -> Result<(), StoreError> {
+        self.fallback.record_count(scope, record)
+    }
+
+    fn counts(&self, scope: &LessonScope) -> Result<Vec<CountRecord>, StoreError> {
+        self.fallback.counts(scope)
     }
 }
 

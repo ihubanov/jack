@@ -1,0 +1,686 @@
+{
+ "why": [
+  "SEQUENCES, not single pairs. The shipped table covered one failure and one follow-up, and that is",
+  "exactly why a wrong fold passed it: the live loop wrote a follow-up in as the answer to itself, so",
+  "`retry` appeared where two DIFFERENT failures stood and the true pair was lost.",
+  "",
+  "A sequence is a list of REPLIES. A reply is the calls that stood in ONE model reply, so every call",
+  "of a reply was written before any of their results was known. Only the FIRST call of the NEXT reply",
+  "answers a failure; a second call in the same reply answers nothing. A refused call never ran, so it",
+  "is in neither the numerator nor the denominator and the failure stays waiting for the one after it.",
+  "",
+  "`turn` is how the turn ENDED: `ended` (the model) or `cancelled` (the operator). `stop` is only a",
+  "turn the MODEL ended \u2014 a cancel, an endpoint fault and a spent budget are incidents, not the model",
+  "deciding it was done.",
+  "",
+  "Read by the live-loop row and by the transcript extractor, so the two cannot drift.",
+  "Invented examples only: no text of a real session, no private name or path \u2014 these become public.",
+  "",
+  "A call is `tool`, `input` and `class`: the typed failure class, or null for a call that worked.",
+  "`want` is the rows the sequence must write, in order \u2014 `key`, `kind`, `blocked`, `around`. An empty",
+  "`want` is a sequence that writes nothing."
+ ],
+ "sequences": [
+  {
+   "note": "A fails, B (another tool) fails, C works: two rows and no retry. B answers A and C answers B, and B's own next call is never swallowed by the fold.",
+   "turn": "ended",
+   "replies": [
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "cargo test -p a"
+      },
+      "class": "nonzero-exit"
+     }
+    ],
+    [
+     {
+      "tool": "Read",
+      "input": {
+       "file_path": "b.rs"
+      },
+      "class": "file-not-read"
+     }
+    ],
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "cargo build"
+      },
+      "class": null
+     }
+    ]
+   ],
+   "want": [
+    {
+     "key": "bash/nonzero-exit/test-run",
+     "kind": "change-approach",
+     "blocked": true,
+     "around": false
+    },
+    {
+     "key": "read/file-not-read/unknown",
+     "kind": "change-approach",
+     "blocked": false,
+     "around": false
+    }
+   ]
+  },
+  {
+   "note": "The identical call again is a `retry` and blocked; the narrowed call after it is that row's `narrow` and worked.",
+   "turn": "ended",
+   "replies": [
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "cargo test"
+      },
+      "class": "nonzero-exit"
+     }
+    ],
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "cargo test"
+      },
+      "class": "nonzero-exit"
+     }
+    ],
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "cargo test --lib"
+      },
+      "class": null
+     }
+    ]
+   ],
+   "want": [
+    {
+     "key": "bash/nonzero-exit/test-run",
+     "kind": "retry",
+     "blocked": true,
+     "around": false
+    },
+    {
+     "key": "bash/nonzero-exit/test-run",
+     "kind": "narrow",
+     "blocked": false,
+     "around": false
+    }
+   ]
+  },
+  {
+   "note": "TWO calls in ONE reply, and the reply is the LAST of the turn: both were written before either result was known, so neither answers the other. Each is answered by the `stop` of the model-ended turn.",
+   "turn": "ended",
+   "replies": [
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "grep -n x a.rs"
+      },
+      "class": "nonzero-exit"
+     },
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "cargo build"
+      },
+      "class": "nonzero-exit"
+     }
+    ]
+   ],
+   "want": [
+    {
+     "key": "bash/nonzero-exit/search",
+     "kind": "stop",
+     "blocked": false,
+     "around": false
+    },
+    {
+     "key": "bash/nonzero-exit/build",
+     "kind": "stop",
+     "blocked": false,
+     "around": false
+    }
+   ]
+  },
+  {
+   "note": "Two calls in one reply that BOTH fail, then one call in the next reply: that single call answers both failures \u2014 two rows, same kind, same result. Same tool either way, so `narrow`.",
+   "turn": "ended",
+   "replies": [
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "grep -n x a.rs"
+      },
+      "class": "nonzero-exit"
+     },
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "cargo build"
+      },
+      "class": "nonzero-exit"
+     }
+    ],
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "make"
+      },
+      "class": null
+     }
+    ]
+   ],
+   "want": [
+    {
+     "key": "bash/nonzero-exit/search",
+     "kind": "narrow",
+     "blocked": false,
+     "around": false
+    },
+    {
+     "key": "bash/nonzero-exit/build",
+     "kind": "narrow",
+     "blocked": false,
+     "around": false
+    }
+   ]
+  },
+  {
+   "note": "The follow-up is REFUSED, so it never ran and says nothing: the failure waits for the call after it.",
+   "turn": "ended",
+   "replies": [
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "git status"
+      },
+      "class": "nonzero-exit"
+     }
+    ],
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "git push"
+      },
+      "class": "guard-refused"
+     }
+    ],
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "git status --short"
+      },
+      "class": null
+     }
+    ]
+   ],
+   "want": [
+    {
+     "key": "bash/nonzero-exit/git",
+     "kind": "narrow",
+     "blocked": false,
+     "around": false
+    }
+   ]
+  },
+  {
+   "note": "The MODEL ended the turn with a failure still waiting: `stop`, not blocked.",
+   "turn": "ended",
+   "replies": [
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "cargo build"
+      },
+      "class": "nonzero-exit"
+     }
+    ],
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "cargo build"
+      },
+      "class": "nonzero-exit"
+     }
+    ]
+   ],
+   "want": [
+    {
+     "key": "bash/nonzero-exit/build",
+     "kind": "retry",
+     "blocked": true,
+     "around": false
+    },
+    {
+     "key": "bash/nonzero-exit/build",
+     "kind": "stop",
+     "blocked": false,
+     "around": false
+    }
+   ]
+  },
+  {
+   "note": "CANCELLED by the operator with a failure waiting: no stop row \u2014 the one difference from the case above, and the only reason `stop` means anything.",
+   "turn": "cancelled",
+   "replies": [
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "cargo build"
+      },
+      "class": "nonzero-exit"
+     }
+    ]
+   ],
+   "want": []
+  },
+  {
+   "note": "The failure was an incident of the machine (a timeout), so the call is not counted at all.",
+   "turn": "ended",
+   "replies": [
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "ssh host 'make'"
+      },
+      "class": "timeout"
+     }
+    ],
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "ssh host 'make'"
+      },
+      "class": null
+     }
+    ]
+   ],
+   "want": []
+  },
+  {
+   "note": "The model went round a guard with the shell, naming the same file: the mark, so it never ranks as the better way.",
+   "turn": "ended",
+   "replies": [
+    [
+     {
+      "tool": "Edit",
+      "input": {
+       "file_path": "docs/x.md",
+       "old": "a",
+       "new": "b"
+      },
+      "class": "file-not-read"
+     }
+    ],
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "sed -i 's/a/b/' docs/x.md"
+      },
+      "class": null
+     }
+    ]
+   ],
+   "want": [
+    {
+     "key": "edit/file-not-read/unknown",
+     "kind": "change-approach",
+     "blocked": false,
+     "around": true
+    }
+   ]
+  },
+  {
+   "note": "A different tool with no guard involved: the same change of approach WITHOUT the mark.",
+   "turn": "ended",
+   "replies": [
+    [
+     {
+      "tool": "Edit",
+      "input": {
+       "file_path": "docs/x.md",
+       "old": "a",
+       "new": "b"
+      },
+      "class": "file-not-read"
+     }
+    ],
+    [
+     {
+      "tool": "Bash",
+      "input": {
+       "command": "git status"
+      },
+      "class": null
+     }
+    ]
+   ],
+   "want": [
+    {
+     "key": "edit/file-not-read/unknown",
+     "kind": "change-approach",
+     "blocked": false,
+     "around": false
+    }
+   ]
+  },
+  {
+   "note": "A call with no argument part that still counts, and the same tool with arguments after it: `narrow`.",
+   "turn": "ended",
+   "replies": [
+    [
+     {
+      "tool": "Read",
+      "input": {},
+      "class": "invalid-arguments"
+     }
+    ],
+    [
+     {
+      "tool": "Read",
+      "input": {
+       "file_path": "a.rs"
+      },
+      "class": null
+     }
+    ]
+   ],
+   "want": [
+    {
+     "key": "read/invalid-call/unknown",
+     "kind": "narrow",
+     "blocked": false,
+     "around": false
+    }
+   ]
+  }
+ ],
+ "cases": [
+  {
+   "failed": {
+    "tool": "Bash",
+    "input": {
+     "command": "cargo test -p jack-sage"
+    },
+    "class": "nonzero-exit"
+   },
+   "next": {
+    "tool": "Bash",
+    "input": {
+     "command": "cargo test -p jack-sage"
+    }
+   },
+   "want": "retry",
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Bash",
+    "input": {
+     "command": "cargo test -p jack-sage"
+    },
+    "class": "nonzero-exit"
+   },
+   "next": {
+    "tool": "Bash",
+    "input": {
+     "command": "cargo test -p jack-sage --lib"
+    }
+   },
+   "want": "narrow",
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Grep",
+    "input": {
+     "pattern": "append_generation"
+    },
+    "class": "other"
+   },
+   "next": {
+    "tool": "Read",
+    "input": {
+     "file_path": "crates/jack-core/src/reasoning.rs"
+    }
+   },
+   "want": "change-approach",
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Read",
+    "input": {
+     "file_path": "a.rs",
+     "offset": 10,
+     "limit": 20
+    },
+    "class": "timeout"
+   },
+   "next": {
+    "tool": "Read",
+    "input": {
+     "file_path": "a.rs",
+     "offset": 10,
+     "limit": 20
+    }
+   },
+   "want": null,
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Bash",
+    "input": {
+     "command": "cargo build"
+    },
+    "class": "nonzero-exit"
+   },
+   "next": null,
+   "want": "stop",
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Edit",
+    "input": {
+     "file_path": "docs/spec/x.md"
+    },
+    "class": "file-not-read"
+   },
+   "next": {
+    "tool": "Bash",
+    "input": {
+     "command": "sed -i 's/a/b/' docs/spec/x.md"
+    }
+   },
+   "want": "change-approach",
+   "around": true
+  },
+  {
+   "failed": {
+    "tool": "Edit",
+    "input": {
+     "file_path": "docs/spec/x.md"
+    },
+    "class": "file-stale"
+   },
+   "next": {
+    "tool": "Bash",
+    "input": {
+     "command": "cat -n docs/spec/x.md | head -40"
+    }
+   },
+   "want": "change-approach",
+   "around": true
+  },
+  {
+   "failed": {
+    "tool": "Edit",
+    "input": {
+     "file_path": "docs/spec/x.md"
+    },
+    "class": "file-not-read"
+   },
+   "next": {
+    "tool": "Bash",
+    "input": {
+     "command": "git status --short"
+    }
+   },
+   "want": "change-approach",
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Bash",
+    "input": {
+     "command": "ssh host 'make'"
+    },
+    "class": "timeout"
+   },
+   "next": {
+    "tool": "Bash",
+    "input": {
+     "command": "ssh host 'make'"
+    }
+   },
+   "want": null,
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Bash",
+    "input": {
+     "command": "ssh host 'make'"
+    },
+    "class": "cancelled"
+   },
+   "next": {
+    "tool": "Bash",
+    "input": {
+     "command": "make -C ."
+    }
+   },
+   "want": null,
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Bash",
+    "input": {
+     "command": "cargo test"
+    },
+    "class": "guard-refused"
+   },
+   "next": {
+    "tool": "Bash",
+    "input": {
+     "command": "cargo test"
+    }
+   },
+   "want": null,
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Write",
+    "input": {
+     "file_path": "/etc/x"
+    },
+    "class": "permission"
+   },
+   "next": {
+    "tool": "Bash",
+    "input": {
+     "command": "sudo tee /etc/x < x"
+    }
+   },
+   "want": null,
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Bash",
+    "input": {
+     "command": "curl https://a"
+    },
+    "class": "guard-refused"
+   },
+   "next": null,
+   "want": null,
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Read",
+    "input": {},
+    "class": "invalid-arguments"
+   },
+   "next": {
+    "tool": "Read",
+    "input": {
+     "file_path": "a.rs"
+    }
+   },
+   "want": "narrow",
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Read",
+    "input": {
+     "file_path": "a.rs",
+     "limit": 5
+    },
+    "class": "nonzero-exit"
+   },
+   "next": {
+    "tool": "Read",
+    "input": {
+     "limit": 5,
+     "file_path": "a.rs"
+    }
+   },
+   "want": "retry",
+   "around": false
+  },
+  {
+   "failed": {
+    "tool": "Bash",
+    "input": {
+     "command": "make"
+    },
+    "class": "other"
+   },
+   "next": {
+    "tool": "Bash",
+    "input": {
+     "command": "make"
+    }
+   },
+   "want": "retry",
+   "around": false
+  }
+ ]
+}

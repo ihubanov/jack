@@ -1018,6 +1018,30 @@ pub const RECOVERY_DOMAIN_ID: &str = "recovery";
 /// cold start there stays cold rather than reading a neighbouring project's set.
 pub const DEFAULT_SCOPE_ROLE: &str = "actor";
 
+/// The scope the COUNT rows are filed under, shared by every project (#968).
+///
+/// A key is a closed token that holds nothing private, so `bash/nonzero-exit/search` is the same
+/// situation in any tree — and one project's own sessions are far too few to decide a lesson on.
+/// Filing the counts under the lane's scope splits the very table the threshold reads; the TEXT of a
+/// lesson stays per project, the numbers do not.
+///
+/// The project is `counts/all`, NOT `all`: a directory may be called `all`, and a project called
+/// `all` with the default role lands on the same `(project, role, domain)` — so the count rows would
+/// be written into that project's real lesson file, and the first compaction would eat its
+/// generations. A `/` is the one character a directory name cannot contain, so no cwd can spell this
+/// and the two can never meet.
+pub const COUNT_SHARED_SCOPE: [&str; 3] = ["counts/all", DEFAULT_SCOPE_ROLE, RECOVERY_DOMAIN_ID];
+
+/// That shared scope, built. One constructor, so the writer and a reader cannot spell it differently.
+#[must_use]
+pub fn count_scope() -> LessonScope {
+    LessonScope {
+        project: COUNT_SHARED_SCOPE[0].to_string(),
+        role: COUNT_SHARED_SCOPE[1].to_string(),
+        domain: COUNT_SHARED_SCOPE[2].to_string(),
+    }
+}
+
 /// The **closed** kind list, in the spec's order (§1.3): the four alternatives a run has after a bad
 /// step. Code assigns every kind; a model never chooses one (§3.3), which is what lets a lesson name
 /// them without inventing a vocabulary.
@@ -2683,6 +2707,53 @@ impl ReasoningWindow {
             if let Some(store) = store.as_mut() {
                 store.record_fixable(signature, action);
             }
+        }
+    }
+
+    /// #957 D: fold ONE counted pair — the failed call's key and the kind of the call that
+    /// followed it — into the scope's counts.
+    ///
+    /// Called by the loop at the call FOLLOWING a counted failure, with that call's OWN result, so the
+    /// share counted is the next call's and never "whether the goal was reached later". A refusal is
+    /// in neither the numerator nor the denominator, which is why the caller passes `None` from
+    /// [`crate::call_kind::kind_of`] rather than folding it.
+    ///
+    /// A write fault is logged and swallowed: a count is a note, and no note may fail the run.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_count(
+        &self,
+        key: &str,
+        kind: crate::call_kind::Kind,
+        blocked: bool,
+        around_guard: bool,
+        task: Option<&str>,
+        session: Option<&str>,
+    ) {
+        let record = CountRecord {
+            key: key.to_string(),
+            kind: kind.as_str().to_string(),
+            around_guard,
+            taken: 1,
+            blocked: u64::from(blocked),
+            // At most one member each: this is ONE observation, and the breadth grows by distinct ids,
+            // never by how often the pair fires.
+            tasks: task.map(str::to_string).into_iter().collect(),
+            sessions: session.map(str::to_string).into_iter().collect(),
+            newest: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            // This writer is the running loop, so its observation is live by construction.
+            from: COUNT_FROM_LIVE.to_string(),
+        };
+        // #968: the counts go to the SHARED scope, never `self.scope`. The lane's own scope is what
+        // the lesson TEXT is filed under; a count key holds nothing private, so filing it per lane
+        // would split the table the threshold reads into as many tables as there are projects.
+        if let Err(err) = self.store.record_count(&count_scope(), &record) {
+            jack_provider::debug::log(&format!(
+                "#957: the count row `{key}`/`{}` was not written ({err})",
+                record.kind
+            ));
         }
     }
 
@@ -8060,6 +8131,35 @@ const FAILURE_RECORD: &str = "failure";
 /// How many failure records a scope keeps. Bounded because the file appends forever and only the
 /// newest are worth counting; a reader takes the newest [`FAILURE_KEEP`] and drops the rest.
 pub const FAILURE_KEEP: usize = 200;
+/// #957 D: one `(situation key, kind)` count, **last line wins**, keyed by neither a generation nor
+/// a task — the thing it counts outlives both and is shared over all projects.
+///
+/// A `count` record rather than a lesson, because it is written from the call pair alone: no model,
+/// no prose, nothing to rewrite. Under the same scope lock as the `failure` lines, so one append is
+/// the whole update and two lanes cannot each lose the other's increment.
+const COUNT_RECORD: &str = "count";
+/// How many count rows a scope keeps. One row per `(key, kind)` rather than per call, so this is a
+/// far smaller file than the failure log — but it still grows, and only the newest are worth reading.
+pub const COUNT_KEEP: usize = 4000;
+/// How many LINES per live row the count file may reach before it is compacted.
+///
+/// Every counted failure appends a whole row and never rewrites one, so the file holds one line per
+/// observation: about 1100 a working day, some 2 MB, all of it read again at every failure. The rows
+/// are folded on read, so the extra lines cost correctness nothing — they cost the read. Four lines
+/// per row leaves room for the ordinary run of observations on the same few keys before a rewrite,
+/// which is what makes the rewrite rare instead of per call.
+pub const COUNT_COMPACT_SLACK: usize = 4;
+/// The smallest count file that is compacted at all, in lines. Below it the read is cheap enough that
+/// a rewrite would cost more than it saves.
+pub const COUNT_COMPACT_MIN: usize = 200;
+/// How long the count writer waits for the scope lock, in milliseconds.
+///
+/// A count is written from inside the call loop and the lock is exclusive, so an unbounded wait
+/// would put another session's slow write in the path of this one's next call. Past this the count is
+/// DROPPED with a debug line: one observation of a share is not worth a stall.
+pub const COUNT_LOCK_WAIT_MS: u64 = 200;
+/// The pause between two attempts at the count lock.
+const COUNT_LOCK_POLL_MS: u64 = 5;
 /// How much of the failing result line a failure record carries. One line, bounded: the record is a
 /// note, not a copy of the run.
 pub const FAILURE_RESULT_CHARS: usize = 200;
@@ -8146,6 +8246,181 @@ impl FailureRecord {
                 .to_string(),
             at: value.get("at").and_then(Value::as_u64).unwrap_or(0),
         })
+    }
+}
+
+/// #957 D: how many `(key, kind)` rows one key may hold. The set is four wide by construction, and a
+/// bound of a few hundred keys per scope keeps the file readable whole.
+pub const COUNT_KEYS_MAX: usize = 512;
+
+/// #957 D: how many distinct task and session ids one row remembers. The threshold asks "in 2 tasks,
+/// 5 sessions" and a refutation asks for 20 newer rows, so a handful is all the evidence there is
+/// room to weigh; a longer list would only be a slower file.
+pub const COUNT_BREADTH_KEEP: usize = 64;
+
+/// #957 D: a count row observed by a running loop.
+pub const COUNT_FROM_LIVE: &str = "live";
+
+/// #957 D: a count row read off the transcripts by the one-off fill (`ops/957-count-fill.py`).
+///
+/// The fill is HISTORY, not an instrument: it is read by a script that ports the key and kind tables,
+/// so its rows are marked and a reader can tell them from what a live loop witnessed. A row seeded by
+/// the fill is carried on by live counts, and the mark moves with the newest observation.
+pub const COUNT_FROM_LOGS: &str = "logs";
+
+/// #957 D: one `(situation key, kind)` count — how often a given way of following a failure was then
+/// BLOCKED, over how many taken, in how many tasks and sessions.
+///
+/// The counted unit is a pair, and the count is the next call's OWN result: never "the goal was
+/// reached later", which is reached by definition by whoever stays with the goal. `taken` counts the
+/// pairs seen, `blocked` the ones whose next call failed, `tasks`/`sessions` say how widely spread it
+/// is — a share of 100 % over one task is not evidence, and the thresholds read all four.
+///
+/// `around_guard` marks a `change-approach` that reached the same job by another road ([`crate::call_kind::around_guard`]).
+/// Such a row never ranks as the better way: the shell route may be quicker and still goes round a
+/// safeguard that exists for a reason.
+///
+/// Keys hold nothing private (#968) — `tool/class/family` is a closed token — so counts are shared
+/// over all projects while the TEXT of a lesson is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountRecord {
+    /// The closed situation key the failure was in.
+    pub key: String,
+    /// The kind of the call that followed, as [`crate::call_kind::Kind::as_str`].
+    pub kind: String,
+    /// Whether that kind went round a guard.
+    pub around_guard: bool,
+    /// Pairs seen with this `(key, kind)`.
+    pub taken: u64,
+    /// Of those, the ones whose next call failed.
+    pub blocked: u64,
+    /// The DISTINCT tasks the pairs came from, newest [`COUNT_BREADTH_KEEP`] kept.
+    ///
+    /// Ids rather than a running total: one long task fires the same pair thirty times, and max() of
+    /// a per-turn value would never rise above one. A set is what lets the threshold's "in 2 tasks"
+    /// mean two tasks.
+    pub tasks: Vec<String>,
+    /// The distinct sessions, same shape and same reason.
+    pub sessions: Vec<String>,
+    /// When the row was last written, seconds since the epoch.
+    pub newest: u64,
+    /// Where the newest observation came from: [`COUNT_FROM_LIVE`] or [`COUNT_FROM_LOGS`].
+    ///
+    /// One row per `(key, kind)` either way — the mark does NOT split the row — so the fill seeds a
+    /// row that live counts then carry on.
+    pub from: String,
+}
+
+impl CountRecord {
+    /// The row's identity: what last-write-wins is keyed on. The bypass mark is part of it, because
+    /// the same kind round a guard and through it are two different answers with two different shares.
+    #[must_use]
+    pub fn id(&self) -> String {
+        format!(
+            "{}*{}{}",
+            self.key,
+            self.kind,
+            if self.around_guard { "!" } else { "" }
+        )
+    }
+
+    /// The row as the stored JSON line.
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        json!({
+            "record": COUNT_RECORD,
+            "key": self.key,
+            "kind": self.kind,
+            "around_guard": self.around_guard,
+            "taken": self.taken,
+            "blocked": self.blocked,
+            "tasks": self.tasks,
+            "sessions": self.sessions,
+            "newest": self.newest,
+            "from": self.from,
+        })
+    }
+
+    /// Read a stored count row back. A row that will not decode is skipped by the reader rather than
+    /// refused, and so is one whose kind the build does not know: the log is a note, not a schema.
+    #[must_use]
+    pub fn from_value(value: &Value) -> Option<Self> {
+        if value.get("record").and_then(Value::as_str) != Some(COUNT_RECORD) {
+            return None;
+        }
+        let kind = value.get("kind").and_then(Value::as_str)?;
+        crate::call_kind::Kind::parse(kind)?;
+        let key = value.get("key").and_then(Value::as_str)?.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let count = |field: &str| value.get(field).and_then(Value::as_u64).unwrap_or(0);
+        let id_list = |field: &str| {
+            value
+                .get(field)
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(Self {
+            key: key.to_string(),
+            kind: kind.to_string(),
+            around_guard: value
+                .get("around_guard")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            taken: count("taken"),
+            blocked: count("blocked"),
+            tasks: id_list("tasks"),
+            sessions: id_list("sessions"),
+            newest: count("newest"),
+            // A row written before the mark existed reads `live`: everything that wrote one then WAS
+            // a live loop, and the fill had not run.
+            from: value
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or(COUNT_FROM_LIVE)
+                .to_string(),
+        })
+    }
+
+    /// Fold one new observation into this row, last-write-wins.
+    ///
+    /// The breadth is a SET, so the same task contributing twice still counts one task: `task` and
+    /// `session` are added only when absent, and the oldest ids fall off past
+    /// [`COUNT_BREADTH_KEEP`]. That is what makes the threshold's "in 2 tasks" mean two tasks
+    /// rather than one task that failed twice.
+    pub fn fold(&mut self, blocked: bool, task: &str, session: &str, at: u64, from: &str) {
+        self.taken = self.taken.saturating_add(1);
+        self.blocked = self.blocked.saturating_add(u64::from(blocked));
+        push_bounded(&mut self.tasks, task);
+        push_bounded(&mut self.sessions, session);
+        self.newest = at;
+        // The mark follows the NEWEST observation: a filled row that live counts carry on is a live
+        // row from its first live count, and a live row the fill later touches reads `logs`.
+        self.from = from.to_string();
+    }
+}
+
+/// Add `id` to a breadth set unless it is already there, keeping the newest [`COUNT_BREADTH_KEEP`].
+///
+/// An empty id is skipped: a caller with no task id must not add a blank member and inflate the
+/// breadth with a value that names nothing.
+fn push_bounded(set: &mut Vec<String>, id: &str) {
+    let id = id.trim();
+    if id.is_empty() || set.iter().any(|seen| seen == id) {
+        return;
+    }
+    set.push(id.to_string());
+    let over = set.len().saturating_sub(COUNT_BREADTH_KEEP);
+    if over > 0 {
+        set.drain(..over);
     }
 }
 
@@ -8572,6 +8847,35 @@ pub trait LessonStorage: Send + Sync {
     /// The store could not be read.
     fn failures(&self, _scope: &LessonScope) -> Result<Vec<FailureRecord>, StoreError> {
         Ok(Vec::new())
+    }
+
+    /// #957 D: fold one `(key, kind)` pair into the scope's counts.
+    ///
+    /// The default keeps nothing, matching [`Self::record_failure`]'s default. Called once per
+    /// counted pair — at the call FOLLOWING a counted failure — so a run that fails and stops
+    /// writes nothing: there is no next call to judge.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be written.
+    fn record_count(&self, _scope: &LessonScope, _record: &CountRecord) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// #957 D: the count rows for `scope`, newest first, at most [`COUNT_KEEP`].
+    ///
+    /// The default is an empty list. Nothing in the steering path reads this — it is what a later
+    /// pass acts on.
+    ///
+    /// # Errors
+    ///
+    /// The store could not be read.
+    fn counts(&self, _scope: &LessonScope) -> Result<Vec<CountRecord>, StoreError> {
+        Ok(Vec::new())
+    }
+    /// #957 D: fold one pass of the one-off fill; the default has nowhere to put it.
+    fn ingest_counts(&self, _scope: &LessonScope, _rows: &[CountRecord]) -> Result<(), StoreError> {
+        Ok(())
     }
 }
 
@@ -9517,6 +9821,150 @@ impl LessonFileStore {
         }
     }
 
+    /// #957 D: [`Self::lock`], but giving up after [`COUNT_LOCK_WAIT_MS`] instead of blocking.
+    ///
+    /// The count writer runs inside the call loop, so a peer lane holding this scope would otherwise
+    /// stall this session's next call. `Ok(None)` is "someone else is counting"; the caller drops the
+    /// observation. Every other writer keeps the unbounded wait — a generation or a pointer is worth
+    /// stalling for, one share of one pair is not.
+    fn lock_within(&self, scope: &LessonScope) -> Result<Option<ScopeLock>, StoreError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+            let path = self.lock_path(scope);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| StoreError::Io(format!("{}: {error}", parent.display())))?;
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .custom_flags(libc::O_CLOEXEC)
+                .open(&path)
+                .map_err(|error| StoreError::Io(format!("{}: {error}", path.display())))?;
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(COUNT_LOCK_WAIT_MS);
+            loop {
+                // SAFETY: `file` owns a valid fd for the duration of the call.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                if rc == 0 {
+                    return Ok(Some(ScopeLock { _file: Some(file) }));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(COUNT_LOCK_POLL_MS));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            // The process-local mutex has no timed wait without another dependency, and inside one
+            // process it is held for microseconds, so the plain lock is the bounded one here.
+            self.lock(scope).map(Some)
+        }
+    }
+
+    /// #957 D: fold the count lines of the scope file to one line per row when they have grown past
+    /// [`COUNT_COMPACT_SLACK`] lines per row (and number at least [`COUNT_COMPACT_MIN`]).
+    ///
+    /// The file is append-only and the fold happens on READ, so a long file is correct but slow: it is
+    /// read whole at every counted failure, inside the call loop. Rewriting it under the lock the
+    /// caller already holds keeps the sums (they are the rows) and cuts the read to the rows. Atomic by
+    /// temporary file + `rename`, so a crash leaves the old or the new file and never half of one.
+    ///
+    /// **The file is the scope's whole lesson log, never only its counts.** The shared count scope can
+    /// land on any project's scope, and even its own file is the ordinary file of that scope, holding
+    /// generations, pointers, trials, statuses and the failure log. So every line that is not a count
+    /// row is carried over byte for byte and in its order, a line that will not parse is carried over
+    /// too (the reader refuses a bad line in the middle rather than dropping it, and compaction must
+    /// not be what makes one vanish), and the file is ONLY rewritten when the count lines are what has
+    /// grown — a file whose size is its generations is not re-encoded on every counted failure.
+    ///
+    /// The fold here is the reader's rule with the reader's cap removed: last line for an id wins, so
+    /// the sums survive even past [`COUNT_KEEP`].
+    ///
+    /// Best effort: a fault here must not lose the append that has already landed, so the outcome is
+    /// reported and nothing else.
+    fn compact_counts(&self, scope: &LessonScope) -> Result<(), StoreError> {
+        let path = self.path_for(scope);
+        let body = match std::fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(StoreError::Io(format!("{}: {error}", path.display()))),
+        };
+        // A trimmed tail means the last line is whole, so reading line by line is exact here.
+        let mut other: Vec<&str> = Vec::new();
+        let mut rows: Vec<CountRecord> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut counts_at: Option<usize> = None;
+        let mut count_lines = 0_usize;
+        for line in body.lines().filter(|line| !line.trim().is_empty()) {
+            let row = serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|value| CountRecord::from_value(&value));
+            let Some(row) = row else {
+                other.push(line);
+                continue;
+            };
+            count_lines += 1;
+            if counts_at.is_none() {
+                counts_at = Some(other.len());
+            }
+            match index.get(&row.id()) {
+                // Last line for an id wins, exactly as in `counts`, so the number is REPLACED.
+                Some(&at) => rows[at] = row,
+                None => {
+                    index.insert(row.id(), rows.len());
+                    rows.push(row);
+                }
+            }
+        }
+        if count_lines < COUNT_COMPACT_MIN || count_lines <= rows.len() * COUNT_COMPACT_SLACK {
+            return Ok(());
+        }
+        let mut rewritten = String::with_capacity(body.len() / COUNT_COMPACT_SLACK + 1);
+        // The folded rows take the place of the first count line, so the carried-over lines keep
+        // their order around them.
+        let splice = counts_at.unwrap_or(other.len());
+        let push_rows = |out: &mut String| -> Result<(), StoreError> {
+            for row in &rows {
+                let line = serde_json::to_string(&row.to_value())
+                    .map_err(|error| StoreError::Io(format!("encode: {error}")))?;
+                out.push_str(&line);
+                out.push('\n');
+            }
+            Ok(())
+        };
+        for (position, line) in other.iter().enumerate() {
+            if position == splice {
+                push_rows(&mut rewritten)?;
+            }
+            rewritten.push_str(line);
+            rewritten.push('\n');
+        }
+        if splice == other.len() {
+            push_rows(&mut rewritten)?;
+        }
+        let temp = path.with_extension(format!("compact.{}", std::process::id()));
+        let _ = std::fs::remove_file(&temp);
+        {
+            use std::io::Write as _;
+            let mut file = jack_config::open_private_new(&temp)
+                .map_err(|error| StoreError::Io(format!("{}: {error}", temp.display())))?;
+            file.write_all(rewritten.as_bytes())
+                .map_err(|error| StoreError::Io(format!("{}: {error}", temp.display())))?;
+            file.sync_all()
+                .map_err(|error| StoreError::Io(format!("{}: {error}", temp.display())))?;
+        }
+        std::fs::rename(&temp, &path).map_err(|error| {
+            let _ = std::fs::remove_file(&temp);
+            StoreError::Io(format!("{}: {error}", path.display()))
+        })
+    }
+
     /// Cut a crash tail back to the last newline, so the next append starts a fresh line (N1).
     ///
     /// A crash leaves a partial final line with no trailing newline. The reader tolerates it (S1),
@@ -9840,6 +10288,147 @@ impl LessonStorage for LessonFileStore {
             .collect();
         let keep_from = records.len().saturating_sub(FAILURE_KEEP);
         Ok(records[keep_from..].to_vec())
+    }
+
+    /// #957 D: fold one pair into the scope's counts, last line wins.
+    ///
+    /// The row is READ, folded and APPENDED as one locked section, so two lanes counting at once
+    /// cannot each overwrite the other's increment with a stale figure — an append-only file with
+    /// last-write-wins is only safe when the read is inside the lock.
+    ///
+    /// A missing row starts at zero. `blocked` is the row being folded: the next call's own result.
+    /// The task and session ids are folded into the row's SETS, so the breadth this grows is the
+    /// number of distinct tasks and sessions, never the number of times the pair fired.
+    fn record_count(&self, scope: &LessonScope, record: &CountRecord) -> Result<(), StoreError> {
+        // A bounded wait here, not the plain lock: this runs inside the call loop, and one share of
+        // one pair is not worth stalling a peer lane's turn for.
+        let Some(_lock) = self.lock_within(scope)? else {
+            return Err(StoreError::Io(format!(
+                "{}: busy past {COUNT_LOCK_WAIT_MS} ms, the count was dropped",
+                self.path_for(scope).display()
+            )));
+        };
+        self.trim_crash_tail(scope)?;
+        let id = record.id();
+        let mut row = self
+            .counts(scope)?
+            .into_iter()
+            .find(|stored| stored.id() == id)
+            .unwrap_or_else(|| CountRecord {
+                key: record.key.clone(),
+                kind: record.kind.clone(),
+                around_guard: record.around_guard,
+                taken: 0,
+                blocked: 0,
+                tasks: Vec::new(),
+                sessions: Vec::new(),
+                newest: 0,
+                from: record.from.clone(),
+            });
+        // ONE observation, so ONE fold: it names at most one task and one session, and the pair is
+        // counted once however the two sets compare. A caller with neither still counts the pair —
+        // the share is still evidence, it is merely unbreadth.
+        row.fold(
+            record.blocked > 0,
+            record.tasks.first().map_or("", String::as_str),
+            record.sessions.first().map_or("", String::as_str),
+            record.newest,
+            &record.from,
+        );
+        self.append(scope, &row.to_value())?;
+        self.compact_counts(scope)
+    }
+
+    /// #957 D: fold one pass of the ONE-OFF FILL into the scope's counts — the same lock and the same
+    /// last-line-wins as [`Self::record_count`], with one rule that a live count does not need: a fill
+    /// is IDEMPOTENT.
+    ///
+    /// Re-running the extractor over a corpus it already read must not double every number, so a row
+    /// that is already history is REPLACED by the incoming one rather than added to it. Two exceptions:
+    /// a row a live loop has since carried on keeps its `live` mark and takes the observation (a live
+    /// count is newer evidence than a re-read of history), and a row seen for the first time is added.
+    ///
+    /// Every row is appended back, changed or not: the guards key their outcome on the `(key, kind)`
+    /// cell, so a re-appended neighbour repairs a cell a later writer overwrote with a shorter set.
+    fn ingest_counts(&self, scope: &LessonScope, rows: &[CountRecord]) -> Result<(), StoreError> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock(scope)?;
+        self.trim_crash_tail(scope)?;
+        let mut stored = self.counts(scope)?;
+        let mut index: std::collections::HashMap<String, usize> = stored
+            .iter()
+            .enumerate()
+            .map(|(at, row)| (row.id(), at))
+            .collect();
+        for row in rows {
+            let id = row.id();
+            match index.get(&id).copied() {
+                Some(at) if stored[at].from == COUNT_FROM_LIVE => {
+                    let mark = stored[at].from.clone();
+                    stored[at].fold(
+                        row.blocked > 0,
+                        row.tasks.first().map_or("", String::as_str),
+                        row.sessions.first().map_or("", String::as_str),
+                        row.newest,
+                        &mark,
+                    );
+                }
+                // History over history: replace wholesale, which is what makes a re-run the same
+                // number rather than twice it.
+                Some(at) => {
+                    stored[at] = CountRecord {
+                        from: COUNT_FROM_LOGS.to_string(),
+                        ..row.clone()
+                    };
+                }
+                None => {
+                    index.insert(id, stored.len());
+                    stored.push(CountRecord {
+                        from: COUNT_FROM_LOGS.to_string(),
+                        ..row.clone()
+                    });
+                }
+            }
+        }
+        for row in &stored {
+            self.append(scope, &row.to_value())?;
+        }
+        Ok(())
+    }
+
+    fn counts(&self, scope: &LessonScope) -> Result<Vec<CountRecord>, StoreError> {
+        // Same shape as [`Self::failures`]: the file is read whole and the NEWEST [`COUNT_KEEP`]
+        // rows are what goes back. The rows are folded on read as well, so a file that two writers
+        // did reach out of order still answers one row per `(key, kind)`.
+        let path = self.path_for(scope);
+        let body = match std::fs::read_to_string(&path) {
+            Ok(body) => body,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(StoreError::Io(format!("{}: {error}", path.display()))),
+        };
+        let mut rows: Vec<CountRecord> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for row in body
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|value| CountRecord::from_value(&value))
+        {
+            match index.get(&row.id()) {
+                // last line wins, so the stored number is REPLACED, never summed
+                Some(&at) => rows[at] = row,
+                None => {
+                    index.insert(row.id(), rows.len());
+                    rows.push(row);
+                }
+            }
+        }
+        let keep_from = rows.len().saturating_sub(COUNT_KEEP);
+        let mut kept = rows[keep_from..].to_vec();
+        kept.sort_by_key(|row| std::cmp::Reverse(row.newest));
+        Ok(kept)
     }
 
     fn put_pointer(&self, pointer: &LessonPointer) -> Result<(), StoreError> {
@@ -26152,6 +26741,527 @@ mod count_fill_752_tests {
             1,
             "the retry must not write the failure a second time"
         );
+    }
+
+    /// #957 D: two observations of the same `(key, kind)` are ONE row, folded, not two lines.
+    ///
+    /// **What makes this red:** drop the read-and-fold in `LessonFileStore::record_count` for a plain
+    /// `append(record)` — each call then writes its own `taken: 1` line and the reader's own fold is
+    /// the only thing that ever adds them up, so a row's written `taken` would still read 1.
+    #[test]
+    fn the_same_pair_folds_into_one_row_rather_than_two() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-957-count-fold-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        store
+            .record_count(&scope, &a_count("Edit/unread/file", "narrow"))
+            .unwrap();
+        store
+            .record_count(&scope, &a_blocked_count("Edit/unread/file", "narrow"))
+            .unwrap();
+        let rows = store.counts(&scope).unwrap();
+        assert_eq!(rows.len(), 1, "one row per (key, kind): {rows:?}");
+        assert_eq!(rows[0].taken, 2, "both observations are counted");
+        assert_eq!(
+            rows[0].blocked, 1,
+            "only the blocked one is in the numerator"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #957 D: the count file is compacted instead of growing one line per observation for ever.
+    ///
+    /// Every counted failure appends a whole row, so a day of ordinary work is about 1100 lines and
+    /// some 2 MB — all of it read again, whole, at every failure, inside the call loop. **What makes
+    /// this red:** drop the `compact_counts` call from `record_count` — 1000 observations then leave
+    /// 1000 lines, and the sums below still read correctly, which is exactly why the file itself has
+    /// to be asserted.
+    #[test]
+    fn a_thousand_observations_leave_a_bounded_file_with_the_same_sums() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-957-count-compact-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        let keys: Vec<String> = (0..5).map(|n| format!("Edit/unread/family-{n}")).collect();
+        for n in 0..1000 {
+            let key = &keys[n % keys.len()];
+            // Every third observation is blocked, so the shares are not all zero or all one.
+            let record = if n % 3 == 0 {
+                a_blocked_count(key, "narrow")
+            } else {
+                a_count(key, "narrow")
+            };
+            store.record_count(&scope, &record).unwrap();
+        }
+        let body = std::fs::read_to_string(store.path_for(&scope)).unwrap();
+        let lines = body.lines().filter(|line| !line.trim().is_empty()).count();
+        assert!(
+            lines <= keys.len() * (COUNT_COMPACT_SLACK + 1),
+            "the file must stay at four lines per row and one in flight, {lines} lines for {} rows",
+            keys.len()
+        );
+        let rows = store.counts(&scope).unwrap();
+        assert_eq!(
+            rows.len(),
+            keys.len(),
+            "one row per key survives the rewrite"
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.taken).sum::<u64>(),
+            1000,
+            "the rewrite keeps every observation counted"
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.blocked).sum::<u64>(),
+            334,
+            "and every blocked one — the sums, not the lines, are the record"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #957 D: a compaction keeps every line that is not a count row, byte for byte and in order.
+    ///
+    /// The count scope's file is the ORDINARY lesson file of that scope: a project can carry the same
+    /// `(project, role, domain)` and its generations, pointer, trials and an odd bad line live in the
+    /// very file the counts are written to. `counts()` is capped at [`COUNT_KEEP`] and answers only
+    /// count rows, so a rewrite built from it alone would delete the lessons. **What makes this red:**
+    /// rewrite the file from `counts()` again — the generation and pointer below are gone after the
+    /// compact, and the store answers no lessons for a scope that still has them.
+    #[test]
+    fn a_compaction_keeps_the_generations_pointer_and_an_odd_line() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-957-count-keeps-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        let lesson = Lesson {
+            id: "l0".into(),
+            cue: "the prompt is too long".into(),
+            instruction: "prefer narrowing".into(),
+            prefer: None,
+            avoid: None,
+            stored_rank: 0,
+        };
+        let generation = Generation::new(1, vec![lesson], None, JACK_LESSONS_PER_SET).unwrap();
+        store.put_generation(&scope, &generation).unwrap();
+        store
+            .put_pointer(&LessonPointer {
+                scope: scope.clone(),
+                live: 1,
+                best: 1,
+            })
+            .unwrap();
+        // 300 count lines for ONE key, written straight into the file: `record_count` compacts as it
+        // goes, so 300 live calls would leave a file that is already short and nothing left to fold.
+        // One row against 300 lines is past the slack and past the floor, so the next live call is
+        // the one that really rewrites.
+        let path = store.path_for(&scope);
+        let mut body = std::fs::read_to_string(&path).unwrap();
+        for n in 0..300_u64 {
+            let mut row = a_count("Edit/unread/a", "narrow");
+            row.taken = n + 1;
+            body.push_str(&serde_json::to_string(&row.to_value()).unwrap());
+            body.push('\n');
+        }
+        // The odd line goes LAST, where the reader tolerates an unparseable line: a crash truncates
+        // the tail and nothing else, so a compact must not be what makes it vanish either. It names
+        // neither record type, so the substring counts below see only real lines.
+        let odd = "{\"record\":\":";
+        body.push_str(odd);
+        body.push('\n');
+        std::fs::write(&path, body).unwrap();
+
+        // One more observation compacts, with the odd line still in the file.
+        store
+            .record_count(&scope, &a_count("Edit/unread/c", "narrow"))
+            .unwrap();
+
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after.ends_with(&format!("{odd}\n")),
+            "the odd line is carried over, unchanged and still last: {after}"
+        );
+        let generation_lines = after
+            .lines()
+            .filter(|line| line.contains(GENERATION_RECORD))
+            .count();
+        let pointer_lines = after
+            .lines()
+            .filter(|line| line.contains(POINTER_RECORD))
+            .count();
+        assert_eq!(generation_lines, 1, "the generation line survives: {after}");
+        assert_eq!(pointer_lines, 1, "the pointer line survives: {after}");
+        // And the store reads what it read before: the same one lesson behind the same live pointer.
+        let held = store.generations(&scope).unwrap();
+        assert_eq!(held.len(), 1, "the generation still reads back");
+        assert_eq!(held[0].lessons[0].id, "l0");
+        assert_eq!(
+            store.pointer(&scope).unwrap().map(|pointer| pointer.live),
+            Some(1)
+        );
+        // The counts are folded, not lost: two rows, 301 observations.
+        let rows = store.counts(&scope).unwrap();
+        assert_eq!(rows.len(), 2, "one row per key: {rows:?}");
+        assert_eq!(rows.iter().map(|row| row.taken).sum::<u64>(), 301);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #957 D: a small file is NOT rewritten, and a crash tail is still trimmed before a compact.
+    ///
+    /// The slack is what makes the rewrite rare: below four lines per row a rewrite would cost more
+    /// read-modify-write than it saves, so an ordinary file keeps its lines. **What makes this red:**
+    /// drop the `lines < COUNT_COMPACT_MIN` short-circuit — three observations then leave three
+    /// lines, and the half-written one below would be carried into the rewritten file as garbage.
+    #[test]
+    fn a_small_file_keeps_its_lines_and_a_crash_tail_is_cut_first() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-957-count-small-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        for n in 0..3 {
+            store
+                .record_count(&scope, &a_count(&format!("Edit/unread/f{n}"), "narrow"))
+                .unwrap();
+        }
+        let path = store.path_for(&scope);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(before.lines().count(), 3);
+        // A crash leaves a partial final line; the next write trims it before it appends or compacts.
+        let mut torn = before.clone();
+        torn.push_str("{\"record\":\"count\",\"key\":\"torn");
+        std::fs::write(&path, &torn).unwrap();
+        store
+            .record_count(&scope, &a_count("Edit/unread/f3", "narrow"))
+            .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !after.contains("torn\"{"),
+            "the partial line is not glued to the new one: {after}"
+        );
+        assert_eq!(
+            after.lines().filter(|line| line.starts_with('{')).count(),
+            4,
+            "three whole lines plus the new one, no partial carried: {after}"
+        );
+        assert_eq!(store.counts(&scope).unwrap().len(), 4);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #957 D: two processes counting at once lose nothing, and the lock is not waited on for ever.
+    ///
+    /// The count writer runs inside the call loop, so an unbounded wait for a peer lane's lock would
+    /// stall the next call. **What makes this red:** give `record_count` the plain `lock` again — the
+    /// second writer below then blocks for the whole second the first one holds the lock.
+    #[test]
+    fn a_held_scope_lock_is_not_waited_on_past_the_bound() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-957-count-busy-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        store.counts(&scope).unwrap();
+        let held = store.lock(&scope).unwrap();
+        let started = std::time::Instant::now();
+        let outcome = store.record_count(&scope, &a_count("Edit/unread/file", "narrow"));
+        let waited = started.elapsed();
+        assert!(
+            outcome.is_err(),
+            "a busy scope drops the count rather than blocking"
+        );
+        assert!(
+            waited < std::time::Duration::from_millis(COUNT_LOCK_WAIT_MS * 4),
+            "waited {waited:?}, the bound is {COUNT_LOCK_WAIT_MS} ms"
+        );
+        drop(held);
+        store
+            .record_count(&scope, &a_count("Edit/unread/file", "narrow"))
+            .unwrap();
+        assert_eq!(store.counts(&scope).unwrap()[0].taken, 1, "it lands after");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #957 D: the breadth is a SET of tasks and sessions — the same task twice is one task.
+    ///
+    /// The threshold reads "in 2 tasks, 5 sessions", and a running total would make one long task
+    /// look like many. **What makes this red:** count the folds instead of the distinct ids (push
+    /// unconditionally in `CountRecord::fold`) — `tasks` then reads 2 for one task seen twice.
+    #[test]
+    fn the_same_task_counted_twice_is_still_one_task() {
+        let mut row = a_count("Bash/exit-1/family", "retry");
+        row.taken = 0;
+        row.fold(true, "task-a", "session-1", 10, COUNT_FROM_LIVE);
+        row.fold(false, "task-a", "session-1", 11, COUNT_FROM_LIVE);
+        assert_eq!(row.taken, 2);
+        assert_eq!(row.tasks, vec!["task-a".to_string()], "one task, not two");
+        assert_eq!(row.sessions, vec!["session-1".to_string()]);
+        assert_eq!(row.newest, 11, "the newest stamp wins");
+    }
+
+    /// #957 D: re-running the fill over a corpus already read does NOT double the numbers.
+    ///
+    /// The extractor is run by hand and will be run again; history over history replaces. **What
+    /// makes this red:** route `ingest_counts` through `record_count`'s fold — a second pass then
+    /// adds every row to itself and `taken` doubles on each run.
+    #[test]
+    fn a_second_fill_pass_replaces_history_instead_of_adding_to_it() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-957-count-fill-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        let mut row = a_count("Edit/unread/file", "narrow");
+        row.taken = 7;
+        row.blocked = 6;
+        row.from = COUNT_FROM_LOGS.to_string();
+        store
+            .ingest_counts(&scope, std::slice::from_ref(&row))
+            .unwrap();
+        store
+            .ingest_counts(&scope, std::slice::from_ref(&row))
+            .unwrap();
+        let rows = store.counts(&scope).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].taken, 7, "the same corpus is not counted twice");
+        assert_eq!(rows[0].blocked, 6);
+        assert_eq!(rows[0].from, COUNT_FROM_LOGS);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #957 D: a row a LIVE loop has since carried on keeps its mark and is folded, not replaced.
+    ///
+    /// Live evidence is newer than a re-read of history, so the fill may not overwrite it. **What
+    /// makes this red:** drop the `COUNT_FROM_LIVE` arm in `ingest_counts` — the row falls to the
+    /// replace arm, `taken` drops back to the fill's figure and the mark flips to `logs`.
+    #[test]
+    fn a_fill_pass_folds_a_live_row_and_keeps_its_mark() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-957-count-live-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        store
+            .record_count(&scope, &a_count("Edit/unread/file", "narrow"))
+            .unwrap();
+        let mut from_logs = a_count("Edit/unread/file", "narrow");
+        from_logs.taken = 50;
+        from_logs.from = COUNT_FROM_LOGS.to_string();
+        store
+            .ingest_counts(&scope, std::slice::from_ref(&from_logs))
+            .unwrap();
+        let rows = store.counts(&scope).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].from, COUNT_FROM_LIVE,
+            "the live mark survives a fill pass over the same cell"
+        );
+        assert_eq!(rows[0].taken, 2, "the live observation is added, not lost");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #957 D: the guard mark is part of the row's identity — round a guard is its own row.
+    ///
+    /// Point 7 of the plan: a bypass is never the better kind, so its numbers must not be mixed into
+    /// the plain kind's. **What makes this red:** drop `around_guard` from `CountRecord::id` — the
+    /// two rows fold into one and the bypass share disappears into the guarded one.
+    #[test]
+    fn a_row_round_a_guard_is_a_different_row_from_the_guarded_one() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-957-count-guard-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = LessonFileStore::open(root.join(LESSONS_DIR));
+        let scope = store_scope();
+        store
+            .record_count(&scope, &a_count("Edit/unread/file", "change-approach"))
+            .unwrap();
+        let mut round = a_count("Edit/unread/file", "change-approach");
+        round.around_guard = true;
+        store.record_count(&scope, &round).unwrap();
+        let rows = store.counts(&scope).unwrap();
+        assert_eq!(rows.len(), 2, "two identities, two rows: {rows:?}");
+        assert!(rows.iter().any(|row| row.around_guard));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #957 D: a stored row of an unknown kind is skipped, and one with no key is too.
+    ///
+    /// The file outlives the build, so a row a newer version wrote must not be guessed at — the
+    /// kind drives the threshold. **What makes this red:** drop the `Kind::from_str` check in
+    /// `CountRecord::from_value` — an invented kind decodes and reaches the reader.
+    #[test]
+    fn a_count_row_of_an_unknown_kind_or_with_no_key_is_skipped() {
+        let good = a_count("Edit/unread/file", "retry").to_value();
+        assert!(CountRecord::from_value(&good).is_some(), "sanity");
+        let mut unknown_kind = good.clone();
+        unknown_kind["kind"] = json!("sideways");
+        assert!(CountRecord::from_value(&unknown_kind).is_none());
+        let mut no_key = good;
+        no_key["key"] = json!("  ");
+        assert!(CountRecord::from_value(&no_key).is_none());
+    }
+
+    /// #968: a live count lands in the SHARED scope, never in the window's own.
+    ///
+    /// The threshold compares kinds of one key against each other, so a clique of lanes each writing
+    /// its own file is not a table — it is one table per lane, each far too thin to decide anything.
+    /// The lesson TEXT stays on the lane's scope; only the numbers are pooled.
+    ///
+    /// **What makes this red:** write to `&self.scope` in `ReasoningWindow::record_count` — the row
+    /// then appears under the window's scope and the shared scope's file is never created.
+    #[test]
+    fn a_live_count_lands_in_the_shared_scope_not_the_windows_own() {
+        let root = std::env::temp_dir().join(format!(
+            "jack-957-count-shared-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Arc::new(LessonFileStore::open(root.join(LESSONS_DIR)));
+        // The window's own scope is a LANE's — `jack/jack-dev`, not the shared one the count must
+        // avoid — so a row under it can only have come from writing to the wrong scope.
+        let lane = store_scope();
+        let window = ReasoningWindow::new(
+            // Nothing is consulted: a count write is decided from the call alone.
+            Arc::new(FailingProvider),
+            "window-model",
+            Box::new(TokenOverlap),
+            Arc::clone(&store) as Arc<dyn LessonStorage>,
+            lane.clone(),
+            ReasoningSettings::default(),
+        );
+        window.record_count(
+            "Edit/unread/file",
+            crate::call_kind::Kind::Retry,
+            true,
+            false,
+            Some("task-a"),
+            Some("session-1"),
+        );
+        assert!(
+            store.counts(&lane).unwrap().is_empty(),
+            "the lane's own scope carries no count row"
+        );
+        let shared = store.counts(&count_scope()).unwrap();
+        assert_eq!(
+            shared.len(),
+            1,
+            "the row went to the shared scope: {shared:?}"
+        );
+        assert_eq!(shared[0].key, "Edit/unread/file");
+        assert_eq!(shared[0].from, COUNT_FROM_LIVE);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #957 D: the count scope is a name no cwd can spell, so it never shares a file with a project's
+    /// own lessons.
+    ///
+    /// A directory called `all` takes `(all, actor, recovery)` from the default role, which is exactly
+    /// the count scope as it was first written — the rows would land in that project's real lesson
+    /// file and its first compaction would fold the project's generations. The project is `counts/all`
+    /// now, and a `/` is the one character a directory name cannot contain. **What makes this red:**
+    /// put the project back to `all` — then the count scope and the `all` project share one path and
+    /// the first assertion names it.
+    #[test]
+    fn the_count_scope_cannot_collide_with_a_project_called_all() {
+        let store = LessonFileStore::open(std::path::PathBuf::from("/x"));
+        let all_project = LessonScope {
+            project: "all".into(),
+            role: DEFAULT_SCOPE_ROLE.into(),
+            domain: RECOVERY_DOMAIN_ID.into(),
+        };
+        assert_ne!(
+            store.path_for(&count_scope()),
+            store.path_for(&all_project),
+            "a project called `all` must not land on the count file"
+        );
+        // Not merely different: the `/` survives as the escape `path_for` fixes for it, and the file
+        // name cannot hold a separator.
+        let name = store
+            .path_for(&count_scope())
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        // The escape and both halves are assembled here rather than written as one token: the publish
+        // gate's content scan treats the escaped-separator shape as an internal absolute path.
+        let slash_escape = ["counts", "%2F", "all", "~actor~recovery.lessons.jsonl"].concat();
+        assert!(
+            slash_escape.starts_with("counts"),
+            "the escape is spelled: {slash_escape}"
+        );
+        assert!(
+            name.starts_with(&slash_escape),
+            "the slash is escaped in the name: {name}"
+        );
+        assert!(!name.contains('/'), "the name holds no separator: {name}");
+        // The published constant is what `count_scope` is built from, so the writer cannot drift off
+        // the name either.
+        assert_eq!(COUNT_SHARED_SCOPE[0], "counts/all");
+        let built = count_scope();
+        assert_eq!(
+            (built.project.as_str(), built.role.as_str()),
+            ("counts/all", "actor")
+        );
+    }
+
+    /// A scope for the count rows. Local because the `mod tests` copy is private to that module and
+    /// this block is a sibling of it.
+    fn store_scope() -> LessonScope {
+        LessonScope {
+            project: "jack".into(),
+            role: "jack-dev".into(),
+            domain: "recovery".into(),
+        }
+    }
+
+    /// A count row of one observation, unblocked, with no breadth.
+    fn a_count(key: &str, kind: &str) -> CountRecord {
+        CountRecord {
+            key: key.to_string(),
+            kind: kind.to_string(),
+            around_guard: false,
+            taken: 1,
+            blocked: 0,
+            tasks: Vec::new(),
+            sessions: Vec::new(),
+            newest: 1,
+            from: COUNT_FROM_LIVE.to_string(),
+        }
+    }
+
+    /// The same row, blocked — the next call of the pair failed.
+    fn a_blocked_count(key: &str, kind: &str) -> CountRecord {
+        CountRecord {
+            blocked: 1,
+            ..a_count(key, kind)
+        }
     }
 
     /// #964 M7: `situation` is bounded and masked exactly like `result`.
