@@ -910,6 +910,10 @@ pub mod watches_record;
 mod webfetch;
 mod websearch;
 mod websearch_browser;
+// #1019: the same idea for a call whose spelling decides NOTHING. Where the lexical classifier has
+// to say `Unknown`, the workspace is looked at before and after instead of guessed about, so two
+// independent proofs cannot stale each other over a call that changed nothing.
+pub mod workspace_scan;
 mod write;
 
 pub use ask_user_question::{Answer, AskUserQuestion, Asker, Choice, Interviewer, Question};

@@ -5541,6 +5541,13 @@ pub struct Agent {
     claims_run_start: Mutex<Option<std::time::SystemTime>>,
     /// #820: the run's working directory, which a relative write claim resolves against.
     claims_cwd: Mutex<Option<std::path::PathBuf>>,
+    /// #1019: an explicit tree to take the change picture over. `None` in production, where the
+    /// run's own directory decides; set by a test, whose process directory is a whole workspace and
+    /// would lose every picture to the time bound.
+    workspace_root: Option<std::path::PathBuf>,
+    /// #1019: the turn's memory of trees too large to picture, so a folder over the walk bound is
+    /// paid for ONCE per turn instead of once per call. Cleared with the other per-run latches.
+    scanner: jack_tools::workspace_scan::Scanner,
     /// #805: whether this run tags the figures in its final report — armed by
     /// [`Self::with_evidence_tag`]. `false` on every path that does not opt in, which is what keeps
     /// an unarmed run's accept return byte-identical.
@@ -6102,6 +6109,8 @@ impl Agent {
             claims_refused: Mutex::new(false),
             claims_run_start: Mutex::new(None),
             claims_cwd: Mutex::new(None),
+            workspace_root: None,
+            scanner: jack_tools::workspace_scan::Scanner::default(),
             evidence_tag: false,
             untrusted_origin: Mutex::new(None),
             done_reported: Mutex::new(crate::done_rows::DoneLedger::default()),
@@ -6319,6 +6328,15 @@ impl Agent {
     /// [`jack_dynmem::JudgeTransport`] answers one probability per check id and carries no free
     /// text, so a criterion's own wording plus the call id it cites cannot ride it (the finding
     /// that settled #600's design — see `crate::verify`'s module docs).
+    /// #1019: take the change picture over `root` instead of the run's own directory. For tests,
+    /// whose process directory is a whole workspace; production leaves it `None`.
+    #[must_use]
+    pub fn with_workspace_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.workspace_root = Some(root.into());
+        self
+    }
+
+    /// [`Self::with_criteria_deriver`]'s counterpart for the #600 evidence bar.
     #[must_use]
     pub fn with_criteria_deriver(
         mut self,
@@ -7802,6 +7820,9 @@ impl Agent {
         *self.claims_run_start.lock_ok() = Some(std::time::SystemTime::now());
         *self.claims_cwd.lock_ok() = std::env::current_dir().ok();
         *self.claims_refused.lock_ok() = false;
+        // #1019: the "too large to picture" memory is per RUN, not per session — a tree that was
+        // over the bound last turn may have been pruned since.
+        self.scanner.clear_over();
         let ran = self.run_with_impl(messages, observer, cancel).await;
         // #169 §3.5 / **E6**: one answer clears the silent streak. Done here, on the returned
         // transcript, so a single seam covers every way a turn can conclude well (a text answer, a
@@ -11012,6 +11033,23 @@ impl Agent {
                     // `call_started` above because that one exists only when the debug sink is
                     // installed, and the arm may not be a function of a log flag.
                     let stall_call_started = Instant::now();
+                    // #1019: a call the classifier cannot name is LOOKED at, not guessed about. The
+                    // workspace picture is taken here, before anything runs, and only for an
+                    // `Unknown` call whose work is the project's own code (see [`disk_root_for`]) —
+                    // a named write needs no picture, a named read is free, and a call that acts
+                    // elsewhere is answered by nothing on this disk.
+                    //
+                    // `None` when the disk cannot answer, and the fold below then keeps today's
+                    // "unknown means changed" for it.
+                    let disk = (call_effect(&name, &input) == CallEffect::Unknown)
+                        .then(|| {
+                            self.workspace_root
+                                .clone()
+                                .or_else(|| self.claims_cwd.lock_ok().clone())
+                        })
+                        .flatten()
+                        .and_then(|root| disk_root_for(&name, &input, &root))
+                        .and_then(|root| self.scanner.begin(&root));
                     // #441: a child past its progress bound must not keep working. A call emitted
                     // in the write-up round (the request offered no tools, so this should not
                     // happen) is answered here WITHOUT running, so every `tool_use` keeps its
@@ -11273,7 +11311,23 @@ impl Agent {
                     {
                         stall_round_had_long_call = true;
                     }
-                    let changed_state = call_changed_state(&name, &input);
+                    // #1019: `call_changed_state` folds `Unknown` into "changed", which is why two
+                    // independent proofs stale each other forever over a `python3 -c`. A call whose
+                    // spelling decided nothing is asked of the DISK instead: it is the picture taken
+                    // before the call, and it can only ever answer for a call nobody could name. A
+                    // call the classifier DID name keeps today's answer untouched, either way.
+                    let mut changed_state = call_changed_state(&name, &input);
+                    if let Some(guard) = disk {
+                        changed_state = self.scanner.finish(guard)
+                            == jack_tools::workspace_scan::Verdict::Changed;
+                    }
+                    // Point 3, second half: the call outlived its WAIT BUDGET and the still-running
+                    // shell was handed to the background, so it is not over and the picture's
+                    // "nothing moved yet" says nothing. `run_in_background` and a bare `&` are
+                    // refused a picture already; this is the one only the RESULT can show.
+                    if !changed_state && out.content.contains(HANDED_TO_BACKGROUND) {
+                        changed_state = true;
+                    }
                     // #956 (d): a REFUSAL class means the harness stopped the call before it ran —
                     // the read budget, a guard, a hook. Nobody asked the file for anything and it did
                     // not answer, so the failure is no error of the work and must not read as one.
@@ -20722,6 +20776,41 @@ impl Agent {
                     criteria.len()
                 ),
             );
+            // **#1020 point 9: a PROVED turn is still the operator's move when it asks one.**
+            // `waiting_on_user` was set only on the refusal returns below, so the question was
+            // handled solely as a side effect of a refusal: with every criterion proved the pass
+            // fell straight through to the judge and ended `ok`, taking neither the interactive
+            // wait nor the headless continuation. Whether a proof is missing is no part of the
+            // question — it is answered by the reply, and it is answered here.
+            //
+            // The decision is the same shape the refusal arms issue, `waiting_on_user` and nothing
+            // else: the caller below reads that one field into the interactive wait and into the
+            // headless continuation, so both ends keep the behaviour #918 measured without a
+            // second copy of it.
+            let asks = reply
+                .clone()
+                .or_else(|| Some(self.last_assistant_text(messages)))
+                .is_some_and(|reply| crate::verify::is_waiting_turn(&reply));
+            if asks {
+                let reason = "every derived criterion is proved, and the reply puts a question to \
+                              the operator";
+                emit(crate::verify::AXIS_VERIFICATION, "deferred", None, reason);
+                return Some(StopDecision {
+                    axis: crate::verify::AXIS_VERIFICATION,
+                    reason: reason.to_string(),
+                    score: None,
+                    decision: "confirmed",
+                    // Nothing is wrong with the evidence; a correction turn would fix nothing.
+                    evidence_refusal: false,
+                    judge_unreachable: false,
+                    cites_check: true,
+                    waiting: false,
+                    runs: Vec::new(),
+                    repeat: false,
+                    waiting_on_user: true,
+                    stopped: false,
+                });
+            }
         }
         // The regex end-state check runs only when the done-check did NOT answer — that is, when it
         // is off, or armed with no deriver, or the derivation failed open. With the done-check
@@ -22852,6 +22941,369 @@ fn call_changed_state(name: &str, input: &Value) -> bool {
     call_effect(name, input) != CallEffect::Read
 }
 
+/// The command word of one segment: wrappers, their own options and `VAR=value` skipped, and a
+/// `/usr/bin/ssh` reduced to its basename so the tables below match however it was spelled.
+///
+/// The WALK is shared with [`segment_effect`] deliberately. A second, simpler walk here is exactly
+/// how `timeout 900 ssh host make` came to be read as `900` — local, and answered by a disk that
+/// knows nothing about the host it wrote on.
+fn command_word(segment: &str) -> Option<String> {
+    let raw = command_word_raw(segment)?;
+    let name = raw.rsplit('/').next().unwrap_or(&raw);
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The same walk, but the word is kept AS SPELLED: `./scripts/build.sh` has to be recognised as a
+/// program in the pictured tree, and its basename alone does not say that.
+fn command_word_raw(segment: &str) -> Option<String> {
+    let mut words = segment.split_whitespace().peekable();
+    while let Some(word) = words.peek().copied() {
+        if SHELL_PREFIXES.contains(&word) {
+            words.next();
+            skip_prefix_arguments(word, &mut words);
+        } else if word.contains('=') && !word.starts_with('-') {
+            words.next();
+        } else {
+            break;
+        }
+    }
+    let word = words.next()?;
+    (!word.is_empty()).then(|| word.to_string())
+}
+
+/// Any segment that acts elsewhere, or hands its work to another shell.
+///
+/// `bash -c '…'` / `sh -c '…'` are opened and judged by the line INSIDE them: the outer word is an
+/// interpreter that says nothing, and the inner one is the real command.
+fn acts_elsewhere(command: &str) -> bool {
+    shell_segments(command)
+        .iter()
+        .any(|segment| acts_elsewhere_segment(segment))
+}
+
+fn acts_elsewhere_segment(segment: &str) -> bool {
+    let Some(word) = command_word(segment) else {
+        return false;
+    };
+    if SHELL_ELSEWHERE.contains(&word.as_str()) {
+        return true;
+    }
+    // The inner line of `bash -c '…'`.
+    inner_script(segment).is_some_and(|inner| acts_elsewhere(&inner))
+}
+
+/// The quoted body of a `bash -c '<line>'` / `sh -c '<line>'` segment.
+fn inner_script(segment: &str) -> Option<String> {
+    // The shell word is found by the shared walk, so `timeout 10 bash -c '…'` still opens.
+    let raw = command_word_raw(segment)?;
+    let name = raw.rsplit('/').next().unwrap_or(&raw);
+    if !matches!(name, "bash" | "sh" | "zsh" | "dash") {
+        return None;
+    }
+    let words: Vec<&str> = segment.split_whitespace().collect();
+    let flag = words.iter().position(|word| *word == "-c")?;
+    let body = words.get(flag + 1)?.trim_matches(|c| c == '\'' || c == '"');
+    (!body.is_empty()).then(|| body.to_string())
+}
+
+/// Whether the line NAMES a host, a URL, or one of the `elsewhere` words anywhere in it — the check
+/// a project script has to pass too, because the script may reach out from inside.
+///
+/// The command words are found by the SAME walk as everywhere else ([`acts_elsewhere`]): a second,
+/// simpler scan here is precisely how `timeout 900 ssh host make` came to be read as `900`. The
+/// literal scan beside it is the second bar, for a word used as an ARGUMENT (`python3 --host
+/// example-host push.py`) rather than as a command.
+fn contains_elsewhere_word(command: &str) -> bool {
+    if acts_elsewhere(command) || command.contains("://") {
+        return true;
+    }
+    command
+        .split(|c: char| {
+            c.is_whitespace() || c == '/' || c == '=' || c == '\'' || c == '"' || c == ':'
+        })
+        .map(str::trim)
+        .any(|word| REMOTE_HOSTS.contains(&word) || SHELL_ELSEWHERE.contains(&word))
+        // `user@host:` — the shape `scp`/`ssh`/a git remote take.
+        || command.split_whitespace().any(|word| word.contains('@'))
+}
+
+/// Hosts seen by name, which is how a script usually reaches out without an `elsewhere` program.
+///
+/// Only names that are really hosts: a fixture's made-up host name does not belong in the product,
+/// since it would answer for lines that never mention a host of their own. `user@host` and a URL
+/// need no entry — both are recognised by shape.
+const REMOTE_HOSTS: &[&str] = &["localhost", "127.0.0.1", "github.com", "registry.npmjs.org"];
+
+/// The words a `Bash` result carries when the call outlived its WAIT BUDGET and the still-running
+/// shell was handed to the background supervisor (`bash.rs`, the #916 handover). Shared as a
+/// substring rather than a type because that is what the result text is: nothing was signalled and
+/// nothing failed, so every other flag on the call reads "finished" — and the work is still going.
+const HANDED_TO_BACKGROUND: &str = "was moved to the background";
+
+/// The tree this call's work really touches, or `None` when the disk cannot answer for it.
+///
+/// #1019's rule, turned round: the disk is asked only for work that is the PROJECT'S OWN CODE. The
+/// `elsewhere` list can never be complete — terraform, aws, ansible, a deploy program nobody thought
+/// of — so an unknown word is not asked about. Exactly two shapes are: an INTERPRETER (it runs a
+/// script that lives here) and a program inside the pictured tree. Every other line keeps today's
+/// "changed", which is the safe direction.
+///
+/// A leading `cd /literal/path` MOVES the picture onto that tree: the fleet works like that all day,
+/// and a picture of the tree the run has left would answer "unchanged" about a tree nobody writes.
+/// A `cd` that cannot be resolved, or an absolute path (or `~`, or a climbing `..`) anywhere else in
+/// the line: "changed", as today.
+fn disk_root_for(name: &str, input: &Value, root: &std::path::Path) -> Option<std::path::PathBuf> {
+    if name != "Bash" {
+        return None;
+    }
+    let command = input.get("command").and_then(Value::as_str)?;
+    // Point 3: a call that is not over when it returns cannot be compared.
+    if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    // A trailing or inner `&` leaves part of the line running past the fold, and a line that names
+    // a host, a URL or an `elsewhere` program works on a disk this one cannot see.
+    if has_background_amp(command) || contains_elsewhere_word(command) {
+        return None;
+    }
+    let mut root = root.to_path_buf();
+    let mut worked = false;
+    for segment in shell_segments(command) {
+        let next = segment_disk_root(&segment, &root)?;
+        if command_word(&segment).is_some_and(|word| word == "cd") {
+            // Point 1: work under one tree, then a `cd` to ANOTHER tree, means two trees are in
+            // play and one picture cannot answer for both. `cd /a && python3 x.py && cd /b &&
+            // python3 y.py` pictures only /b. Deeper into the same picture, or back out of it,
+            // stays that picture and is still one answer.
+            if worked && !next.starts_with(&root) && !root.starts_with(&next) {
+                return None;
+            }
+            // Point 1, second half: once work has been done, the picture may GROW but must never
+            // SHRINK. A `cd sub` after `python3 a.py` would otherwise picture only `sub` and miss
+            // what a.py wrote beside it. Before any work the picture is still free to tighten; it
+            // costs nothing then, since nothing has been written above it yet.
+            if !(worked && next.starts_with(&root)) {
+                root = next;
+            }
+        } else {
+            worked = true;
+        }
+    }
+    // Point 2: a path written as LITERAL inside inline code — the per-word walk cannot see it,
+    // because the word begins with `open(` and not with `/`.
+    if literal_outside_picture(command, &root) {
+        return None;
+    }
+    Some(root)
+}
+
+/// Absolute paths written as literals anywhere in the line: inside inline code, after an `=`, in a
+/// list. The shape a path takes is a `/` or a `~/` that follows a quote, a bracket, `=`, `,` or a
+/// space and is followed by a name — so `python3 -c "open('/other/x','w')"` and
+/// `--out=/other/x` are both seen. `/dev/null` and `/dev/stdout` are null devices and harmless.
+fn literal_outside_picture(command: &str, root: &std::path::Path) -> bool {
+    let chars: Vec<char> = command.chars().collect();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch != '/' && *ch != '~' {
+            continue;
+        }
+        let Some(previous) = index.checked_sub(1).map(|i| chars[i]) else {
+            continue;
+        };
+        // `user@host:/path` and `scheme://` are a host's own path, judged by the host check.
+        if previous == ':' || (previous == '/' && *ch == '/') {
+            continue;
+        }
+        if !matches!(
+            previous,
+            '\'' | '"' | '(' | '[' | '=' | ',' | ' ' | '\t' | '.' | '~'
+        ) {
+            continue;
+        }
+        // Walk back to where the word begins, so `../up/x` is taken whole and `./x` can be told
+        // apart from an absolute `/x`.
+        let mut start = index;
+        while start > 0
+            && !matches!(
+                chars[start - 1],
+                '"' | '\'' | '(' | '[' | '=' | ',' | ' ' | '\t' | ';'
+            )
+        {
+            start -= 1;
+        }
+        let literal: String = chars[start..]
+            .iter()
+            .take_while(|c| !matches!(c, '\'' | '"' | ')' | ']' | '}' | ',' | ';' | ' ' | '\t'))
+            .collect();
+        // A path inside the picture, spelled relative: `./scripts/build.sh` and `scripts/x.py`.
+        if literal.starts_with("./")
+            || !literal.starts_with("..") && !literal.starts_with('/') && !literal.starts_with('~')
+        {
+            continue;
+        }
+        if literal.is_empty() || literal == "~" {
+            continue;
+        }
+        if literal.starts_with("/dev/null") || literal.starts_with("/dev/stdout") {
+            continue;
+        }
+        if literal.contains("..") || leaves_picture(&literal, root) {
+            return true;
+        }
+    }
+    false
+}
+
+/// A bare `&` that backgrounds part of the line. `&&` and `>&` are not it.
+fn has_background_amp(command: &str) -> bool {
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote: Option<char> = None;
+    for (index, ch) in chars.iter().enumerate() {
+        match quote {
+            Some(open) if *ch == open => quote = None,
+            Some(_) => {}
+            None if *ch == '\'' || *ch == '"' => quote = Some(*ch),
+            None if *ch == '&' => {
+                let next = chars.get(index + 1);
+                let previous = index.checked_sub(1).and_then(|i| chars.get(i));
+                // Both halves of a `&&` see an `&` beside them, so neither is a background.
+                if next != Some(&'&') && previous != Some(&'&') && previous != Some(&'>') {
+                    return true;
+                }
+            }
+            None => {}
+        }
+    }
+    false
+}
+
+/// One segment, judged against the pictured tree. `None` means "changed".
+fn segment_disk_root(segment: &str, root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let words: Vec<&str> = segment
+        .split_whitespace()
+        .map(|word| word.trim_matches(|c| c == '\'' || c == '"'))
+        .collect();
+    let word = command_word_raw(segment)?;
+    let name = word.rsplit('/').next().unwrap_or(&word).to_string();
+    if name == "cd" {
+        return cd_target(&words, root);
+    }
+    // Every word is measured against the picture, the command word included: `python3
+    // /other/tree/fix.py` writes a tree nobody looks at. Point 3: a value after `=` is judged
+    // too — `OUT=/other/x python3 a.py` and `--out=/other/x` write over there as surely as a bare
+    // path does, and both used to be skipped for carrying an `=`.
+    for word in &words {
+        if word.is_empty() || word.starts_with('-') && !word.contains('=') {
+            continue;
+        }
+        let value = word.split_once('=').map_or(*word, |(_, value)| value);
+        if value.is_empty() {
+            continue;
+        }
+        if leaves_picture(value, root) {
+            return None;
+        }
+    }
+    // A named reader or writer works the tree the picture is already over.
+    if SHELL_READERS.contains(&name.as_str()) || SHELL_WRITERS.contains(&name.as_str()) {
+        return Some(root.to_path_buf());
+    }
+    if SHELL_INTERPRETERS.contains(&name.as_str()) {
+        return project_script(&words).then(|| root.to_path_buf());
+    }
+    // A program that lives in the pictured tree (`./x`, `scripts/x`).
+    (word.starts_with("./") || root.join(&word).is_file()).then(|| root.to_path_buf())
+}
+
+/// Where a `cd` moves the picture to: a literal directory, resolved against the tree so far.
+fn cd_target(words: &[&str], root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let target = words
+        .iter()
+        .skip(1)
+        .find(|word| !word.starts_with('-') && !word.is_empty())?;
+    // A variable or a command substitution needs the shell to resolve it.
+    if target.starts_with('~') || target.contains('$') || target.contains('`') {
+        return None;
+    }
+    let moved = if std::path::Path::new(target).is_absolute() {
+        std::path::PathBuf::from(target)
+    } else {
+        root.join(target)
+    };
+    let moved = normalise(&moved);
+    moved.is_dir().then_some(moved)
+}
+
+/// A lexical `.`/`..` fold, so `cd ..` out of the picture and back compares equal to the tree it
+/// names instead of carrying a literal `..` that never matches `starts_with`.
+fn normalise(path: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Does the script an interpreter was given look like it keeps its work local?
+///
+/// Its FILE NAME is the only thing readable: `deploy.py`, `push.sh`, `sync.rb` name work that
+/// usually lands somewhere else, so those stay "changed" — this is the known limit, written down in
+/// the provenance rather than pretended away.
+fn project_script(words: &[&str]) -> bool {
+    const OUTWARD: [&str; 9] = [
+        "deploy", "migrate", "push", "publish", "upload", "sync", "release", "remote", "ssh",
+    ];
+    let Some(script) = words
+        .iter()
+        .skip(1)
+        .find(|word| !word.starts_with('-') && !word.is_empty())
+    else {
+        // `python3 -c '…'` and `python3 -`: unknown, but local.
+        return true;
+    };
+    let name = script.rsplit('/').next().unwrap_or(script);
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_lowercase();
+    !OUTWARD.iter().any(|word| stem.contains(word))
+        && !REMOTE_HOSTS.iter().any(|host| name.contains(host))
+        && !name.contains('@')
+        && !name.contains("://")
+}
+
+/// A word that leaves the pictured tree: home, a variable, a climbing `..`, or an absolute path the
+/// picture does not contain.
+fn leaves_picture(word: &str, root: &std::path::Path) -> bool {
+    if word.starts_with('~') || word.starts_with('$') || word.starts_with('`') {
+        return true;
+    }
+    // A null device is outside every tree and nothing is written there.
+    if word.starts_with("/dev/null") || word.starts_with("/dev/stdout") {
+        return false;
+    }
+    if word.starts_with('/') {
+        return !(std::path::Path::new(word).starts_with(root) && !word.contains(".."));
+    }
+    let mut depth = 0i32;
+    for part in word.split('/') {
+        match part {
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+            }
+            "." | "" => {}
+            _ => depth += 1,
+        }
+    }
+    false
+}
+
 /// [`call_changed_state`] without the fold: the same classification, keeping `Unknown` distinct.
 ///
 /// #600 reads `>= Change` (an undecidable call may have invalidated a citation, so treat it as a
@@ -23119,6 +23571,49 @@ const SHELL_WRITERS: &[&str] = &[
 const SHELL_INTERPRETERS: &[&str] = &[
     "python", "python3", "pypy", "bash", "sh", "zsh", "fish", "node", "deno", "bun", "ruby",
     "perl", "lua", "php", "Rscript", "julia", "java", "dotnet",
+];
+
+/// Commands whose work happens somewhere this disk cannot see: another host, a registry, a database,
+/// a daemon, a container. Their local footprint says nothing about what they did, so #1019's disk
+/// look must not answer for them — they stay "changed" the way everything did before it existed.
+///
+/// This is the issue's own second half: "Commands that act elsewhere (remote shells, network writes,
+/// package managers, databases, containers) stay 'changed': the disk says nothing about them." A
+/// `ssh host 'make'` writes a tree over there, so a picture of THIS tree is not evidence of nothing.
+const SHELL_ELSEWHERE: &[&str] = &[
+    "ssh",
+    "scp",
+    "sftp",
+    "rsync",
+    "curl",
+    "wget",
+    "nc",
+    "telnet",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "psql",
+    "mysql",
+    "sqlite3",
+    "redis-cli",
+    "mongo",
+    "migrate",
+    "apt",
+    "apt-get",
+    "dnf",
+    "yum",
+    "apk",
+    "brew",
+    "pacman",
+    "pip",
+    "pip3",
+    "systemctl",
+    "service",
+    "make",
+    "cmake",
+    "ninja",
+    "gh",
 ];
 
 /// `cargo` sub-commands that only compile/check, and so do not change the task's state. `cargo
@@ -55508,6 +56003,336 @@ mod tests {
                 "a read-only command was classified as a write: {command:?}"
             );
         }
+    }
+
+    // --- #1019: the elsewhere gate ------------------------------------------------------------
+    //
+    // The disk look must not answer for a call whose work happens where this disk cannot see. A
+    // picture of THIS tree taken around `ssh host 'make'` says "unchanged" while a tree over there
+    // was rewritten — a wrong "unchanged", the one direction the feature may not get wrong.
+
+    #[test]
+    fn a_remote_or_off_disk_call_acts_elsewhere() {
+        let elsewhere: &[&str] = &[
+            "ssh host 'cargo test'",
+            "ssh -o BatchMode=yes build-host bash -s",
+            "scp file host:/tmp/",
+            "rsync -a src/ host:/dst/",
+            "curl -X POST localhost:8080/deploy",
+            "docker run --rm img make",
+            "kubectl apply -f k8s.yaml",
+            "psql -c 'update t set x=1'",
+            "pip install -e .",
+            "apt-get install -y jq",
+            // Wrapper and assignment prefixes do not hide the real command word.
+            "sudo ssh host 'make'",
+            "FOO=1 ssh host 'make'",
+            // Found behind a local segment: the `ssh` is what makes the line remote.
+            "cd src && ssh host 'make'",
+        ];
+        for &command in elsewhere {
+            assert!(
+                acts_elsewhere(command),
+                "a call that acts off this disk was not seen as one: {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_local_call_does_not_act_elsewhere() {
+        let local: &[&str] = &[
+            "python3 -c 'print(1)'",
+            "bash -c 'echo hi > out.txt'",
+            "cargo test -p jack-core",
+            "grep -rn x src/",
+            "sed -i 's/a/b/' f.txt",
+            // A word that merely CONTAINS an elsewhere name is not one.
+            "ls ssh-keys/",
+            "",
+        ];
+        for &command in local {
+            assert!(
+                !acts_elsewhere(command),
+                "a local command was taken for a remote one: {command:?}"
+            );
+        }
+    }
+
+    /// Point 1's row: the command word is found by the shared walk, never by taking the first word.
+    /// `timeout 900 ssh host make` used to be read as `900`, so it passed as local and a picture of
+    /// this tree answered "unchanged" about a tree that had just been rewritten over there.
+    #[test]
+    fn a_wrapper_does_not_hide_the_command_word() {
+        for command in [
+            "timeout 900 ssh host make",
+            "timeout 900 /usr/bin/ssh host make",
+            "nice -n 5 ssh host make",
+            "env FOO=1 ssh host make",
+            "timeout 30 docker run img make",
+            // The inner line of a shell, which is the real command.
+            "timeout 10 bash -c 'ssh host make'",
+            "sh -c '/usr/bin/rsync -a src/ host:/dst/'",
+        ] {
+            assert!(
+                acts_elsewhere(command),
+                "the command word was hidden by a wrapper: {command:?}"
+            );
+        }
+    }
+
+    /// Two throwaway trees, returned as `(project, other)`. `project` is what a call is answered
+    /// against; `other` is a tree nobody would be looking at. `tempfile` is not a dependency here.
+    fn two_trees() -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let unique = format!(
+            "jackdr-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        );
+        let base = std::env::temp_dir().join(unique);
+        let project = base.join("project");
+        let other = base.join("other");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(project.join("fix.py"), "print(1)").unwrap();
+        std::fs::write(project.join("deploy.py"), "print(2)").unwrap();
+        std::fs::create_dir(project.join("scripts")).unwrap();
+        std::fs::create_dir(project.join("scripts").join("inner")).unwrap();
+        std::fs::write(project.join("scripts/build.sh"), "true").unwrap();
+        std::fs::write(other.join("fix.py"), "print(3)").unwrap();
+        (project, other)
+    }
+
+    fn ask(command: &str, root: &std::path::Path) -> Option<std::path::PathBuf> {
+        disk_root_for("Bash", &serde_json::json!({ "command": command }), root)
+    }
+
+    /// Point 2: the picture follows a leading `cd`, because the work does. The fleet works like this
+    /// all day, and a picture of the tree the run has LEFT would answer "unchanged" about the tree it
+    /// is writing.
+    #[test]
+    fn a_leading_cd_moves_the_picture_to_that_tree() {
+        let (project, other) = two_trees();
+        let line = format!("cd {} && python3 fix.py", other.display());
+        assert_eq!(ask(&line, &project), Some(other.clone()));
+        // And back: a `cd` to a subdirectory of the picture stays inside it.
+        assert_eq!(
+            ask("cd scripts && ./build.sh", &project),
+            Some(project.join("scripts"))
+        );
+    }
+
+    /// Point 2: work that lands OUTSIDE the pictured tree is "changed", since nothing here watches
+    /// it. An absolute path is one way.
+    #[test]
+    fn an_absolute_path_outside_the_picture_is_a_change() {
+        let (project, other) = two_trees();
+        let line = format!("python3 {}/fix.py", other.display());
+        assert_eq!(ask(&line, &project), None);
+    }
+
+    /// A `cd` the shell has to resolve, and a climb out of the tree, are both "changed".
+    #[test]
+    fn a_cd_that_cannot_be_resolved_is_a_change() {
+        let (project, _other) = two_trees();
+        for line in [
+            "cd $HOME && python3 fix.py",
+            "cd ~/tree && python3 fix.py",
+            "cd ../elsewhere && python3 fix.py",
+        ] {
+            assert_eq!(
+                ask(line, &project),
+                None,
+                "unresolved or climbing: {line:?}"
+            );
+        }
+    }
+
+    /// Point 3: a call that is NOT OVER when it returns cannot be compared — the work may land after
+    /// the picture was taken, so "nothing moved yet" would be a wrong "unchanged".
+    #[test]
+    fn a_call_that_is_still_running_is_a_change() {
+        let (project, _other) = two_trees();
+        let background = serde_json::json!({
+            "command": "python3 fix.py",
+            "run_in_background": true,
+        });
+        assert_eq!(
+            disk_root_for("Bash", &background, &project),
+            None,
+            "run_in_background returns before the work is done"
+        );
+        for line in [
+            "python3 fix.py &",
+            "python3 fix.py&",
+            "python3 fix.py & python3 deploy.py",
+        ] {
+            assert_eq!(
+                ask(line, &project),
+                None,
+                "a bare & leaves work running: {line:?}"
+            );
+        }
+        // `&&` is a sequence, not a background: it still finishes before the call returns.
+        assert_eq!(
+            ask("python3 fix.py && true", &project),
+            Some(project.clone())
+        );
+    }
+
+    /// Point 1: work that has already happened under one tree, then a `cd` to a DIFFERENT tree. Two
+    /// trees are in play and one picture cannot answer for both, so it is "changed". Deeper into the
+    /// same picture, or back out of it, is still one tree and still an answer.
+    #[test]
+    fn a_later_cd_to_another_tree_is_a_change() {
+        let (project, other) = two_trees();
+        let there = other.display();
+        let here = project.display();
+        // Work, then a `cd` to a DIFFERENT tree: two trees in play, one picture cannot answer.
+        let line = format!("cd {there} && python3 x.py && cd {here} && python3 y.py");
+        assert_eq!(ask(&line, &project), None, "{line:?}");
+        // A `cd` that stays under the picture is still one answer — and since a.py has already
+        // worked, the picture stays at the tree it was over and does not follow into `inner`.
+        assert_eq!(
+            ask(
+                "cd scripts && python3 a.py && cd inner && python3 b.py",
+                &project
+            ),
+            Some(project.join("scripts"))
+        );
+        // And back up, still inside the same picture.
+        let up = "cd scripts && python3 a.py && cd .. && python3 b.py";
+        assert_eq!(ask(up, &project), Some(project.clone()));
+    }
+
+    /// Point 1, second half: once work has happened the picture may grow but must never shrink.
+    /// `python3 a.py && cd sub && python3 b.py` pictured only `sub`, so whatever a.py wrote beside
+    /// it was outside the comparison and a real change could come back "unchanged".
+    #[test]
+    fn the_picture_never_shrinks_after_work() {
+        let (project, _other) = two_trees();
+        // Work first, then deeper: the outer tree stays the picture.
+        let shrink = "python3 a.py && cd scripts && python3 b.py";
+        assert_eq!(ask(shrink, &project), Some(project.clone()), "{shrink:?}");
+        // The deeper tree is kept too, so its own contents are still compared.
+        let folded = "cd scripts && python3 b.py";
+        assert_eq!(
+            ask(folded, &project),
+            Some(project.join("scripts")),
+            "before any work the picture is still free to tighten"
+        );
+    }
+
+    /// Point 2: a path written as a LITERAL inside inline code cannot be seen by the per-word walk,
+    /// because the word begins with `open(` and not with `/`. It leaves the picture all the same.
+    #[test]
+    fn a_literal_path_inside_inline_code_is_a_change() {
+        let (project, other) = two_trees();
+        let elsewhere = other.display();
+        for line in [
+            format!("python3 -c \"open('{elsewhere}/x','w').write('1')\""),
+            format!("python3 -c 'import shutil; shutil.copy(1, \"{elsewhere}/y\")'"),
+            // A `..` climb inside quotes, and a `~/`.
+            "python3 -c \"open('../up/x','w')\"".to_string(),
+            "python3 -c \"open('~/x','w')\"".to_string(),
+        ] {
+            assert_eq!(ask(&line, &project), None, "a literal outside: {line:?}");
+        }
+        // Inside the picture, and the null devices, are not changes.
+        for line in [
+            "python3 -c \"open('out.txt','w').write('1')\"".to_string(),
+            "python3 -c 'print(1)' > /dev/null".to_string(),
+            "python3 -c 'print(1)' > /dev/stdout 2>/dev/null".to_string(),
+        ] {
+            let got = ask(&line, &project);
+            assert_eq!(got, Some(project.clone()), "still the picture: {line:?}");
+        }
+    }
+
+    /// Point 3: a value after `=` is judged like any other word — an assignment or an option writes
+    /// over there as surely as a bare path does, and both used to be skipped for carrying the `=`.
+    #[test]
+    fn a_path_after_an_equals_sign_is_judged() {
+        let (project, other) = two_trees();
+        let elsewhere = other.display();
+        for line in [
+            format!("OUT={elsewhere}/x python3 a.py"),
+            format!("python3 --out={elsewhere}/x a.py"),
+            format!("cd {elsewhere} && OUT=./x python3 a.py"),
+        ] {
+            let got = ask(&line, &project);
+            // The first two are outside; the third runs in the other tree, so the picture moved.
+            if line.contains("cd ") {
+                assert_eq!(got, Some(other.clone()), "moved with the cd: {line:?}");
+            } else {
+                assert_eq!(got, None, "a value outside: {line:?}");
+            }
+        }
+        // A value INSIDE the picture, and an `=` that carries no path, stay the picture.
+        assert_eq!(
+            ask("OUT=out.txt python3 a.py", &project),
+            Some(project.clone())
+        );
+        assert_eq!(
+            ask("python3 --jobs=4 a.py", &project),
+            Some(project.clone())
+        );
+    }
+
+    /// Point 4's rule, turned round: the `elsewhere` list can never be complete (terraform, aws,
+    /// ansible, a deploy program nobody thought of), so the disk is asked only where the work is the
+    /// project's own code. Every other unknown word keeps today's "changed" — the safe direction.
+    #[test]
+    fn only_project_work_is_asked_of_the_disk() {
+        let (project, _other) = two_trees();
+        // Asked: an interpreter running a script here, and a program inside the tree.
+        for line in [
+            "python3 fix.py",
+            "python3 -c 'print(1)'",
+            "node build.js",
+            "bash scripts/build.sh",
+            "./scripts/build.sh",
+            "scripts/build.sh",
+        ] {
+            assert_eq!(
+                ask(line, &project),
+                Some(project.clone()),
+                "own code: {line:?}"
+            );
+        }
+        // Not asked: a tool whose work this disk cannot see. `terraform` shows the point — it is
+        // nowhere in SHELL_ELSEWHERE and still must not be answered by this tree.
+        for line in [
+            "terraform apply",
+            "aws s3 cp out.txt s3://bucket/",
+            "ansible-playbook site.yml",
+            "make all",
+            "git lfs push origin main",
+        ] {
+            assert_eq!(
+                ask(line, &project),
+                None,
+                "not the project's own code: {line:?}"
+            );
+        }
+    }
+
+    /// Point 5: a project script can itself reach out, and that cannot be seen. The line or the
+    /// script's FILE NAME is the only signal, so a naming one keeps "changed".
+    #[test]
+    fn a_script_that_names_outward_work_is_a_change() {
+        let (project, _other) = two_trees();
+        for line in [
+            "python3 deploy.py",
+            "python3 push.py",
+            "python3 --host user@host fix.py",
+            "python3 https://example.test/x.py",
+        ] {
+            assert_eq!(ask(line, &project), None, "an outward script: {line:?}");
+        }
+        // The same interpreter, a plainly local script: still asked.
+        assert_eq!(ask("python3 fix.py", &project), Some(project.clone()));
     }
 
     #[test]
