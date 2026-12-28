@@ -2510,6 +2510,7 @@ fn spawn_background(
     // #385: no secret-bearing variable is inherited by the child. Applied after the env helpers
     // above so nothing they set can be mistaken for an inherited credential.
     crate::child_env::apply_child_env_scrub(&mut spawn);
+    crate::child_oom::apply_oom_adj(&mut spawn);
     // #745: its own SESSION — which subsumes the own-process-group this used to do (#431/#396):
     // `setsid` leaves the shell as leader of a fresh group whose id is its pid, so the job is still
     // addressable by group when it ends, AND the shell no longer holds the TUI's controlling
@@ -2934,6 +2935,7 @@ fn run(
     // #385: no secret-bearing variable is inherited by the child. Applied after the env helpers
     // above so nothing they set can be mistaken for an inherited credential.
     crate::child_env::apply_child_env_scrub(&mut spawn);
+    crate::child_oom::apply_oom_adj(&mut spawn);
     // #745: its own SESSION, which subsumes the own-process-group this used to be (#396). A
     // timeout or an exit still kills the descendants, because `setsid` leaves the shell as leader
     // of a fresh group whose id is its pid — and unlike a bare `process_group(0)` it also detaches
@@ -2956,6 +2958,12 @@ fn run(
     };
     // #689: the gate is taken BEFORE the fork and held through the insert, so the exit path can
     // never snapshot the table in the window where this shell exists but is not yet registered.
+    // #1042: the cgroup's oom_kill count BEFORE the fork, so a death by `SIGKILL` is reported as
+    // what it was — the memory limit, not a signal name on its own. Read here and not after the
+    // wait: a count read afterwards cannot tell "this command" from "an hour ago". `None` on a host
+    // without cgroup v2, which simply leaves the plain signal sentence in place.
+    #[cfg(unix)]
+    let oom_before = crate::child_oom::oom_kills();
     // #689: the gate is taken BEFORE the fork and released the instant the group is registered, so
     // the exit path can never snapshot the table in the window where this shell exists but is not
     // yet in it. Released here, NOT at the end of the call — the shell itself runs for as long as
@@ -3704,8 +3712,25 @@ fn run(
     #[cfg(unix)]
     if let Some(signal) = status.and_then(|s| s.signal()) {
         let merged = format!("{stdout}{stderr}");
-        let mut sentence =
-            killed_sentence(&signal_label(signal), started.elapsed(), signal, command);
+        // #1042: a `SIGKILL` whose cgroup counted a NEW oom_kill during this command is not a
+        // mystery — the kernel took the command because the memory limit was reached. Said first,
+        // before the signal's own cheap hints, because "Killed" alone sends the model looking for a
+        // stray `killall` when the answer is that its own command ate the memory.
+        let taken_by_limit = taken_by_memory_limit(
+            Some(signal),
+            status.and_then(|s| s.code()),
+            oom_before,
+            crate::child_oom::oom_kills(),
+        );
+        let mut sentence = if taken_by_limit {
+            format!(
+                "Bash: command ended after {} — {}",
+                elapsed_label(started.elapsed()),
+                crate::child_oom::BY_MEMORY_LIMIT
+            )
+        } else {
+            killed_sentence(&signal_label(signal), started.elapsed(), signal, command)
+        };
         if recent.record_death(command, merged.is_empty()) {
             sentence.push('\n');
             sentence.push_str(DIAGNOSE_NUDGE);
@@ -3767,14 +3792,35 @@ fn run(
                 return Outcome::error(with_cut(rendered));
             }
         }
+        // #1042 point 1: the case that started the issue is a command in a PIPELINE — the kernel
+        // killed `tail`, the shell lived and merely EXITED 137, so there is no signal to carry the
+        // sentence. It goes directly behind the first line, which the classifier and other readers
+        // take on its `Exit code ` prefix, so nothing that reads that line is disturbed.
+        //
+        // The signal is read again here: the block above bound it only inside its own `if let`, and
+        // this branch is the no-signal one. `taken_by_memory_limit` is unix-only, so is this.
+        #[cfg(unix)]
+        let limit_note = taken_by_memory_limit(
+            status.and_then(|s| s.signal()),
+            Some(code),
+            oom_before,
+            crate::child_oom::oom_kills(),
+        )
+        .then_some(crate::child_oom::BY_MEMORY_LIMIT);
+        #[cfg(not(unix))]
+        let limit_note: Option<&str> = None;
+        let lead = match limit_note {
+            Some(note) => format!("Exit code {code}\n{note}"),
+            None => format!("Exit code {code}"),
+        };
         if merged.is_empty() {
             Outcome::error(with_cut(match &sandbox_note {
-                Some(note) => format!("Exit code {code}\n{note}"),
-                None => format!("Exit code {code}"),
+                Some(note) => format!("{lead}\n{note}"),
+                None => lead,
             }))
         } else {
             Outcome::error(with_cut(format!(
-                "Exit code {code}\n\n--- command output (stdout+stderr) ---\n{content}"
+                "{lead}\n\n--- command output (stdout+stderr) ---\n{content}"
             )))
         }
     }
@@ -3909,6 +3955,28 @@ fn death_hint(signal: i32, command: &str) -> Option<&'static str> {
         )
     })
 }
+
+/// #1042: whether this death was the memory limit's, not a name's.
+///
+/// Two shapes are the kernel's kill evidence, and either one alone is enough: the child itself died
+/// of `SIGKILL`, or — the case that started the issue, a command in a PIPELINE — the shell survived
+/// its killed member and merely EXITED 137 (`128 + SIGKILL`). Only when the scope's `oom_kill`
+/// counter moved across the command: a count read before the spawn against one read at the death.
+/// Absent counters (no cgroup v2, no memory controller) leave the plain sentence alone.
+#[cfg(unix)]
+fn taken_by_memory_limit(
+    signal: Option<i32>,
+    code: Option<i32>,
+    before: Option<u64>,
+    after: Option<u64>,
+) -> bool {
+    let killed = signal == Some(libc::SIGKILL) || code == Some(SIGKILL_EXIT);
+    killed && matches!((before, after), (Some(before), Some(after)) if after > before)
+}
+
+/// #1042: the exit status a shell leaves when its member died of `SIGKILL` (`128 + 9`).
+#[cfg(unix)]
+const SIGKILL_EXIT: i32 = 128 + 9;
 
 /// #775: the whole death sentence, without the captured output.
 #[cfg(unix)]
@@ -8229,6 +8297,69 @@ mod tests {
             "Bash: command killed by SIGTERM (signal 15) after 0.3s"
         );
         assert!(!bare.contains("Hint"), "an unhelpful hint was emitted");
+    }
+
+    /// #1042: the kernel's kill evidence across a NEW `oom_kill` — as a signal, or as a shell's
+    /// exit 137 — and nothing else.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_kernel_kill_across_a_new_oom_kill_is_the_memory_limit() {
+        assert!(taken_by_memory_limit(
+            Some(libc::SIGKILL),
+            None,
+            Some(3),
+            Some(4)
+        ));
+        // The case that started the issue: the shell LIVES through a killed pipeline member and
+        // exits 137. No signal is there, and it still must be named.
+        assert!(taken_by_memory_limit(None, Some(137), Some(3), Some(4)));
+        // A `SIGKILL` or an exit 137 with the counter standing still was somebody's `kill`.
+        assert!(!taken_by_memory_limit(
+            Some(libc::SIGKILL),
+            None,
+            Some(3),
+            Some(3)
+        ));
+        assert!(!taken_by_memory_limit(None, Some(137), Some(3), Some(3)));
+        // A count that went DOWN (a fresh cgroup) is not evidence of a new kill.
+        assert!(!taken_by_memory_limit(
+            Some(libc::SIGKILL),
+            None,
+            Some(4),
+            Some(1)
+        ));
+        assert!(!taken_by_memory_limit(None, Some(137), Some(4), Some(1)));
+        // Every other signal and every other code is never an OOM kill, however the counter moved.
+        assert!(!taken_by_memory_limit(
+            Some(libc::SIGTERM),
+            None,
+            Some(3),
+            Some(9)
+        ));
+        assert!(!taken_by_memory_limit(None, Some(139), Some(3), Some(9)));
+        // 137 is a shell's report of the signal, not the signal itself: the pair must not be
+        // satisfied by a plain code 9, which is a process's own `exit 9`.
+        assert!(!taken_by_memory_limit(None, Some(9), Some(3), Some(9)));
+        // No cgroup: it must answer, not fail, and say no.
+        assert!(!taken_by_memory_limit(
+            Some(libc::SIGKILL),
+            None,
+            None,
+            None
+        ));
+        assert!(!taken_by_memory_limit(
+            Some(libc::SIGKILL),
+            None,
+            Some(3),
+            None
+        ));
+        assert!(!taken_by_memory_limit(
+            Some(libc::SIGKILL),
+            None,
+            None,
+            Some(4)
+        ));
+        assert!(!taken_by_memory_limit(None, Some(137), Some(3), None));
     }
 
     /// #775: the nudge is owed on the SECOND identical opaque death — once, not on every one after.

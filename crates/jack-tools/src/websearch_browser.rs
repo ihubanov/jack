@@ -405,6 +405,7 @@ impl Owned {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         crate::child_env::apply_child_env_scrub(&mut command);
+        crate::child_oom::apply_oom_adj(&mut command);
         // Before the spawn, so a file a dead browser left cannot be mistaken for this launch's
         // (#833 M4). Held under the launch lock, so it is only ever our own leftover — except that
         // the lock does not fence the operator's Squire, whose browser can win the profile inside

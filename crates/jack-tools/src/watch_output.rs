@@ -2425,6 +2425,7 @@ fn start_command(watch: &Watch, source: &WatchSource, spec: &SpawnSpec) -> Resul
     crate::bash::apply_shim_path(&mut command_builder, spec.ctx.shim_path.as_deref());
     // #385: a watched command is a tool child too, so no secret-bearing variable is inherited.
     crate::child_env::apply_child_env_scrub(&mut command_builder);
+    crate::child_oom::apply_oom_adj(&mut command_builder);
     if spec.confined {
         let sandbox = crate::bash::sandbox_spec(&spec.ctx);
         crate::bash::apply_confinement(&mut command_builder, &sandbox)?;

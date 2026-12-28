@@ -786,6 +786,10 @@ mod bash;
 // #385: the child-environment secret scrub. One module, one matcher, shared by every spawn site
 // that starts a tool or MCP child, so no site can keep a different idea of what a credential is.
 pub mod child_env;
+// #1042: a child is demoted in the OOM ranking, so a command's own memory takes the command and not
+// Jack. Same call sites as the scrub above, for the same reason: one helper, no site with its own
+// idea of it.
+pub mod child_oom;
 // #577: a worker's result as a typed value. Registered on the CHILD path only (see
 // `jack_cli::subagents::ChildFactory`), never in `default_set` — the advertised name set is pinned
 // against a capture that has no `Brief`.
