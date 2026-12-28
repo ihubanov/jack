@@ -874,6 +874,8 @@ impl ToolRunner for ChildMessageRunner {
             bound_note: None,
             is_error: false,
             terminal: false,
+            // Right as a constant: this is a peer's relay MESSAGE, not a job run — it carries the
+            // sender's id, which no `ctrl+k` ever ends, and there is nothing to ask the mark for.
             stopped_by_key: false,
             brief: None,
         });

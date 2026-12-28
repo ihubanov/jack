@@ -1035,7 +1035,11 @@ impl MonitorRelay {
             // closes the watch. Folding a window as `completed` told the lead the job was over
             // while the script was still printing.
             terminal,
-            stopped_by_key: false,
+            // #999: the SAME job id can be reported here and by the shell's own completion
+            // (`shell_jobs::finished`). A hardcoded `false` let whichever path landed second say the
+            // key had not ended the run, so the report un-defered its batch and opened a turn.
+            // Every path that reports a job id asks the mark.
+            stopped_by_key: jack_graph::workers::stopped_run_held(&event.id),
             brief: None,
         });
         // #552: `deposit=` — the stretch between "the report is queued" and "the driver is told"

@@ -29846,6 +29846,17 @@ fn stop_seam_lines(home: &std::path::Path) -> String {
                 // a dispatcher is wired. Without this the log cannot say which of the two spawn
                 // arms ran, and a missing lifecycle line reads as "never dispatched" either way.
                 || line.contains("gate970-probe:")
+                // The MONITOR-path names below are live only for a row whose watch is the Monitor
+                // tool. THIS row's watch is a background BASH job (`run_in_background: true`, and
+                // the key kills a "shell process group"), so `tool=Monitor window=`/`exit=` and
+                // `jack-monitor deposit=`/`fold=` read 0 here however healthy the relay is, and its
+                // stop seam is `89-note-stopped`/`89-defer`/`relay-91 guard:` instead. Kept because
+                // a sibling row of the same seam may watch through the Monitor tool.
+                || line.contains("tool=Monitor window=")
+                || line.contains("tool=Monitor exit=")
+                || line.contains("jack-monitor deposit=")
+                || line.contains("jack-monitor fold=")
+                || line.contains("89-note-stopped")
         })
         .collect();
     if kept.is_empty() {
@@ -32732,6 +32743,252 @@ fn gate970_an_empty_todo_write_does_not_release_the_held_ids() {
         stop_seam_lines(&home)
     );
     witness("an empty TodoWrite does not release the held ids");
+    sess.quit();
+}
+
+/// #999: after `ctrl+k`, the LAST report of a stopped watch comes one request too early.
+///
+/// A watch's window and its exit are one report of one id, and the id is held past the press. The
+/// row presses while the watch is live, then sends an ordinary message, and requires the message's
+/// own turn to carry BOTH the watch's last printed window (`W942OUT`) and a trace of its exit — the
+/// held report must not be spent on the first and drop the second.
+///
+/// The watch is armed by the LEAD and not by a subtask: a spawned child's `Bash` has no background
+/// dispatcher wired (`subagents.rs`, the child factory's `PermittedRunner`), so a subtask's
+/// `run_in_background` is refused and the row would measure nothing.
+///
+/// The ordering is the whole of the row, and it is not the obvious one. After its plan turn the
+/// lead PARKS on the subtask and makes no further request until the subtask reports, so a watch in
+/// the press's keyed slot would only start after the press — that is gate975, not this row. The
+/// subtask's own call is therefore short: its completion resumes the lead, the lead asks again and
+/// is served the watch, and only then parks in its own held sleep. So at the press the lead is at
+/// rest, the watch is live and printing, and the shell the key reaps is the watch's.
+///
+/// Every count here is over the LEAD's own requests, never over `seen` as a whole (gate974): the
+/// subtask runs too, and its reports open requests in ANOTHER conversation.
+#[test]
+fn gate964_a_watch_window_and_its_exit_both_ride_the_next_turn() {
+    let _serial = pty_lock();
+    const LEAD_TEXT: &str = "plan it and run the first item";
+    // Lead requests only — the lead is identified by its own first user message, which persists in
+    // its conversation (the same mark `serve_conversations` classifies by).
+    let lead_requests: fn(&Arc<Mutex<Vec<Vec<u8>>>>) -> Vec<String> = |seen| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|raw| String::from_utf8_lossy(raw).into_owned())
+            .filter(|raw| raw.contains(LEAD_TEXT))
+            .collect()
+    };
+    let (sess, home, _sock, seen) = plan_then_hold_conversations(
+        "942h1-watch",
+        // The subtask's own call: short on purpose, so that finishing it RESUMES the lead.
+        Some(text_tool_body(
+            "G942_SUB_DONE",
+            "g942_sub_sleep",
+            "Bash",
+            "{\"command\":\"sleep 8  # jack:allow-shell sub-hold\"}",
+        )),
+        Duration::from_millis(50),
+        // The lead's next request, once the subtask has resumed it: fire the watch and return.
+        // The command NEVER ends by itself (`while :`): a `seq 1 200` run is over after 20 s and a
+        // slow machine can finish it BEFORE the press, which makes "not stopped by the key" true
+        // and hides the fault behind a correct answer (CI showed exactly that on the bounded form).
+        Some(text_tool_body(
+            "G942_WATCH_STARTED",
+            "g942_watch",
+            "Bash",
+            "{\"command\":\"i=0; while :; do i=$((i+1)); echo \\\"W942OUT $i\\\"; sleep 0.1; done  # \
+             jack:allow-shell\",\"run_in_background\":true}",
+        )),
+        vec![
+            // Then park the lead in its own long call, so the turn is at rest at the press.
+            text_tool_body(
+                "G942_LEAD_HELD",
+                "g942_lead_sleep",
+                "Bash",
+                "{\"command\":\"sleep 180  # jack:allow-shell lead-hold\"}",
+            ),
+            text_turn_body("G942_AFTER_MESSAGE"),
+        ],
+        Vec::new(),
+        "no helper on this row",
+        Vec::new(),
+    );
+
+    // Wait for the LEAD's own sleep, not merely for "sleep 180" — the subtask parks in an identical
+    // one, so the bare word is satisfied before the watch has even been armed.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("lead-hold")),
+        "the lead never reached its held call, so the turn would not be at rest at the press:\n{}",
+        sess.grid_text()
+    );
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("W942OUT")),
+        "the watch never printed a window before the press, so there would be nothing to hold:\n{}",
+        sess.grid_text()
+    );
+    let before = lead_requests(&seen).len();
+    // When the key went out, so a red row can be read against the seam's own timestamps: the whole
+    // question below is whether a report landed BEFORE the noting or after it.
+    let key_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("shell process group")),
+        "`ctrl+k` killed no shell process group, so the watch's shell was not there for the press to \
+         end and the row measures nothing (key at {key_at} ms):\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    std::thread::sleep(Duration::from_secs(7));
+
+    submit(&sess, "carry on");
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("G942_AFTER_MESSAGE")),
+        "the operator's message opened no turn:\n{}",
+        sess.grid_text()
+    );
+    // The report itself is delivered on the idle pass BEFORE the next request is built, so it can land
+    // a moment after the turn opens. Wait for a request past the press that actually carries the
+    // report's block — otherwise the row reads a request built before the delivery and calls a
+    // correct hold a missing window.
+    let carries_block = |raw: &[String]| -> bool {
+        raw.iter()
+            .skip(before)
+            .any(|r| r.contains(jack_core::SHELL_REPORT_MARKER))
+    };
+    await_or_block!(
+        sess.wait_until(|_| carries_block(&lead_requests(&seen))),
+        "no request past the press carries the stopped watch's report block, so the report was not \
+         handed to the lead at all:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    let all = lead_requests(&seen);
+    // Everything past the press, not the last request alone: the press resumes the lead from its own
+    // killed `sleep 180`, so the requests after it are the message's turn and the reply to that
+    // resume in no fixed order. A request count cannot separate them here the way it does in gate974;
+    // what the row asks instead is that the window and the exit are carried at all, and that the
+    // decision held the report (asserted on `89-defer` below, which is the only thing that can tell
+    // "rode the turn" from "opened its own").
+    let turn = all[before.min(all.len())..].to_vec();
+    let carried = turn.join("\n");
+    let after_press = turn.len();
+
+    // The windows a request shows as PRINTED (`W942OUT 12`), never as the fixture's own script text
+    // (`echo \"W942OUT $i\"` carries no number and is dropped here). Both content assertions are
+    // built on this, so neither can be satisfied by the lead's own tool call, which rides in every
+    // later request from the moment the call is dispatched.
+    fn windows(raw: &str) -> Vec<u64> {
+        raw.match_indices("W942OUT ")
+            .filter_map(|(at, matched)| {
+                let rest = &raw[at + matched.len()..];
+                let end = rest
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                rest[..end].parse::<u64>().ok()
+            })
+            .collect()
+    }
+    // The watch's job id, taken from the dispatch result the lead was handed. It is minted per run,
+    // so the row cannot spell it, and the report block is keyed on it alone.
+    let watch_id = all.iter().find_map(|raw| {
+        let at = raw.find("running in background with id ")?;
+        let rest = &raw[at + "running in background with id ".len()..];
+        let end = rest.find('.').unwrap_or(rest.len());
+        Some(rest[..end].trim().to_string())
+    });
+    let Some(watch_id) = watch_id else {
+        panic!(
+            "the lead was never handed a background job id, so the watch was never dispatched and \
+             the row measures nothing; {before} lead request(s) before the press:\n--- gate log:\n{}",
+            stop_seam_lines(&home)
+        )
+    };
+
+    assert!(
+        !carried.is_empty(),
+        "no request of the message's turn exists at all — {after_press} lead request(s) after the \
+         press"
+    );
+    // The window must be one the press had not yet shown: a bare `W942OUT` passes on the dispatch
+    // call's own script text, only a printed number past the press's last one cannot.
+    let before_max = all
+        .get(before.saturating_sub(1))
+        .map(|raw| windows(raw).into_iter().max().unwrap_or(0))
+        .unwrap_or(0);
+    let held_max = windows(&carried).into_iter().max().unwrap_or(0);
+    assert!(
+        held_max > before_max,
+        "no request of the message's turn carries a NEW window (#942 H1) — the killed watch's last \
+         output was not held for this turn: the last request before the press stops at \
+         `W942OUT {before_max}` and the message's turn reaches only `W942OUT {held_max}`; \
+         {after_press} lead request(s) after the press:\n{carried}\n--- gate log:\n{}",
+        stop_seam_lines(&home)
+    );
+    // The EXIT must be the WATCH's, inside the watch's own report block — not the lead's killed
+    // `sleep 180`, whose "stopped" wording is in every later request too. The block is the one line
+    // `[background shell <id> ("<description>") <status>]`. The dispatch result does not carry that
+    // marker (it says "Command running in background with id …"), so the marker alone identifies a
+    // REPORT of the job rather than the call that started it.
+    let blocks = |raw: &str| -> Vec<String> {
+        raw.lines()
+            .filter(|line| line.contains("[background shell") && line.contains(&watch_id))
+            .map(str::to_string)
+            .collect()
+    };
+
+    // THE assertion, and the only one that can tell the two runs apart. It is NOT "which request
+    // carries the block": every request carries the whole conversation before it, so the message's
+    // turn carries the block even when the report already opened a turn of its own first — the
+    // probe run showed exactly that, identical request sequence, block only in the message's turn.
+    // The decision itself is what differs, and the gate names it: `89-defer` logs `all_held` plus, per
+    // report, whether the key ended it. Held, this report is `(id, true, ..)` and no turn opens.
+    let seam = stop_seam_lines(&home);
+    let defer_line = seam
+        .lines()
+        .find(|line| line.contains("89-defer:") && line.contains(&watch_id));
+    let Some(defer_line) = defer_line else {
+        panic!(
+            "the gate never ran its deferral decision on job `{watch_id}`, so the row measured \
+             nothing:\n{seam}"
+        )
+    };
+    assert!(
+        defer_line.contains(&format!("(\"{watch_id}\", true,")),
+        "the press recorded the watch, but its report still judged the run NOT the key's, so the \
+         report opened a turn of its own instead of riding the message's (#999); key at {key_at} ms, \
+         and the WHOLE stop seam follows so the noting of `{watch_id}` is visible — absent means the \
+         key never noted the shell, present means the mark was lost before the report:\n{seam}"
+    );
+    let Some(block) = blocks(&carried).into_iter().next() else {
+        panic!(
+            "the killed watch's report never reaches the message's turn at all — job `{watch_id}` \
+             has no report block in it; {after_press} lead request(s) after the press:\n{carried}\n\
+             --- gate log:\n{}",
+            stop_seam_lines(&home)
+        )
+    };
+
+    assert!(
+        [
+            "exited",
+            "stopped",
+            "finished",
+            "completed",
+            "cancelled",
+            "ended",
+            "failed"
+        ]
+        .iter()
+        .any(|needle| block.contains(needle)),
+        "the report block for job `{watch_id}` carries no trace of its EXIT, so the second report \
+         of one id was spent on the first and dropped (#942 H1):\n{block}"
+    );
+    witness("a watch window and its exit both ride the next turn");
     sess.quit();
 }
 
