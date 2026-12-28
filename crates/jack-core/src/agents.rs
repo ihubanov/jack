@@ -5375,9 +5375,16 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
             // stopped work continuing — it is the answer to the key, and refusing its dispatch left
             // it unable to hand anything on (gate959). Rounds that began before the key stay
             // refused, which is the arm above.
-            if jack_graph::workers::pool_is_stopped()
-                && !jack_graph::workers::pool_may_lift_stop()
-                && !crate::keyed_round::in_keyed_round()
+            // #942 review (5): while the stop stands an `Agent` call dispatches NOTHING, the very
+            // first request after the key included. The call loop already skips it — a dispatch is
+            // not read-only — so this gate is the second reader of one truth, not a second rule; it
+            // stays because the loop can be reached without it (a released vendor budget, a call
+            // arriving on another path). gate959 read the older way ("the keyed round may dispatch")
+            // and now expects the refusal.
+            // Same one #932 state as the pool gate: a stop in force, and not yet liftable because no
+            // newer operator message has been read. Reading one releases it, and so does the plan act
+            // (which lifts `stopped_at` outright, making this arm vanish).
+            if jack_graph::workers::answer_verdict(false) != jack_graph::workers::StopVerdict::Free
             {
                 jack_provider::debug::log("gate942: agent refused, stop in force");
                 return ToolOutput {
@@ -5386,10 +5393,10 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
                     guard_refused: false,
                     refusal: None,
                     content:
-                        "Not started: the operator stopped the helpers with ctrl+k and no newer \
-                         message has been read yet. Say what you would send, and end the turn — a \
-                         new operator message (or a plan act once one is read) lifts the stop. The \
-                         stopped rows are not your responsibility until then."
+                        "Not started: the operator stopped the helpers with ctrl+k, so a helper \
+                         started now would outlive the key. Report what is done and what is left \
+                         open instead; a new operator message lifts the stop. The stopped rows are \
+                         not your responsibility until then."
                             .to_string(),
                     blocks: None,
                     transcript: None,

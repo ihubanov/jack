@@ -9458,8 +9458,26 @@ async fn stop_running_agents(
     tasks: &jack_core::TaskRegistry,
     monitors: &crate::monitor_relay::MonitorRelay,
 ) {
+    // #942 review (1), THE ORDER: read liveness FIRST and put the MECHANISM in force before anything
+    // is cancelled or killed. Cancelling first left a window: the cancelled helper's report wakes the
+    // lead inside it, the pool is not marked yet so it claims the NEXT open row, and that row's call
+    // starts anyway — which is #932 exactly ("the key restarted the fleet it stopped"). The mark must
+    // therefore be down before the first cancel, and liveness has to be read before the mark because
+    // the mark is only honest when something was live.
+    let snapshot = tasks.snapshot();
+    let live_monitor_ids = monitors.live_ids();
+    #[cfg(unix)]
+    let live_killable = jack_tools::active_waits::killable_ids();
+    #[cfg(not(unix))]
+    let live_killable: Vec<String> = Vec::new();
+    let anything_live = snapshot.iter().any(|entry| entry.status.is_live())
+        || !live_monitor_ids.is_empty()
+        || !live_killable.is_empty();
+    if anything_live {
+        jack_graph::workers::stop_pool(jack_core::queued_seq_now());
+    }
     let mut stopped = 0usize;
-    for entry in tasks.snapshot() {
+    for entry in &snapshot {
         // #789: a watch is stopped by `stop_all` below, which also clears its registry row. Taking
         // it here as well would cancel it twice and count it in both figures, so the notice would
         // claim more than was running.
@@ -9484,8 +9502,8 @@ async fn stop_running_agents(
     // #942 point 5: read the live ids FIRST — `stop_all` clears each entry, and a watch with no
     // process group is removed without any exit event of its own ever arriving. A stopped watch
     // still owes a terminal report, and that report must be folded, not open a turn.
-    for id in monitors.live_ids() {
-        jack_graph::workers::note_stopped_run(&id);
+    for id in &live_monitor_ids {
+        jack_graph::workers::note_stopped_run(id);
     }
     let monitors_stopped = monitors.stop_all();
     // #371: a cancelled token stops the child's *loop*; it does not signal the shell the child is
@@ -9512,7 +9530,28 @@ async fn stop_running_agents(
     let killed = jack_tools::kill_live_children();
     #[cfg(not(unix))]
     let killed = 0usize;
-    let mut message = if stopped == 0 && killed == 0 && monitors_stopped == 0 {
+    // #942 point (e): the key ENDS the lead's round only when it actually stopped something. With
+    // nothing running the honest notice is "no agents are running", and a turn that carries on is
+    // right — so the mark is taken HERE and not at the keystroke. A live `run_in_background` command
+    // counts as stopped (`killed`), which is the case that must still silence the lead.
+    let anything_stopped = stopped > 0 || killed > 0 || monitors_stopped > 0;
+    // #942 review 2, ONE `stop_pool` and it is the one at the top. A second press here used to make
+    // the human STOP again, which is no harm, but it also bumped the generation and set `admitted`
+    // back to 0 — and it does so AFTER the first cancel, by which time the lead's answer to the key
+    // may already be under way. That answer's calls then carry the old generation and are all voided
+    // as "no longer the current answer", and its answer is counted as a fresh first request: a third
+    // request where the rule allows two.
+    //
+    // Nothing can become live between the two calls, which is why the first one is enough:
+    // `anything_stopped` is a SUBSET of `anything_live` by construction — each of its three terms
+    // needs an id read before the mark (`stopped` a live registry entry, `killed` a live killable
+    // shell, `monitors_stopped` a live monitor id) — so the single guarded call already covered every
+    // case this one reaches. The one thing that could appear is a shell forked just before the mark;
+    // its group is in the table by then because `live_groups_gated` takes the spawn gate, and
+    // `kill_live_children` reads that same gated list afterwards, so it is killed rather than
+    // missed. Hence no second press.
+
+    let mut message = if !anything_stopped {
         "no agents are running".to_string()
     } else if killed > 0 {
         let mut message = format!("stopped {stopped} agent(s), {killed} shell process group(s)");
@@ -11680,12 +11719,10 @@ fn spawn_key_reader<
                         // It is a separate intent from the turn's interrupt, so it neither arms nor
                         // resets the Ctrl-C exit window.
                         Some(ComposerKey::StopAgents) => {
-                            // #932: `ctrl+k` ENDS the round. Record the MARK — the operator prompt
-                            // sequence at this instant — so a later operator message can lift the
-                            // stop once the lead has READ it, and no pool starts before then. Set
-                            // here rather than in the reactor: it must be in force by the time the
-                            // stop is handled, and this arm is the key itself.
-                            jack_graph::workers::stop_pool(jack_core::queued_seq_now());
+                            // #932: `ctrl+k` ENDS the round. The MARK is taken in the handler rather
+                            // than here since #942 point (e): with nothing running there is nothing
+                            // to stop, so a key that says "no agents are running" must leave the
+                            // lead's own work alone instead of silencing it.
                             let _ = tx.send(InputEvent::StopAgents);
                         }
                         // #387: `shift+↓`/`shift+↑` cycle main → agent 1 → … → agent n → main.

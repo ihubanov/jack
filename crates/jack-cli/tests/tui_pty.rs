@@ -29916,15 +29916,15 @@ fn gate221_ctrl_k_then_a_new_request_writes_a_new_list_and_only_that_row_runs() 
     // answer in AND the pane idle, or the message folds into the keyed round instead (#948).
     sess.settle_after_key("G932_KEYED_DONE");
 
-    // #944 (2): the operator has to SEE the stop. `stopped_end_reason` builds "Stopped by you: N
-    // items open. Write to go on." and sends it through `observer.notice`, and it is in the debug log
+    // #944 (2): the operator has to SEE the stop. `stopped_end_reason` builds "Stopped by you:
+    // nothing is running, N items open. Write to go on." and sends it through `observer.notice`, and it is in the debug log
     // of the installed 0.2.5713 — but no gate had ever read it off the grid, so "it is emitted" was
     // the only thing established. Asserted HERE, once: the same emitter and the same seam serve
     // gate222 to gate224, and restating it in each would only re-run the same path.
     await_or_block!(
         sess.wait_until(|s| s
             .grid_text()
-            .contains("Stopped by you: 1 item open. Write to go on.")),
+            .contains("Stopped by you: nothing is running, 1 item open. Write to go on.")),
         "the `ctrl+k` stop was never drawn for the operator, so the only record of why the work \
          stopped lives in the debug log (#944) — and the lead is released by the operator's next \
          words, so a line they never saw is the whole record; grid:\n{}",
@@ -30193,6 +30193,206 @@ fn gate222_an_idle_peer_wake_does_not_lift_the_stop() {
         sess.grid_text()
     );
     witness("an idle peer wake leaves the ctrl+k stop in force");
+    sess.quit();
+}
+
+// ---------------------------------------------------------------------------------------------
+// #942 (2) -- after the key, NOTHING of ours may argue with the stop
+// ---------------------------------------------------------------------------------------------
+
+/// #942 (2), the claims checker: the reply claims a passing test the log never ran.
+///
+/// The turn-end checkers are asked in a fixed order, and each one that fires hands the turn back to
+/// the model for a correction round. While the operator's stop holds and an OPEN row is left, the
+/// stop guard in front of them all ends the turn instead. This row is the goal-unproven shape and
+/// therefore the guard's blind spot: the keyed answer marks the one row `completed`, so by the final
+/// answer nothing is open, `stopped_end_reason` answers `None`, and every checker is free again.
+///
+/// #942 (1)/(2): the request count at the INSTANT the keyed answer lands, and the reason the rows
+/// below must take it there rather than after the pane has come to rest.
+///
+/// The end-of-turn check fires within milliseconds of the answer, so a baseline read after
+/// [`Session::settle_after_key`] is read too late: the pane only comes to rest once a pushed round
+/// has finished, so the push is already counted and the row goes green on a build that still has the
+/// defect. The answer's own request is recorded long before its text is drawn (the stub records on
+/// read, then answers), so taking the count here loses nothing of this turn.
+///
+/// `marker` must be a substring the GRID keeps: it strips backticks, so a marker quoted verbatim
+/// from a `code span` of the reply never matches and the row dies on the wait instead of measuring.
+fn answer_baseline(sess: &Session, seen: &Arc<Mutex<Vec<Vec<u8>>>>, marker: &str) -> usize {
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(marker)),
+        "the keyed answer (`{marker}`) never landed, so there is no turn end to measure:\n{}",
+        sess.grid_text()
+    );
+    seen.lock().unwrap().len()
+}
+
+/// What must hold: the final answer is the LAST request. A push shows as one more request at the
+/// stand-in after the turn has settled, and on the older builds as a fresh `⇢ agent:` row.
+#[test]
+fn gate977_a_claim_on_a_closed_row_is_not_pushed_past_the_stop() {
+    let _serial = pty_lock();
+    const TITLE: &str = "G932 hold this open";
+    // Marks the row completed, so no open row is left for the stop guard to hold on to.
+    let done = serde_json::json!({
+        "todos": [{"content": TITLE, "status": "completed", "activeForm": "holding"}]
+    })
+    .to_string();
+    let (sess, home, _sock, seen) = plan_then_hold_fast(
+        "942b-claims",
+        Some(text_tool_body(
+            "G942_KEYED_DONE_TODO",
+            "g942_todo_done",
+            "TodoWrite",
+            &done,
+        )),
+        // The final answer, and the claim: `cargo test` appears in no call of this run, so the
+        // claims check finds a gap on every build — deterministic, no judge needed.
+        vec![text_turn_body("Done — `cargo test` passed.")],
+        Vec::new(),
+    );
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
+        sess.grid_text()
+    );
+    // The baseline is taken the INSTANT the keyed answer is on the grid, not after the pane has
+    // settled — see `answer_baseline`. The marker is written without backticks: the grid strips
+    // them, so the reply's own `cargo test` would never match.
+    let after_answer = answer_baseline(&sess, &seen, "Done — cargo test passed.");
+    // Then come to rest, so a push that is still in flight is also seen: on a build with the defect
+    // the correction round runs here and the pane is only idle after it.
+    sess.settle_after_key("Done — cargo test passed.");
+    // And a fixed window past rest, for a push that starts from the idle loop.
+    std::thread::sleep(Duration::from_secs(5));
+
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        after_answer,
+        "the end-of-turn check pushed the lead on past the operator's stop (#942): the reply's \
+         `cargo test` claim was refused and handed back, so a request went out with nothing typed \
+         since the key. A stop ends the turn; only the operator may open another.\n{}\n--- gate \
+         log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    assert!(
+        !sess.grid_text().contains("waiting on 1 subtask"),
+        "a helper was started again after the key by the check, not by the operator:\n{}",
+        sess.grid_text()
+    );
+    witness(&format!(
+        "a claim on a closed row is not pushed past the stop — requests stayed at {after_answer}"
+    ));
+    sess.quit();
+}
+
+/// #942 (2), the "left unverified, and runnable" narration arm — `list_runnable_unverified`.
+///
+/// Same blind spot as the row above: the keyed round closes the row, so the stop guard answers
+/// `None` and the narration arm (which continues a reply that lists work it could run itself) fires.
+#[test]
+fn gate978_a_runnable_leftover_list_is_not_pushed_past_the_stop() {
+    let _serial = pty_lock();
+    const TITLE: &str = "G932 hold this open";
+    // The final answer: a leftover list naming work this agent could run, and no question, so the
+    // runnable arm is the one that fires (`asks_plainly` false, a RUNNABLE word present).
+    const SAID: &str = "Left unverified: the cargo test suite and the lint pass.";
+    let done = serde_json::json!({
+        "todos": [{"content": TITLE, "status": "completed", "activeForm": "holding"}]
+    })
+    .to_string();
+    let (sess, home, _sock, seen) = plan_then_hold_fast(
+        "942b-runnable",
+        Some(text_tool_body(
+            "G942_KEYED_DONE_TODO",
+            "g942_todo_done",
+            "TodoWrite",
+            &done,
+        )),
+        vec![text_turn_body(SAID)],
+        Vec::new(),
+    );
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
+        sess.grid_text()
+    );
+    let after_answer = answer_baseline(&sess, &seen, SAID);
+    sess.settle_after_key(SAID);
+
+    std::thread::sleep(Duration::from_secs(6));
+
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        after_answer,
+        "the leftover-list narration arm pushed the lead on past the operator's stop (#942): the \
+         reply listed checks it could run and the harness continued the run, so a request went out \
+         with nothing typed since the key.\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    witness(&format!(
+        "a runnable leftover list is not pushed past the stop — requests stayed at {after_answer}"
+    ));
+    sess.quit();
+}
+
+/// #942 (2), the second narration arm: a leftover list with nothing runnable in it — `list_unverified`.
+///
+/// The counterweight to the row above, and the same defect from the other arm: the list names no
+/// command, so this one blocks the turn with a re-prompt instead of continuing it. Both are pushes.
+#[test]
+fn gate979_a_plain_leftover_list_is_not_pushed_past_the_stop() {
+    let _serial = pty_lock();
+    const TITLE: &str = "G932 hold this open";
+    // Deliberately no RUNNABLE word (no test, check, lint, build, cargo …), so the plain-ask arm is
+    // reached rather than the runnable one, and no question, so neither defers to the operator.
+    const SAID: &str = "Left unverified: the publish step and the release notes.";
+    let done = serde_json::json!({
+        "todos": [{"content": TITLE, "status": "completed", "activeForm": "holding"}]
+    })
+    .to_string();
+    let (sess, home, _sock, seen) = plan_then_hold_fast(
+        "942b-plainask",
+        Some(text_tool_body(
+            "G942_KEYED_DONE_TODO",
+            "g942_todo_done",
+            "TodoWrite",
+            &done,
+        )),
+        vec![text_turn_body(SAID)],
+        Vec::new(),
+    );
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
+        sess.grid_text()
+    );
+    let after_answer = answer_baseline(&sess, &seen, SAID);
+    sess.settle_after_key(SAID);
+
+    std::thread::sleep(Duration::from_secs(6));
+
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        after_answer,
+        "the blocked-without-plain-ask narration arm pushed the lead on past the operator's stop \
+         (#942): the reply named work it never ran and the harness re-prompted, so a request went \
+         out with nothing typed since the key.\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    witness(&format!(
+        "a plain leftover list is not pushed past the stop — requests stayed at {after_answer}"
+    ));
     sess.quit();
 }
 
@@ -31742,34 +31942,39 @@ fn gate958_a_report_of_a_run_the_key_ended_opens_no_turn() {
 /// #942 point 5, row 2: a report NOT in the ended set still opens its turn under the held stop.
 ///
 /// The counter-row to gate958, and what a fix keyed on `pool_is_stopped()` alone gets wrong: this
-/// helper is dispatched by the lead's own answer to the key, so the key never saw it live and it is
+/// helper is dispatched by a request the key never covered, so the key never saw it live and it is
 /// not in the set. Its report must still come back.
 ///
-/// The child is kept busy two seconds, so its report lands well after the lead's round has settled
-/// and a fold inside that round cannot stand in for the turn being measured.
+/// The dispatch does not ride the key's own answer: it rides the OPERATOR'S NEXT MESSAGE, whose
+/// request is unambiguously free — under the rule this PR lands the key's answer may still start
+/// something, but its calls are answered `stopped by the operator`. The assertion stays about the
+/// report; only the start moves.
+///
+/// The child is kept busy two seconds, so its report lands well after the dispatching turn has
+/// settled and a fold inside that turn cannot stand in for the turn being measured.
 #[test]
-fn gate959_a_second_helper_the_key_did_not_end_still_opens_its_turn() {
+fn gate959_a_helper_started_after_the_operators_next_message_opens_its_turn() {
     let _serial = pty_lock();
     let (sess, home, _sock, _seen) = plan_then_hold_fast(
         "942p5-other",
-        // The KEYED round's own answer, in the keyed slot: it must DISPATCH the second helper.
-        // Passed by position because probe942 measured that no request carries a route needle
-        // for this round (`"Stopped by you"` is its end note, printed after the request went out).
-        Some(agent_call(
-            "G932_KEYED_DONE",
-            "G942 second helper",
-            "hold again",
-            "child-942",
-        )),
+        // The keyed round answers in TEXT only; its dispatch would be skipped (review 5), so the
+        // `Agent` call waits for the message below.
+        Some(text_turn_body("G932_KEYED_ROUND_SETTLED")),
         vec![
+            agent_call(
+                "G932_KEYED_DONE",
+                "G942 second helper",
+                "hold again",
+                "child-942",
+            ),
             text_tool_body(
                 "G942_CHILD_B",
                 "g942_b_sleep",
                 "Bash",
                 "{\"command\":\"sleep 2  # jack:allow-shell\"}",
             ),
+            // The report turn's own answer: a plain text ends it, so one body is the whole turn.
             text_turn_body("G942_SPAWNED_B"),
-            text_turn_body("G942_SECOND_TURN"),
         ],
         Vec::new(),
     );
@@ -31780,15 +31985,10 @@ fn gate959_a_second_helper_the_key_did_not_end_still_opens_its_turn() {
         "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
         sess.grid_text()
     );
+    sess.settle_after_key("G932_KEYED_ROUND_SETTLED");
+    submit(&sess, "go on");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G942_SPAWNED_B")),
-        "the key's round never dispatched the second helper, so this would measure nothing:\n{}\n\
-         --- gate log:\n{}",
-        sess.grid_text(),
-        stop_seam_lines(&home)
-    );
-    await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("G942_SECOND_TURN")),
         "the report of a run the key did NOT end opened no turn (#942 point 5) — only the runs the \
          key itself ended may be held, not every report while the stop stands:\n{}\n--- gate log:\n{}",
         sess.grid_text(),
@@ -31801,21 +32001,26 @@ fn gate959_a_second_helper_the_key_did_not_end_still_opens_its_turn() {
 /// #942 point 5, row 3: a `run_in_background` shell the key did not end still opens a turn.
 ///
 /// A shell completion is not a pooled subtask report and never enters the ended set. Two seconds
-/// again, so it finishes at an idle loop rather than inside the round that started it.
+/// again, so it finishes at an idle loop rather than inside the turn that started it.
+///
+/// Started from the OPERATOR'S NEXT MESSAGE, not from the key's own answer: under the rule this PR
+/// lands the key's answer may still start a `Bash` but its calls are answered `stopped by the
+/// operator`, so only a request behind a newer message is unambiguously free to run. The assertion
+/// stays about the report; only the start moves.
 #[test]
-fn gate960_a_background_shell_report_under_the_hold_still_opens_its_turn() {
+fn gate960_a_background_shell_started_after_the_next_message_opens_its_turn() {
     let _serial = pty_lock();
     let (sess, home, _sock, _seen) = plan_then_hold_fast(
         "942p5-shell",
-        // The KEYED round's answer in the keyed slot: it starts the background shell (see the
-        // positional note on gate959).
-        Some(text_tool_body(
-            "G932_KEYED_DONE",
-            "g942_shell",
-            "Bash",
-            "{\"command\":\"sleep 2  # jack:allow-shell\",\"run_in_background\":true}",
-        )),
+        // The keyed round settles in text; the shell is started by the message below.
+        Some(text_turn_body("G932_KEYED_ROUND_SETTLED")),
         vec![
+            text_tool_body(
+                "G942_SHELL",
+                "g942_shell",
+                "Bash",
+                "{\"command\":\"sleep 2  # jack:allow-shell\",\"run_in_background\":true}",
+            ),
             text_turn_body("G942_SHELL_SPAWNED"),
             text_turn_body("G942_SHELL_TURN"),
         ],
@@ -31828,9 +32033,11 @@ fn gate960_a_background_shell_report_under_the_hold_still_opens_its_turn() {
         "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
         sess.grid_text()
     );
+    sess.settle_after_key("G932_KEYED_ROUND_SETTLED");
+    submit(&sess, "go on");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G942_SHELL_SPAWNED")),
-        "the key's round never started the background shell, so this would measure nothing:\n{}",
+        "the message's turn never started the background shell, so this would measure nothing:\n{}",
         sess.grid_text()
     );
     await_or_block!(
@@ -32079,14 +32286,16 @@ fn gate965_one_stopped_and_one_live_report_ride_the_same_turn() {
     let _serial = pty_lock();
     let (sess, home, _sock, seen) = plan_then_hold_fast(
         "942m1-mixed",
-        // The keyed round dispatches the live helper.
-        Some(agent_call(
-            "G932_KEYED_DONE",
-            "G942 live helper",
-            "hold again",
-            "child-942",
-        )),
+        // The keyed round answers in TEXT: #942 review (5) skips its `Agent` call, so the live
+        // helper is started by the operator's own next message, whose calls do run.
+        Some(text_turn_body("G932_KEYED_ROUND_SETTLED")),
         vec![
+            agent_call(
+                "G932_KEYED_DONE",
+                "G942 live helper",
+                "hold again",
+                "child-942",
+            ),
             text_tool_body(
                 "G942_CHILD_B",
                 "g942_b_sleep",
@@ -32105,9 +32314,11 @@ fn gate965_one_stopped_and_one_live_report_ride_the_same_turn() {
         "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
         sess.grid_text()
     );
+    sess.settle_after_key("G932_KEYED_ROUND_SETTLED");
+    submit(&sess, "go on");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G942_SPAWNED_B")),
-        "the keyed round never dispatched the live helper:\n{}\n--- gate log:\n{}",
+        "the operator's message never dispatched the live helper:\n{}\n--- gate log:\n{}",
         sess.grid_text(),
         stop_seam_lines(&home)
     );
@@ -32154,17 +32365,21 @@ fn gate966_a_second_press_does_not_unlodge_the_first_press() {
         "942m2-twice",
         None,
         Duration::from_millis(50),
-        Some(agent_call(
-            "G932_KEYED_DONE",
-            "G942 second helper",
-            "hold again",
-            "child-942",
-        )),
+        // #942 review (5): the keyed round answers in TEXT — its `Agent` call would be skipped — and
+        // the second helper is started by the operator's own next message, whose calls do run.
+        Some(text_turn_body("G932_KEYED_ROUND_SETTLED")),
         vec![
-            // The keyed answer above is a TOOL CALL, so that round asks once more once the
-            // dispatch returns. This is the LEAD's own follow-up; the child has its own script now,
-            // so the two no longer race for one slot (#942 M2).
-            text_turn_body("G942_KEYED_ROUND_SETTLED"),
+            agent_call(
+                "G932_KEYED_DONE",
+                "G942 second helper",
+                "hold again",
+                "child-942",
+            ),
+            // The lead asks again the moment the dispatch returns; that request is not the second
+            // press's, so it takes this body and the press below still has one of its own.
+            text_turn_body("G942_LEAD_AFTER_DISPATCH"),
+            // The answer to the keyed round the SECOND press forces.
+            text_turn_body("G942_AFTER_SECOND_PRESS"),
         ],
         // The CHILD's script, keyed by its own brief: the long sleep first, so the helper is still
         // LIVE at the second press; `G942_SPAWNED_B` is only its second answer and would render
@@ -32190,11 +32405,15 @@ fn gate966_a_second_press_does_not_unlodge_the_first_press() {
         "the first `ctrl+k` was never acknowledged:\n{}",
         sess.grid_text()
     );
+    // The keyed round settles in text, then the operator's message starts the second helper: a
+    // dispatch is not a read-only call, so the keyed round cannot hand one on (review 5).
+    sess.settle_after_key("G932_KEYED_ROUND_SETTLED");
+    submit(&sess, "go on");
     // Waited on the DISPATCH row, not on `G942_SPAWNED_B`: that text is the helper's second answer
     // and only renders once its sleep has returned.
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G942 second helper")),
-        "the keyed round never dispatched the second helper:\n{}\n--- gate log:\n{}",
+        "the operator's message never dispatched the second helper:\n{}\n--- gate log:\n{}",
         sess.grid_text(),
         stop_seam_lines(&home)
     );
@@ -32221,11 +32440,17 @@ fn gate966_a_second_press_does_not_unlodge_the_first_press() {
         sess.grid_text(),
         stop_seam_lines(&home)
     );
-    // `G942_KEYED_ROUND_SETTLED`, not `G932_KEYED_DONE`: the keyed answer is an `Agent` call and a
-    // subagent row renders its DESCRIPTION, never the tool id it was scripted under, so a wait on
-    // the id can never be satisfied. This text is the keyed round's own follow-up answer, on screen
-    // once that round has landed and come to rest — exactly the state the settle waits for.
-    sess.settle_after_key("G942_KEYED_ROUND_SETTLED");
+    // No sentence wait here: the press is already acknowledged above, and after the operator's
+    // message the lead has read past the stop, so the round it is in may end on its own wording
+    // rather than on a stop sentence. What the row needs before its assertion is the turn AT REST.
+    await_or_block!(
+        sess.wait_settled(
+            |grid| grid.contains("^D exit") || grid.contains("the turn is waiting on the operator")
+        )
+        .is_some(),
+        "the turn never came to rest after the second press:\n{}",
+        sess.grid_text()
+    );
     let after_key = seen.lock().unwrap().len();
     std::thread::sleep(Duration::from_secs(6));
 
@@ -32261,15 +32486,15 @@ fn gate974_a_helper_stopped_mid_model_call_makes_no_further_request() {
         "942p5-midcall",
         None,
         Duration::from_millis(50),
-        Some(agent_call(
+        // #942 review (5): the keyed round may not dispatch, so the helper is started by the
+        // operator's own next message — before the press, so it is live when the press lands.
+        Some(text_turn_body("G932_KEYED_ROUND_SETTLED")),
+        vec![agent_call(
             "G932_KEYED_DONE",
             "G942 midcall helper",
             "hold again",
             "child-942",
-        )),
-        // The lead's keyed round comes to rest here; the helper's own answers are its script, and
-        // the pooled subtask has no calls of its own before its held one.
-        vec![text_turn_body("G932_KEYED_ROUND_SETTLED")],
+        )],
         Vec::new(),
         "hold again",
         // The helper parks in its own long sleep, so it is provably mid-turn AND its shell is a
@@ -32288,8 +32513,17 @@ fn gate974_a_helper_stopped_mid_model_call_makes_no_further_request() {
 
     sess.send(&[0x0b]);
     await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
+        sess.grid_text()
+    );
+    // The keyed round settles in text and the operator's own message starts the helper — the press
+    // below then lands on a run the key never saw, exactly what this row measures.
+    sess.settle_after_key("G932_KEYED_ROUND_SETTLED");
+    submit(&sess, "go on");
+    await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G942 midcall helper")),
-        "the keyed round never dispatched the helper:\n{}\n--- gate log:\n{}",
+        "the operator's message never dispatched the helper:\n{}\n--- gate log:\n{}",
         sess.grid_text(),
         stop_seam_lines(&home)
     );
@@ -32330,8 +32564,10 @@ fn gate974_a_helper_stopped_mid_model_call_makes_no_further_request() {
     );
     let before = child_requests();
     sess.send(&[0x0b]);
+    // COUNTED, not matched: the first press's own notice is already on the grid, so a wait on the
+    // bare text would be satisfied by it and would prove nothing about this press.
     await_or_block!(
-        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        sess.wait_until(|s| s.grid_text().matches("stopped 1 agent").count() >= 2),
         "`ctrl+k` did not count an AGENT — a helper started by `dispatch` has no stopper, so the \
          press only counted its shell:\n{}\n--- gate log:\n{}",
         sess.grid_text(),
@@ -32349,27 +32585,31 @@ fn gate974_a_helper_stopped_mid_model_call_makes_no_further_request() {
     sess.quit();
 }
 
-/// #942 v2 point 5 counter-row: a watch started BY the keyed round, after the press.
+/// #942 v2 point 5 counter-row: a watch started by the operator's next message, after the press.
 ///
 /// The key cannot have ended a watch that did not exist when it was pressed, so the watch is not in
 /// the ended set and its report opens its own turn — the same rule `gate959` and `gate960` hold for
-/// a helper and a background shell the key's own answer starts. Its compose therefore differs from
-/// `gate964` in exactly one way: the watch starts after the key, not before it.
+/// a helper and a background shell. Its compose therefore differs from `gate964` in exactly one way:
+/// the watch starts behind a newer operator message, not before the key.
 #[test]
 fn gate975_a_watch_started_after_the_press_opens_its_turn() {
     let _serial = pty_lock();
     let (sess, home, _sock, _seen) = plan_then_hold_fast(
         "942p5-watch-after",
-        // The KEYED round's answer starts the watch (positional slot, see gate959).
-        Some(text_tool_body(
-            "G932_KEYED_DONE",
-            "g942_watch_after",
-            "Bash",
-            "{\"command\":\"echo H942_WINDOW; sleep 0.3  # jack:allow-shell\",\
-             \"run_in_background\":true}",
-        )),
+        // The keyed round settles in text; the watch is started by the message below (review 5: the
+        // first request after the key runs only its read-only calls, and a `Bash` is not one).
+        Some(text_turn_body("G932_KEYED_ROUND_SETTLED")),
         vec![
-            text_turn_body("G932_KEYED_ROUND_SETTLED"),
+            text_tool_body(
+                "G942_WATCH",
+                "g942_watch_after",
+                "Bash",
+                // Two seconds, like gate960: the report must land after the starting turn is over,
+                // or it would be folded into it instead of opening a turn of its own.
+                "{\"command\":\"echo H942_WINDOW; sleep 2  # jack:allow-shell\",\
+                 \"run_in_background\":true}",
+            ),
+            text_turn_body("G942_WATCH_STARTED"),
             // Nothing is typed for this one: the report must open its own turn.
             text_turn_body("G942_WATCH_OWN_TURN"),
         ],
@@ -32382,12 +32622,14 @@ fn gate975_a_watch_started_after_the_press_opens_its_turn() {
         "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
         sess.grid_text()
     );
+    sess.settle_after_key("G932_KEYED_ROUND_SETTLED");
+    submit(&sess, "go on");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("H942_WINDOW")),
-        "the keyed round never started the watch, so this would measure nothing:\n{}",
+        "the message's turn never started the watch, so this would measure nothing:\n{}",
         sess.grid_text()
     );
-    sess.settle_after_key("G932_KEYED_ROUND_SETTLED");
+    sess.settle_after_key("G942_WATCH_STARTED");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("G942_WATCH_OWN_TURN")),
         "the report of a watch the key never ended opened no turn (R4 — only a run in the ended set \
@@ -32471,12 +32713,14 @@ fn gate967_a_call_of_a_request_sent_before_the_key_does_not_start() {
     sess.quit();
 }
 
-/// #942 review M3, the control: a request sent AFTER the key carries the stop line and its calls run.
+/// #942 review M3, the control: a request sent after the OPERATOR'S NEXT MESSAGE runs its calls.
 ///
-/// Without this the row above is satisfied by never running any tool at all. The message is the
-/// operator's own, so its request is unambiguously after the key, and its answer's `Bash` must run.
+/// Without this the row above is satisfied by never running any tool at all. The request measured is
+/// the answer to the operator's own next message, not to the key: under the rule this PR lands, the
+/// key's own answer may still start something but its calls are answered `stopped by the operator`,
+/// so only a request behind a newer message is unambiguously free to run. Its `Bash` must run.
 #[test]
-fn gate968_a_call_of_a_request_sent_after_the_key_runs() {
+fn gate968_a_call_of_a_request_sent_after_the_operators_next_message_runs() {
     let _serial = pty_lock();
     let (sess, home, _sock, _seen) = plan_then_hold_fast(
         "942m3-after",
@@ -33233,5 +33477,525 @@ fn gate961_a_script_change_the_operator_is_told_about_outlives_the_card() {
         !grid.contains("CHANGED") || grid.contains("note") || grid.contains("-!-"),
         "the line was drawn as card body rather than its own row:\n{grid}"
     );
+    sess.quit();
+}
+
+/// How many requests the lead actually SENT carry the key's own sentence.
+///
+/// The sentence is the whole of what the model is told: it rides the one request the press forced, so
+/// a count of 2 means the lead was told twice (and went on talking), and 0 means it was never told.
+fn stop_sentence_count(seen: &Arc<Mutex<Vec<Vec<u8>>>>) -> usize {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|raw| String::from_utf8_lossy(raw).contains("The operator stopped everything"))
+        .count()
+}
+
+/// The `name` of every call the per-call gate SKIPPED, from the child's own debug log.
+fn skipped_calls(home: &std::path::Path) -> Vec<String> {
+    let Ok(body) = std::fs::read_to_string(home.join("gate932.log")) else {
+        return Vec::new();
+    };
+    body.lines()
+        .filter_map(|line| line.split("gate932: SKIP ").nth(1))
+        .map(|rest| rest.split_whitespace().next().unwrap_or("").to_string())
+        .collect()
+}
+
+/// #942 (a), RED: with a helper running the key ends the lead's turn — but not before it has said
+/// something true.
+///
+/// The allowance is two requests. The FIRST carries the key's sentence and is the answer, so its
+/// `Read` runs and its `Bash` does not: a command begun now outlives the stop, which is why my own
+/// hand tests saw the lead dispatch and run `Bash` three to five requests after the key. The second
+/// only reports, and the turn is over once it has been answered.
+#[test]
+fn gate980_a_keyed_round_does_not_run_its_bash() {
+    let _serial = pty_lock();
+    let (sess, home, _sock, seen) = plan_then_hold_conversations(
+        "942v5-keyed-bash",
+        None,
+        Duration::from_millis(50),
+        // The key's own answer: a command whose effect is the observable.
+        Some(text_tool_body(
+            "G942_KEYED_BASH",
+            "g942_keyed_touch",
+            "Bash",
+            "{\"command\":\"touch \\\"$HOME/keyed_bash\\\"  # jack:allow-shell\"}",
+        )),
+        vec![text_turn_body("G942_RELAYED")],
+        Vec::new(),
+        "hold again",
+        vec![
+            text_tool_body(
+                "G942_HELPER_LIVE",
+                "g942_helper_sleep",
+                "Bash",
+                "{\"command\":\"sleep 30  # jack:allow-shell\"}",
+            ),
+            text_turn_body("G942_HELPER_DONE"),
+        ],
+    );
+    let probe = home.join("keyed_bash");
+
+    // The pooled subtask is live on its own long sleep while the lead waits on it.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("sleep 180")),
+        "the subtask's held call was never live, so the press would find nothing to stop:\n{}\n--- \
+         gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` stopped nothing:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    sess.settle_after_key("G942_RELAYED");
+    std::thread::sleep(Duration::from_secs(4));
+
+    assert!(
+        !probe.exists(),
+        "a `Bash` of the request the key forced RAN (#942 c): a command begun now outlives the stop. \
+         Only a `Read` of that first request may run.\n{}\n--- gate log:\n{}\n--- skipped:\n{:?}",
+        sess.grid_text(),
+        stop_seam_lines(&home),
+        skipped_calls(&home)
+    );
+    assert_eq!(
+        stop_sentence_count(&seen),
+        1,
+        "the key's sentence must ride exactly the one request the press forced, so the lead is told \
+         once that it was stopped and what is expected of it (0 = never told, which is how it went on \
+         for three to five requests)\n--- gate log:\n{}",
+        stop_seam_lines(&home)
+    );
+    witness("the keyed round's Bash does not run and its sentence is sent once");
+    sess.quit();
+}
+
+/// #942 (b), the other half of (a): the SAME keyed round's `Read` DOES run.
+///
+/// Without this, (a) is satisfied by skipping every call, and the lead would have to report from
+/// memory with nothing read.
+#[test]
+fn gate981_a_keyed_rounds_read_still_runs() {
+    let _serial = pty_lock();
+    // A file with text no other part of this row writes, so its content in the NEXT request can only
+    // have come from a `Read` that actually executed. It sits INSIDE the workspace (the scratch home
+    // is outside it, and a `Read` there is refused without `--add-dir`), and an absolute path is
+    // used because `Read` expands only `~`.
+    const CONTENT: &str = "G942_READ_PROOF_CONTENT";
+    let proof = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("g942_read_proof.tmp");
+    std::fs::write(&proof, format!("{CONTENT}\n")).expect("write the proof file");
+    let (sess, home, _sock, seen) = plan_then_hold_conversations(
+        "942v5-keyed-read",
+        None,
+        Duration::from_millis(50),
+        Some(text_tool_body(
+            "G942_KEYED_READ",
+            "g942_keyed_read",
+            "Read",
+            &format!("{{\"file_path\":\"{}\"}}", proof.display()),
+        )),
+        vec![text_turn_body("G942_RELAYED")],
+        Vec::new(),
+        "hold again",
+        vec![
+            text_tool_body(
+                "G942_HELPER_LIVE",
+                "g942_helper_sleep",
+                "Bash",
+                "{\"command\":\"sleep 30  # jack:allow-shell\"}",
+            ),
+            text_turn_body("G942_HELPER_DONE"),
+        ],
+    );
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` stopped nothing:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    sess.settle_after_key("G942_RELAYED");
+    std::thread::sleep(Duration::from_secs(4));
+
+    assert!(
+        !skipped_calls(&home).iter().any(|name| name == "Read"),
+        "the keyed round's `Read` was skipped (#942 c), so the lead could only report from memory:\n{}\n\
+         --- skipped:\n{:?}",
+        sess.grid_text(),
+        skipped_calls(&home)
+    );
+    let relayed = {
+        let bodies = seen.lock().unwrap();
+        bodies
+            .last()
+            .map(|raw| String::from_utf8_lossy(raw).into_owned())
+            .unwrap_or_default()
+    };
+    assert!(
+        relayed.contains(CONTENT),
+        "the file's content never reached the next request, so the `Read` did not really run:\n{relayed}"
+    );
+    witness("the keyed round's Read runs");
+    sess.quit();
+}
+
+/// #942 (c), RED: two requests are the WHOLE allowance — the third answer is never asked for.
+///
+/// The stand-in hands out three answers; on the defect the lead took all three (and in my hand tests
+/// three to five), each starting work the stop had already ended. After the turn is over the operator
+/// writes once, and THAT message's call runs at once — the stop is not a freeze.
+#[test]
+fn gate982_the_turn_is_over_after_the_second_request() {
+    let _serial = pty_lock();
+    let (sess, home, _sock, seen) = plan_then_hold_conversations(
+        "942v5-two-requests",
+        None,
+        Duration::from_millis(50),
+        Some(text_tool_body(
+            "G942_KEYED_BASH",
+            "g942_keyed_touch",
+            "Bash",
+            "{\"command\":\"touch \\\"$HOME/keyed_bash\\\"  # jack:allow-shell\"}",
+        )),
+        // The second request — the relay — and a THIRD answer the over-running lead would take.
+        vec![
+            text_turn_body("G942_SECOND_REQUEST"),
+            text_tool_body(
+                "G942_THIRD_ANSWER",
+                "g942_third_touch",
+                "Bash",
+                "{\"command\":\"touch \\\"$HOME/third_touch\\\"  # jack:allow-shell\"}",
+            ),
+        ],
+        Vec::new(),
+        "hold again",
+        vec![
+            text_tool_body(
+                "G942_HELPER_LIVE",
+                "g942_helper_sleep",
+                "Bash",
+                "{\"command\":\"sleep 30  # jack:allow-shell\"}",
+            ),
+            text_turn_body("G942_HELPER_DONE"),
+        ],
+    );
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` stopped nothing:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    sess.settle_after_key("G942_SECOND_REQUEST");
+    std::thread::sleep(Duration::from_secs(5));
+
+    assert!(
+        !sess.grid_text().contains("G942_THIRD_ANSWER"),
+        "the lead asked for a THIRD answer past the stop (#942 c) — the allowance is two requests, \
+         the key's answer and the relay, and the turn ends once the second has come back:\n{}\n--- \
+         gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    assert!(
+        sess.grid_text().contains("^D exit")
+            || sess
+                .grid_text()
+                .contains("the turn is waiting on the operator"),
+        "the pane is not at rest after the second request:\n{}",
+        sess.grid_text()
+    );
+    // And the operator's next message is read at once: its answer's call runs.
+    submit(&sess, "now do the rest by hand");
+    await_or_block!(
+        sess.wait_until(|_| home.join("third_touch").exists()),
+        "the message after the stop did not run its call, so the stop outlived the turn it ended:\n{}\n\
+         --- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    // The sentence rides ONE request of the press, not every request afterwards.
+    assert_eq!(
+        stop_sentence_count(&seen),
+        1,
+        "the key's sentence must be sent once, on the request the press forced\n--- gate log:\n{}",
+        stop_seam_lines(&home)
+    );
+    witness("the turn is over after the second request and the next message runs");
+    sess.quit();
+}
+
+/// #942 (d), RED: an unproven goal and an open row do not push a checker past the key.
+///
+/// The end-of-turn check is what kept the lead talking: it found the reply's `cargo test` claim
+/// unproven and the row still open, so it handed the turn back — a request with nothing typed since
+/// the key. A stop ends the turn; only the operator may open another.
+#[test]
+fn gate983_a_checker_does_not_push_past_the_key() {
+    let _serial = pty_lock();
+    let (sess, home, _sock, seen) = plan_then_hold_conversations(
+        "942v5-checker",
+        None,
+        Duration::from_millis(50),
+        Some(text_tool_body(
+            "G942_KEYED_BASH",
+            "g942_keyed_touch",
+            "Bash",
+            "{\"command\":\"touch \\\"$HOME/keyed_bash\\\"  # jack:allow-shell\"}",
+        )),
+        // `cargo test` appears in no call of this run, so the claims check finds a gap on every
+        // build and would push — while the plan's row is still open, which the old stop guard also
+        // held on to.
+        vec![text_turn_body("Done — `cargo test` passed on everything.")],
+        Vec::new(),
+        "hold again",
+        vec![
+            text_tool_body(
+                "G942_HELPER_LIVE",
+                "g942_helper_sleep",
+                "Bash",
+                "{\"command\":\"sleep 30  # jack:allow-shell\"}",
+            ),
+            text_turn_body("G942_HELPER_DONE"),
+        ],
+    );
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` stopped nothing:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    sess.settle_after_key("Done — cargo test passed on everything.");
+    std::thread::sleep(Duration::from_secs(6));
+
+    // Two requests: the key's own, and the relay. A checker push is a third.
+    assert_eq!(
+        stop_sentence_count(&seen),
+        1,
+        "the sentence must ride the key's request once\n--- gate log:\n{}",
+        stop_seam_lines(&home)
+    );
+    assert!(
+        !sess.grid_text().contains("waiting on 1 subtask"),
+        "the check pushed a round past the stop and started a helper again:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    assert!(
+        sess.grid_text().contains("Stopped by you"),
+        "the turn did not end on the stop's own reason:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    witness("a checker does not push past the key");
+    sess.quit();
+}
+
+/// #942 (e), the CONTROL: with nothing running the key changes nothing for the lead.
+///
+/// The mark is taken only when something was actually stopped, so `ctrl+k` at a turn with no helper
+/// and no background command reports `no agents are running` and the lead's work goes on — no
+/// sentence, no silence, no end.
+#[test]
+fn gate984_a_key_with_nothing_running_changes_nothing() {
+    let _serial = pty_lock();
+    let home = private_home("942v5-nothing");
+    // The plan is already COMPLETE, so the pool dispatches nothing and no helper exists; the answer
+    // is held 3 s so the press lands while the lead waits on the model with nothing running.
+    let todos = serde_json::json!({
+        "todos": [{"content": "G932 hold this open", "status": "completed", "activeForm": "holding"}]
+    })
+    .to_string();
+    let (base, seen) = serve_seq_capturing_delayed(
+        vec![
+            text_tool_body("G932_PLAN", "g932_todo", "TodoWrite", &todos),
+            text_tool_body(
+                "G942_IDLE_TOUCH",
+                "g942_idle_touch",
+                "Bash",
+                "{\"command\":\"touch \\\"$HOME/idle_touch\\\"  # jack:allow-shell\"}",
+            ),
+            text_turn_body("G942_IDLE_DONE"),
+        ],
+        Some(Duration::from_secs(3)),
+        vec![],
+    );
+    let sess = boot_accept(&base, &home, &[("JACK_DYN_MEM_THREAD", "0")], &[]);
+    let probe = home.join("idle_touch");
+    submit(&sess, "plan it and run the first item");
+
+    // Request 1 (the plan) is answered and request 2 is out and held: nothing is running now.
+    await_or_block!(
+        sess.wait_until(|_| seen.lock().unwrap().len() >= 2),
+        "the second request never went out, so the press would land on a running answer:\n{}",
+        sess.grid_text()
+    );
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("no agents are running")),
+        "the key did not honestly report that nothing was running — it stopped something, so this is \
+         not the control:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    // The held answer's call still runs: nothing was stopped, so nothing changes for the lead.
+    await_or_block!(
+        sess.wait_until(|_| probe.exists()),
+        "the key silenced a lead it stopped nothing of, so its work did not go on:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    assert_eq!(
+        stop_sentence_count(&seen),
+        0,
+        "the key's stop sentence was sent although nothing was stopped\n--- gate log:\n{}",
+        stop_seam_lines(&home)
+    );
+    witness("a key with nothing running changes nothing for the lead");
+    sess.quit();
+}
+
+/// #942 review (2), RED: a plain TEXT answer to the FIRST request ends the turn there.
+///
+/// The count is not the whole rule. `stopped_end_reason()` was `None` while fewer than two answers
+/// had been taken, so the claims check, the done check and the open-row steer could still send the
+/// lead back after a text answer — the turn went on talking under a key meant to end it. A text
+/// answer wants no tool, so nothing more is owed: the turn ends whatever the count.
+#[test]
+fn gate986_a_text_answer_to_the_first_request_ends_the_turn() {
+    let _serial = pty_lock();
+    let (sess, home, _sock, seen) = plan_then_hold_conversations(
+        "942r2-text",
+        None,
+        Duration::from_millis(50),
+        // A plain text answer to the key's own request. `cargo test` appears in no call of this run,
+        // so the claims check finds a gap on every build and would push — while the plan's row is
+        // still open, which the old stop guard also held on to.
+        Some(text_turn_body("Done — `cargo test` passed on everything.")),
+        Vec::new(),
+        Vec::new(),
+        "hold again",
+        vec![
+            text_tool_body(
+                "G942_HELPER_LIVE",
+                "g942_helper_sleep",
+                "Bash",
+                "{\"command\":\"sleep 30  # jack:allow-shell\"}",
+            ),
+            text_turn_body("G942_HELPER_DONE"),
+        ],
+    );
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` stopped nothing:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    // Baseline at the INSTANT the text is on the grid: every later request is a push.
+    let after_answer = answer_baseline(&sess, &seen, "Done — cargo test passed on everything.");
+    std::thread::sleep(Duration::from_secs(6));
+
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        after_answer,
+        "a TEXT answer to the key's first request did not end the turn (#942 review 2): a request \
+         went out with nothing typed since the key, so the claims check was still speaking\n{}\n--- \
+         gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    assert!(
+        sess.grid_text().contains("Stopped by you"),
+        "the turn did not end on the stop's own reason:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    witness("a text answer to the first request ends the turn");
+    sess.quit();
+}
+
+/// #942 review (6), RED: a turn opened by SOMEBODY ELSE while the stop stands is told again.
+///
+/// A peer message opens a turn under the held stop (gate976). Until now that turn found the count
+/// already spent, so every call was skipped without a word. It gets the same treatment as a keyed
+/// turn: the sentence once for its OWN turn, and the same allowance of two.
+#[test]
+fn gate987_a_turn_opened_by_another_is_told_the_stop_again() {
+    let _serial = pty_lock();
+    let (sess, home, sock, seen) = plan_then_hold_fast(
+        "942r6-peer-told",
+        None,
+        vec![
+            // The peer turn's own first answer: a `Bash` whose effect is the observable, so a call
+            // wrongly allowed shows as the file existing.
+            text_tool_body(
+                "G942_PEER_BASH",
+                "g942_peer_touch",
+                "Bash",
+                "{\"command\":\"touch \\\"$HOME/peer_touch\\\"  # jack:allow-shell\"}",
+            ),
+            text_turn_body("G942_PEER_DONE"),
+        ],
+        Vec::new(),
+    );
+    let probe = home.join("peer_touch");
+
+    sess.send(&[0x0b]);
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains("stopped 1 agent")),
+        "`ctrl+k` was never acknowledged, so the key did not land:\n{}",
+        sess.grid_text()
+    );
+    sess.settle_after_key("G932_KEYED_DONE");
+    assert_eq!(
+        stop_sentence_count(&seen),
+        1,
+        "the keyed turn's own sentence is missing or doubled, so the second count would prove \
+         nothing\n--- gate log:\n{}",
+        stop_seam_lines(&home)
+    );
+
+    let reply = format!("uds:{}", home.join("942-r6-reply.sock").display());
+    let addr = format!("uds:{}", sock.display());
+    let receipt = jack_peer::send_message(&addr, "peer-942", "G942_PEER_BODY", &reply)
+        .expect("the peer inbox is reachable");
+    assert!(receipt.is_delivered(), "the peer wake was not acked");
+
+    await_or_block!(
+        sess.wait_until(|_| stop_sentence_count(&seen) >= 2),
+        "the turn the peer opened under the held stop carried no sentence of its own (#942 review \
+         6), so its calls would be skipped without a word:\n{}\n--- gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    std::thread::sleep(Duration::from_secs(5));
+
+    assert_eq!(
+        stop_sentence_count(&seen),
+        2,
+        "the sentence must ride ONE request per turn — twice in all after two turns\n--- gate log:\n{}",
+        stop_seam_lines(&home)
+    );
+    assert!(
+        !probe.exists(),
+        "the peer turn's `Bash` ran, so the stop did not reach a turn somebody else opened:\n{}\n--- \
+         gate log:\n{}",
+        sess.grid_text(),
+        stop_seam_lines(&home)
+    );
+    witness("a turn opened by another is told the stop again, once");
     sess.quit();
 }
