@@ -23135,7 +23135,13 @@ fn disk_root_for(name: &str, input: &Value, root: &std::path::Path) -> Option<st
     }
     // Point 2: a path written as LITERAL inside inline code — the per-word walk cannot see it,
     // because the word begins with `open(` and not with `/`.
-    if literal_outside_picture(command, &root) {
+    if shell_segments(command)
+        .iter()
+        .filter(|segment| {
+            !command_word(segment).is_some_and(|word| SHELL_READERS.contains(&word.as_str()))
+        })
+        .any(|segment| literal_outside_picture(segment, &root))
+    {
         return None;
     }
     Some(root)
@@ -23231,6 +23237,21 @@ fn segment_disk_root(segment: &str, root: &std::path::Path) -> Option<std::path:
     let name = word.rsplit('/').next().unwrap_or(&word).to_string();
     if name == "cd" {
         return cd_target(&words, root);
+    }
+    // **#1035 (2)**: a segment whose program only READS or PRINTS cannot change anything, wherever
+    // its words point — `echo "exit=$?"`, `echo $?`, `cat /etc/hostname`, `ls /usr/bin`. Judged
+    // BEFORE the per-word walk, which would otherwise call the `$?` of a plain `echo` an escape
+    // from the picture and answer "changed" for a line that wrote nothing. The noon `=` rule is why
+    // it bites: the value after `=` is judged like any word, and `$?` is such a value.
+    //
+    // A writer that hides a write in an otherwise reading shape is not on this list either — `tee`
+    // is a writer, and `find … -exec` and `sed -i` are caught by the marker check in
+    // [`segment_effect`].
+    //
+    // A redirection is a write even on a reader (`echo hi > /other/x`) — that is the one shape the
+    // exemption must not swallow, so it is checked first and the segment is judged as any other.
+    if SHELL_READERS.contains(&name.as_str()) && segment_effect(segment) != CallEffect::Change {
+        return Some(root.to_path_buf());
     }
     // Every word is measured against the picture, the command word included: `python3
     // /other/tree/fix.py` writes a tree nobody looks at. Point 3: a value after `=` is judged
@@ -56322,6 +56343,107 @@ mod tests {
             ask("python3 --jobs=4 a.py", &project),
             Some(project.clone())
         );
+    }
+
+    /// **#1035 (2)**: a segment whose program only READS or PRINTS changes nothing, wherever its
+    /// words point, so it cannot make the picture "changed". The log shows the shape: the lead runs
+    /// `python3 -c '...print(462)'` and appends `; echo "exit=$?"` to report the exit, and the
+    /// `echo` alone answered "changed" — every earlier proof went stale and the final check asked
+    /// for the same thing again.
+    ///
+    /// The command word is the whole test. `$?`, `$HOME`, `~`, an absolute path — a reader is not
+    /// judged on any of them, neither per word nor in the whole-line literal pass.
+    #[test]
+    fn a_reader_segment_cannot_change_the_picture() {
+        let (project, _other) = two_trees();
+        for line in [
+            // The measured shape, with the job beside it.
+            "python3 -c 'print(462)'; echo \"exit=$?\"",
+            "python3 -c 'print(462)' && echo \"exit=$?\"",
+            "python3 fix.py; echo \"exit=$?\"",
+            "python3 fix.py && echo \"exit=$?\"",
+            // The reader alone, in all three spellings the issue names.
+            "echo \"exit=$?\"",
+            "echo $?",
+            "ls /usr/bin",
+            "cat /etc/hostname",
+            // Words that point anywhere at all.
+            "echo \"log at $HOME/run.log\"",
+            "echo \"done\" > /dev/null",
+            "printf '%s\\n' \"$?\"",
+        ] {
+            assert_eq!(
+                ask(line, &project),
+                Some(project.clone()),
+                "a reader shows, it does not write: {line:?}"
+            );
+        }
+    }
+
+    /// The controls for the row above: the same lines with a REDIRECTION are a change again, and a
+    /// writer stays one. Without these the exemption could be "everything is unchanged".
+    #[test]
+    fn a_reader_that_redirects_or_a_writer_is_still_a_change() {
+        let (project, other) = two_trees();
+        let elsewhere = other.display();
+        for line in [
+            // A redirection writes, even onto the picture's own tree and even from a reader.
+            "echo \"exit=$?\" >> log.txt".to_string(),
+            "ls /usr/bin > out.txt".to_string(),
+            format!("echo hi > {elsewhere}/x"),
+            // The program really may write, so its words are judged.
+            format!("OUT={elsewhere}/x python3 a.py"),
+            format!("python3 a.py --out={elsewhere}/x"),
+            format!("cp a {elsewhere}/x"),
+            format!("tee {elsewhere}/x"),
+            // An interpreter writing beside a reader: the reader half is exempt, the work is not.
+            format!("python3 -c \"open('{elsewhere}/x','w')\"; echo \"exit=$?\""),
+        ] {
+            assert_eq!(ask(&line, &project), None, "still judged: {line:?}");
+        }
+        // A `cd` is not "unsure": it MOVES the picture there, and the work after it belongs to the
+        // tree it moved to, so the answer is that tree rather than a refusal.
+        assert_eq!(
+            ask(&format!("cd {elsewhere} && python3 fix.py"), &project),
+            Some(other.clone()),
+            "the cd moves the picture, the work is judged against the new tree"
+        );
+        // And a writer that stays inside the picture is still the picture.
+        assert_eq!(ask("echo hi > out.txt", &project), Some(project.clone()));
+        assert_eq!(
+            ask("OUT=out.txt python3 fix.py", &project),
+            Some(project.clone())
+        );
+    }
+
+    /// The same two halves one level down, over [`segment_disk_root`] directly, so the exemption is
+    /// pinned where it is written rather than only through [`disk_root_for`]'s callers.
+    #[test]
+    fn segment_disk_root_answers_a_reader_whatever_it_names() {
+        let (project, other) = two_trees();
+        let elsewhere = other.display();
+        for segment in [
+            "echo \"exit=$?\"".to_string(),
+            "echo $?".to_string(),
+            "ls /usr/bin".to_string(),
+            format!("cat {elsewhere}/fix.py"),
+        ] {
+            assert_eq!(
+                segment_disk_root(&segment, &project),
+                Some(project.clone()),
+                "a reader answers the picture: {segment:?}"
+            );
+        }
+        for segment in [
+            format!("python3 {elsewhere}/fix.py"),
+            format!("OUT={elsewhere}/x python3 fix.py"),
+        ] {
+            assert_eq!(
+                segment_disk_root(&segment, &project),
+                None,
+                "a writer is judged: {segment:?}"
+            );
+        }
     }
 
     /// Point 4's rule, turned round: the `elsewhere` list can never be complete (terraform, aws,
