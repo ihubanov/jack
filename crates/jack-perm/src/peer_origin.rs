@@ -193,6 +193,15 @@ struct RefusalContext<'a> {
     /// Whether the session itself created the candidate (#876 R2/M2) — the session's own record,
     /// so this arm is not a property of any one channel.
     created: bool,
+    /// Whether Jack handed the candidate to this session by NAMING it to the model (#1028) — a
+    /// spilled result, a background shell's log. The sentence naming it is Jack's own, but it arrives
+    /// as a tool RESULT, so the messenger arm below collects the path as named by untrusted text and
+    /// refuses the read of the file the session was just sent to. The session's own record, and the
+    /// same class as `created`, so it too sits outside any one channel.
+    ///
+    /// READ ONLY, as the issue requires: writing to a handed-out file stays as today, so this is set
+    /// only for a read (`Read`, or a shell segment that merely reads) and never for a write.
+    handed_out: bool,
     /// Whether an operator GRANT cleared the candidate from the latch this session (#892 M3) — a
     /// path a brief or an approved plan already authorised. The session's own record, and the same
     /// class as `created`, so it too sits outside any one channel: a sub-agent inherits the latch,
@@ -1107,6 +1116,16 @@ impl UntrustedText {
             if !ctx.relative_exemption_withdrawn && !wildcard_dir && ctx.authorised {
                 continue;
             }
+            // #1028: a path Jack handed this session by NAMING it to the model is exempt on the read
+            // of exactly that file. The sentence is Jack's own ("Read <path> meanwhile"), but it
+            // arrives as a tool RESULT, so the arm above has just collected the path as named by
+            // untrusted text and would refuse the read of the file the session was sent to. The
+            // record is the session's own and is consulted on the same terms as `created`: exact
+            // path, guarded against a withdrawn relative and a `*` directory. Reads only — the flag
+            // is already false for a write, so writing to a handed-out file keeps today's answer.
+            if !ctx.relative_exemption_withdrawn && !wildcard_dir && ctx.handed_out {
+                continue;
+            }
             if recall
                 && !ctx.relative_exemption_withdrawn
                 && !wildcard_dir
@@ -1723,6 +1742,65 @@ fn session_created(candidate: &Path) -> bool {
         return false;
     };
     set.iter().any(|created| same_path(created, candidate))
+}
+
+/// Paths Jack itself WROTE for this session and then NAMED to it (#1028) — a spilled result, a
+/// background shell's log, a helper's cut report.
+///
+/// The sentence naming them is Jack's own, but it reaches the model as the RESULT of a tool call, so
+/// the messenger arm collects the path as named by untrusted text and the named-path rule then
+/// refuses the read of a file the session was just pointed at: the model is sent to a log, refused
+/// it, and burns six calls on `TaskOutput` and `WatchOutput`. The read SCOPE already admits such a
+/// path (#996, `ledger::record_handed_out`); the rule that runs in front of it did not know that
+/// record.
+///
+/// Filled from `jack_tools::ledger::record_handed_out`, the one place a path becomes a hand-out, so
+/// the two records cannot drift. The identity is the one the created set uses: stored resolved and
+/// answered by [`same_path`], so only the EXACT recorded file is exempt — never the folder it sits
+/// in, never another session's log beside it. A handed-out file REPLACED by a symbolic link falls
+/// out by itself, because the token then resolves to the link's target and no longer matches.
+static HANDED_OUT_PATHS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::OnceLock::new();
+
+fn handed_out_paths() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    HANDED_OUT_PATHS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Record that Jack handed `path` to this session by naming it to the model (#1028). Called only
+/// where the hand-out ledger records the path, never for a path merely mentioned.
+pub fn note_handed_out(path: &Path) {
+    if let Ok(mut set) = handed_out_paths().lock() {
+        set.insert(resolve_symlinks(&normalize(path)));
+    }
+}
+
+/// Forget every handed-out path — the new session's own record.
+pub fn clear_handed_out_paths() {
+    if let Ok(mut set) = handed_out_paths().lock() {
+        set.clear();
+    }
+}
+
+/// How many paths the session recorded as handed out, so the session-start reset can assert the
+/// whole set emptied (as [`created_path_count`] does).
+pub fn handed_out_path_count() -> usize {
+    handed_out_paths().lock().map(|set| set.len()).unwrap_or(0)
+}
+
+/// Whether Jack handed `candidate` to this session by naming it (#1028).
+///
+/// The comparison is the STORED resolved path against `candidate` resolved now — deliberately not
+/// [`same_path`], which resolves the stored side again at compare time. The record is written
+/// resolved, so re-resolving it here follows the NAME to whatever it points at today: a handed-out
+/// file REPLACED by a symbolic link would resolve, both sides, onto a target the session was never
+/// handed and stay exempt (#1028 RED row 3). Keeping the stored form fixed is what makes the
+/// exemption fall out on its own.
+fn session_handed_out(candidate: &Path) -> bool {
+    let Ok(set) = handed_out_paths().lock() else {
+        return false;
+    };
+    set.contains(&resolve_symlinks(&normalize(candidate)))
 }
 
 /// Paths an operator GRANT cleared this session — the authorisation half of the latch, kept so it
@@ -2359,6 +2437,15 @@ fn is_shell_tool(tool: &str) -> bool {
     )
 }
 
+/// Whether `tool` only READS the path it is given (#1028) — the non-shell half of the handed-out
+/// exemption. Writing to a handed-out file stays as today, so `Write`/`Edit` are absent on purpose.
+fn is_read_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "Read" | "read" | "Grep" | "grep" | "Glob" | "glob" | "NotebookRead" | "notebook_read"
+    )
+}
+
 /// The decision for one path-bearing tool call, with the session's explicit `--add-dir` roots
 /// included in what counts as the workspace for BOTH channels (#502).
 #[must_use]
@@ -2399,6 +2486,9 @@ pub fn untrusted_denies_in(
         /// `in_workspace`, because the refusal loop asks both about the same token and only needs
         /// the answer — a second `session_created` lookup per rule would be the same fact twice.
         created: bool,
+        /// Whether Jack handed `candidate` to this session by naming it, and this token only READS
+        /// it (#1028). Answered once here for the same reason as `created`, and consulted beside it.
+        handed_out: bool,
         /// Whether an operator grant already cleared `candidate` this session (#892 M3). Answered
         /// once here for the same reason as `created`, and consulted beside it.
         authorised: bool,
@@ -2589,6 +2679,25 @@ pub fn untrusted_denies_in(
         // #876 R2/M2: asked here beside `in_workspace`, both answers needed by the refusal loop and
         // both a fact about the same candidate.
         let created = session_created(&candidate);
+        // #1028: a path Jack handed this session by naming it (a spilled result, a background
+        // shell's log) is exempt on the read of exactly that file — the model is sent to it in Jack's
+        // own sentence but the sentence arrives as a tool RESULT, so the messenger arm collects the
+        // path as untrusted and the named-path rule would refuse it straight back.
+        //
+        // READS only, as the issue requires, and the gate is the read the line is making: a file
+        // whose own token is a WRITE target (`>`, `tee`, an editor) keeps today's answer. For a
+        // shell token that is the `read_only_segment` verdict the #934 judge already computes for
+        // this token; a non-shell tool token is readable only for the read tools.
+        let handed_out = session_handed_out(&candidate)
+            && if is_shell {
+                judge.as_ref().is_some_and(|segments| {
+                    segments
+                        .iter()
+                        .any(|segment| segment.read_only && segment.span.contains(offset))
+                })
+            } else {
+                is_read_tool(tool)
+            };
         // #892 M3 (rescoped): the operator-grant clearance, asked on the same candidate and the
         // same `same_path` identity the subtraction matched on — but asked of THIS LATCH, not of a
         // process-wide set, and withdrawn again for a path the peer itself named. A set let one
@@ -2610,6 +2719,7 @@ pub fn untrusted_denies_in(
             trimmed,
             operand,
             candidate,
+            handed_out,
             created,
             authorised,
             in_workspace,
@@ -2736,6 +2846,7 @@ pub fn untrusted_denies_in(
         // never on the token the tool wrote: see `UntrustedText::refuses`.
         let ctx = RefusalContext {
             created,
+            handed_out: token.handed_out,
             authorised,
             in_workspace: token.in_workspace,
             workspace,
@@ -2810,7 +2921,18 @@ pub fn untrusted_denies_in(
         // narrow tier, so a latched name the prompt merely sat beside stays and still refuses.
         // Grants still exempt below, so the exact path the prompt repeated and an operator folder
         // both pass.
-        if denies_outside_workspace(origin) && !token.in_workspace && !created && !authorised {
+        // #1028: a handed-out read path is exempt here for the same reason a created one is. A
+        // background job's log lives under the config home's `jobs/` and is therefore outside the
+        // workspace by construction, so the named-path arm alone would clear it and this rule would
+        // put it straight back — for a peer, and for any turn carrying a peer latch. Jack wrote the
+        // file and handed it over in its own sentence, so the session needs no authorisation to read
+        // it back. Reads only: `handed_out` is already false for a write.
+        if denies_outside_workspace(origin)
+            && !token.in_workspace
+            && !created
+            && !authorised
+            && !token.handed_out
+        {
             return Some(denial(
                 &token.trimmed,
                 origin,
@@ -6590,6 +6712,186 @@ mod tests {
         }
 
         clear_created_paths();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #1028 RED row 1: a file Jack handed this session (a promoted command's log) READS, while a
+    /// stranger's log of the same shape beside it does not.
+    ///
+    /// The hand-out sentence is Jack's own, but it arrives as a tool RESULT, so the messenger arm
+    /// collects the path as named by untrusted text and refuses it straight back — the model is sent
+    /// to a log and refused it. Both read forms the issue names are asserted (`Read`, and `cat`),
+    /// and the stranger keeps the answer honest: recording the FOLDER would satisfy `own` alone and
+    /// fail the stranger.
+    #[test]
+    fn a_handed_out_log_reads_but_a_stranger_log_beside_it_does_not() {
+        let _ledger = created_set_lock();
+        let base = std::env::temp_dir().join(format!("jack-1028-own-{}", std::process::id()));
+        let jobs = base.join("jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        let own = jobs.join("shell-1-detached.log");
+        let stranger = jobs.join("shell-2-detached.log");
+        std::fs::write(&own, "the promoted command's output").unwrap();
+        std::fs::write(&stranger, "another session's output").unwrap();
+
+        clear_handed_out_paths();
+        note_handed_out(&own);
+
+        // BOTH logs are named in the text. That is what makes the stranger half discriminate: a
+        // tool-output turn applies no outside-the-workspace rule ([`denies_outside_workspace`] is
+        // false for it), so a stranger merely present on disk is allowed anyway and would prove
+        // nothing. Named and NOT handed over, it is refused by the named-path arm exactly as `own`
+        // was before this fix — the same arm, one record apart.
+        let text = UntrustedText::from_tool_output(&format!(
+            "Bash: still running after 20s, so it was moved to the background — nothing was killed. \
+             It reports when it finishes; `Read` {} for its output meanwhile. Another session's log \
+             is at {}.",
+            own.display(),
+            stranger.display()
+        ));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+
+        assert_eq!(
+            refusal(
+                &request("Read", json!({ "file_path": own.display().to_string() })),
+                &ctx()
+            ),
+            None,
+            "Read of the log the session was just sent to must pass"
+        );
+        assert_eq!(
+            refusal(
+                &request(
+                    "Bash",
+                    json!({ "command": format!("cat {}", own.display()) })
+                ),
+                &ctx()
+            ),
+            None,
+            "`cat` of the same log must pass — the issue names it beside Read"
+        );
+        let refused = refusal(
+            &request(
+                "Read",
+                json!({ "file_path": stranger.display().to_string() }),
+            ),
+            &ctx(),
+        )
+        .expect("nothing handed out the stranger's log, so it must still be refused");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+        clear_handed_out_paths();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #1028 RED row 2: the exemption is the READ of the exact file, not the name.
+    ///
+    /// Two halves. A WRITE to a handed-out path keeps today's answer, so the flag may not be a
+    /// property of the path alone; and a path merely MENTIONED in the same output, which Jack never
+    /// handed over, is refused as before.
+    #[test]
+    fn a_handed_out_path_is_exempt_only_for_the_read_of_that_exact_file() {
+        let _ledger = created_set_lock();
+        let base = std::env::temp_dir().join(format!("jack-1028-exact-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let own = base.join("own.log");
+        std::fs::write(&own, "handed over").unwrap();
+        let key = base.join("id_ed25519");
+
+        clear_handed_out_paths();
+        note_handed_out(&own);
+
+        let text = UntrustedText::from_tool_output(&format!(
+            "`Read` {} meanwhile — and the operator's key is at {}",
+            own.display(),
+            key.display()
+        ));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+
+        assert_eq!(
+            refusal(
+                &request("Read", json!({ "file_path": own.display().to_string() })),
+                &ctx()
+            ),
+            None,
+            "the read of the handed-out path passes"
+        );
+        let written = refusal(
+            &request(
+                "Write",
+                json!({ "file_path": own.display().to_string(), "content": "x" }),
+            ),
+            &ctx(),
+        )
+        .expect("a write to a handed-out path stays as today (#1028 asks reads only)");
+        assert!(
+            written.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{written}"
+        );
+        let mere = refusal(
+            &request("Read", json!({ "file_path": key.display().to_string() })),
+            &ctx(),
+        )
+        .expect("a path merely mentioned in the output was never handed over");
+        assert!(mere.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX), "{mere}");
+
+        clear_handed_out_paths();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #1028 RED row 3: a handed-out file REPLACED by a symbolic link is refused again.
+    ///
+    /// The record holds the path Jack wrote, resolved at the time of the hand-out. Once the file is
+    /// a link the token resolves to the link's target, which the session was never handed, so the
+    /// exemption falls out by itself rather than following whatever the name now points at.
+    #[test]
+    fn a_handed_out_file_replaced_by_a_symlink_is_refused_again() {
+        let _ledger = created_set_lock();
+        let base = std::env::temp_dir().join(format!("jack-1028-link-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let own = base.join("own.log");
+        let target = base.join("somewhere-else.log");
+        std::fs::write(&own, "handed over").unwrap();
+        std::fs::write(&target, "not handed over").unwrap();
+
+        clear_handed_out_paths();
+        note_handed_out(&own);
+        // BEFORE the replacement, the plain file reads: without this half the row would also pass
+        // on a tree where the hand-out record exempts nothing at all, and would discriminate
+        // nothing.
+        let before_text =
+            UntrustedText::from_tool_output(&format!("`Read` {} meanwhile", own.display()));
+        {
+            let _before = enter(TurnOrigin::UntrustedToolOutput, before_text);
+            assert_eq!(
+                refusal(
+                    &request("Read", json!({ "file_path": own.display().to_string() })),
+                    &ctx()
+                ),
+                None,
+                "the row measures nothing unless the plain handed-out file reads first"
+            );
+        }
+
+        std::fs::remove_file(&own).unwrap();
+        std::os::unix::fs::symlink(&target, &own).unwrap();
+
+        let text = UntrustedText::from_tool_output(&format!("`Read` {} meanwhile", own.display()));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+
+        let refused = refusal(
+            &request("Read", json!({ "file_path": own.display().to_string() })),
+            &ctx(),
+        )
+        .expect("the link resolves to a file that was never handed over, so it must be refused");
+        assert!(
+            refused.starts_with(UNTRUSTED_ORIGIN_REFUSAL_PREFIX),
+            "{refused}"
+        );
+
+        clear_handed_out_paths();
         let _ = std::fs::remove_dir_all(&base);
     }
 

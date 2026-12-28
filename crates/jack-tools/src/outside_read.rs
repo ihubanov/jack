@@ -440,6 +440,107 @@ mod tests {
         (home, guard, record, gate)
     }
 
+    /// A request and context for a row: a plain `Read` of `path`, in `root` as the workspace.
+    fn read_rule(
+        path: &Path,
+        root: &Path,
+    ) -> (jack_perm::PermissionRequest, jack_perm::PermissionContext) {
+        (
+            jack_perm::PermissionRequest {
+                call_id: "outside-read-1028".into(),
+                tool: "Read".into(),
+                input: serde_json::json!({ "file_path": path.display().to_string() }),
+            },
+            jack_perm::PermissionContext {
+                workspace_root: root.to_path_buf(),
+                trust: jack_perm::WorkspaceTrust::Untrusted,
+            },
+        )
+    }
+
+    /// #1028: the hand-out record SURVIVES a resume, so the rule must be rebuilt with it.
+    ///
+    /// `rebuild_handed_out` puts the record's lines back into the set, and does so straight to the
+    /// set rather than through `record_handed_out` (which would append to the record it is reading).
+    /// A mirror hung on `record_handed_out` alone therefore misses every resumed path: the read scope
+    /// knows the log again and the rule in front of it does not — the #1028 refusal all over again on
+    /// the first `Read` after `jack -c`.
+    #[test]
+    fn a_handed_out_path_rebuilt_by_a_resume_still_passes_the_rule() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+        let root = scratch("rebuild-root");
+        let (home, _homes, _record, _gate) = handed_home("rebuild");
+        let tool_output = home.path().join("cfg").join("tool-output");
+        let handed = tool_output.join("call-rebuild.log");
+        std::fs::write(&handed, b"resumed").expect("write");
+        ledger::record_handed_out(&ledger::session_handed_out(), &handed);
+
+        // The resume: forget the paths, then rebuild them from the record on disk — exactly what a
+        // resume does, and exactly what a mirror on `record_handed_out` alone would not cover.
+        ledger::clear_handed_out();
+        let rebuilt = ledger::rebuild_handed_out(&ledger::session_handed_out());
+        assert_eq!(
+            rebuilt, 1,
+            "precondition: the resume rebuilt the recorded path"
+        );
+
+        let text =
+            UntrustedText::from_tool_output(&format!("`Read` {} meanwhile", handed.display()));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        let (request, ctx) = read_rule(&handed, root.path());
+        assert_eq!(
+            jack_perm::peer_origin::refusal(&request, &ctx),
+            None,
+            "the resumed path is this session's own hand-out and must pass the rule"
+        );
+    }
+
+    /// #1028: the other direction — a session CHANGE must forget the previous session's paths.
+    ///
+    /// `clear_handed_out` is what `/resume`, `/clear` and a fork call (through
+    /// `open_handed_out_store`). It empties the ledger's set; a mirror that is only ever ADDED to
+    /// keeps the former session's paths, so a `Read` of another session's log stays exempt although
+    /// nothing handed it over here.
+    #[test]
+    fn a_previous_sessions_hand_out_is_refused_again_after_a_session_change() {
+        use jack_perm::peer_origin::{enter, TurnOrigin, UntrustedText};
+        let root = scratch("change-root");
+        let (home, _homes, _record, _gate) = handed_home("change");
+        let tool_output = home.path().join("cfg").join("tool-output");
+        let former = tool_output.join("call-former.log");
+        std::fs::write(&former, b"former session").expect("write");
+        ledger::record_handed_out(&ledger::session_handed_out(), &former);
+
+        let text =
+            UntrustedText::from_tool_output(&format!("`Read` {} meanwhile", former.display()));
+        let _scope = enter(TurnOrigin::UntrustedToolOutput, text);
+        let (request, ctx) = read_rule(&former, root.path());
+        assert_eq!(
+            jack_perm::peer_origin::refusal(&request, &ctx),
+            None,
+            "precondition: in its own session the hand-out passes the rule"
+        );
+
+        // The session change: another store, which clears the former session's paths first.
+        let other = home
+            .path()
+            .join("cfg")
+            .join("projects")
+            .join("-t")
+            .join("other.handed-out");
+        ledger::open_handed_out_store(other);
+
+        assert_eq!(
+            jack_perm::peer_origin::handed_out_path_count(),
+            0,
+            "the mirror still holds the former session's path"
+        );
+        assert!(
+            jack_perm::peer_origin::refusal(&request, &ctx).is_some(),
+            "a path handed out in the PREVIOUS session must be refused after the change"
+        );
+    }
+
     #[test]
     fn the_switch_is_truthy_only_for_its_named_values() {
         for on in ["1", "true", "TRUE", "yes", "on", " 1 "] {

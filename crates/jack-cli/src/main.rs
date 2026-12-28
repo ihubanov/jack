@@ -1779,6 +1779,10 @@ fn main() -> ExitCode {
 fn begin_session() {
     jack_perm::peer_origin::clear_created_paths();
     jack_perm::peer_origin::clear_approvals();
+    // #1028: the handed-out record is a process-wide set like the two above and has the same lifetime
+    // problem. A path the PREVIOUS session was handed is not evidence that this one was, and a stale
+    // entry would exempt a read the new session was never pointed at.
+    jack_perm::peer_origin::clear_handed_out_paths();
     // #892 M3: the operator-grant ledger is the third process-wide record and has the same
     // lifetime problem the two above were cleared for. A grant carried over is worse than a stale
     // created path: it stands in for an operator brief the new session never saw.
