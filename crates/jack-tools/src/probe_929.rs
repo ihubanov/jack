@@ -1071,8 +1071,29 @@ fn a_script_file_operand_is_refused_and_a_provable_read_is_not() {
     }
 }
 
-/// Two rows from the hunt list that go through the real scan and print its verdict, as they were
-/// argued over: the immediate predecessor and a `)` shape.
+/// The three corpus lines security and I disagree on: reads of the installed-plugins directory.
+#[test]
+fn diag_plugins() {
+    let Ok(path) = std::env::var("JACK_929_CORPUS") else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        panic!("cannot read corpus {path}");
+    };
+    let f = fixture();
+    for line in text.lines() {
+        if !line.contains("plugin") && !line.contains("hooks") {
+            continue;
+        }
+        if let Some(m) = f.scan(line) {
+            let path = m.lines().next().unwrap_or("");
+            let path = path.rsplit_once('0').map_or(path, |(_, t)| t).trim();
+            println!("DIAG path={path}");
+            println!("DIAG cmd={}", line.replace('\n', " "));
+        }
+    }
+}
+
 #[test]
 fn diag_h1() {
     let f = fixture();
@@ -1114,4 +1135,38 @@ fn diag_gained() {
             None => println!("DIAG ALLOWED {command}"),
         }
     }
+}
+
+/// Cost: run every recorded line that could reach the policy through the real guard and print the
+/// ones it refuses. `JACK_929_CORPUS` is the prefiltered file, one command per line; a refusal here
+/// is a line an ordinary session really ran and that this layer now stops.
+///
+/// The homes come from the fixture, so nothing here touches the process environment (#933 F2).
+#[test]
+fn cost() {
+    let Ok(path) = std::env::var("JACK_929_CORPUS") else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        panic!("cannot read corpus {path}");
+    };
+    let f = fixture();
+    let mut total = 0usize;
+    let mut refused = 0usize;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        if let Some(message) = f.scan(line) {
+            refused += 1;
+            let kind = if message.to_lowercase().contains("unresolvable") {
+                "UNRESOLVABLE"
+            } else {
+                "HIT"
+            };
+            println!("COST {kind}\t{}", line.replace('\t', " "));
+        }
+    }
+    println!("COST_TOTAL {total} COST_REFUSED {refused}");
 }

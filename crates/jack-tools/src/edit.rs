@@ -252,6 +252,12 @@ pub(crate) struct EntityHit {
     line: String,
 }
 
+/// The variable that names the recorded #939 case file, read only by the ignored replay test. It
+/// lives here and not inside the test module because the self-map scans a file's PRODUCTION region
+/// only, so a name spelled solely under `#[cfg(test)]` can never reach it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const CASES_ENV: &str = "JACK_939_CASES";
+
 /// #939: the first entity in `new_text` that stands in CODE.
 ///
 /// The bytes are walked with a quote state, so an entity inside `'…'`, `"…"`, a backtick span or a
@@ -3341,6 +3347,49 @@ mod tests {
                 "{name}: a raw run is inside: {out:?}"
             );
         }
+    }
+
+    /// Fault 6: the measurement, with THIS code. The 100 cases stay on the machine; each row of the
+    /// file is `refused<TAB>start<TAB>new_text` (start empty = undecidable) and the test replays it
+    /// through the real gate. Ignored by default, since it needs the file.
+    ///
+    /// `JACK_939_CASES=<file> cargo test -p jack-tools --lib the_case_file -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "needs JACK_939_CASES"]
+    async fn the_case_file_is_replayed_through_the_gate() {
+        let Ok(cases) = std::env::var(CASES_ENV) else {
+            panic!("set {CASES_ENV} to the case file");
+        };
+        let text = std::fs::read_to_string(&cases).unwrap();
+        let (mut wrong, mut refused, mut total) = (0, 0, 0);
+        for (n, row) in text.lines().enumerate() {
+            let mut f = row.split('\t');
+            let (Some(expect), Some(start), Some(new)) = (f.next(), f.next(), f.next()) else {
+                continue;
+            };
+            total += 1;
+            let path = std::path::Path::new("case.rs");
+            let from = match start {
+                "code" => Some(Inner::Code),
+                "double" => Some(Inner::Double),
+                "single" => Some(Inner::Single),
+                "backtick" => Some(Inner::Backtick),
+                _ => None,
+            };
+            let got = entity_gate(new, "", path, from).is_some();
+            if got {
+                refused += 1;
+            }
+            if (got && expect != "refuse") || (!got && expect == "refuse") {
+                wrong += 1;
+                println!("{:03} WRONG expect={expect} start={start} {new}", n + 1);
+                if wrong > 1 {
+                    break;
+                }
+            }
+        }
+        println!("cases {total}: refuse {refused}, wrong {wrong}");
+        assert!(wrong <= 1, "{wrong} wrong of {total}");
     }
 
     /// The scan must be linear and must always ADVANCE. The endless loop that froze a real session

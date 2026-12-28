@@ -19,7 +19,7 @@
 //! command WRITES itself (`> f`, `-o f`, `tee f`) stays one, and so does a file the request names
 //! again as a result outside the command.
 
-use jack_core::deliverable_check::{Deliverable, TaskDeliverables};
+use jack_core::deliverable_check::{Deliverable, TaskDeliverables, CORPUS_ENV, OUT_ENV};
 
 /// The file paths a task statement names as deliverables, in the order it named them.
 fn files(text: &str) -> Vec<String> {
@@ -148,4 +148,118 @@ fn a_command_written_or_elsewhere_named_file_stays_a_deliverable() {
         files(named).iter().any(|path| path == "data.csv"),
         "#1000: {named:?} names data.csv again as a result"
     );
+}
+
+/// The replay over requests that really happened on this machine.
+///
+/// Ignored, because the corpus is not in the tree: it is the first user message of every print-mode
+/// (`-p`) session recorded here, collected out of `~/.jack/projects`. Point `JACK_1000_CORPUS` at
+/// the collected JSON (an array of `{"file": …, "text": …}`) and `JACK_1000_OUT` at where the
+/// per-request demands should be dumped; then run with `--ignored` against both arms, with the same
+/// corpus, and diff the two counts. Only counts and invented examples belong in the PR.
+///
+/// It asserts nothing about the corpus itself — the requests are whatever happened — so the same
+/// row runs on the unfixed arm and the fixed one.
+#[test]
+#[ignore = "needs JACK_1000_CORPUS pointed at the collected print-mode requests"]
+fn replay_the_printed_requests_recorded_on_this_machine() {
+    let Ok(corpus_path) = std::env::var(CORPUS_ENV) else {
+        eprintln!("{CORPUS_ENV} unset — nothing to replay");
+        return;
+    };
+    let raw = std::fs::read_to_string(&corpus_path).expect("read the corpus");
+    let requests = json_requests(&raw);
+    assert!(
+        !requests.is_empty(),
+        "the corpus at {corpus_path} held no request text"
+    );
+
+    // index -> the paths the REAL extractor demands of that request.
+    let mut out = String::from("{\n");
+    let mut total = 0usize;
+    let mut with_any = 0usize;
+    let mut options = 0usize;
+    for (index, text) in requests.iter().enumerate() {
+        let got = files(text);
+        total += got.len();
+        if !got.is_empty() {
+            with_any += 1;
+        }
+        // An option word: the demand is a dash word, the defect's own shape.
+        options += got
+            .iter()
+            .filter(|path| {
+                path.rsplit('/')
+                    .next()
+                    .is_some_and(|base| base.starts_with('-'))
+            })
+            .count();
+        let rendered: Vec<String> = got.iter().map(|path| format!("{path:?}")).collect();
+        out.push_str(&format!("  \"{index}\": [{}],\n", rendered.join(", ")));
+    }
+    out.push_str("}\n");
+    if let Ok(dest) = std::env::var(OUT_ENV) {
+        std::fs::write(&dest, &out).expect("write the demand dump");
+    }
+
+    eprintln!(
+        "REPLAY requests={} with_any_demand={with_any} demands={total} option_words_demanded={options}",
+        requests.len()
+    );
+    for text in requests.iter() {
+        for path in files(text) {
+            if path
+                .rsplit('/')
+                .next()
+                .is_some_and(|base| base.starts_with('-'))
+                && options <= 8
+            {
+                eprintln!("  OPTION {path:?} <- {:?}", text.replace('\n', " "));
+            }
+        }
+    }
+}
+
+/// The `text` fields of the corpus JSON, in order.
+///
+/// Hand-rolled rather than through `serde_json` so the row needs no dev-dependency the crate does
+/// not already carry for its own tests.
+fn json_requests(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(at) = rest.find("\"text\"") {
+        rest = &rest[at + "\"text\"".len()..];
+        let Some(open) = rest.find('"') else { break };
+        rest = &rest[open + 1..];
+        let mut text = String::new();
+        let mut chars = rest.char_indices();
+        let mut consumed = 0usize;
+        while let Some((at, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    let Some((_, next)) = chars.next() else { break };
+                    text.push(match next {
+                        'n' => '\n',
+                        't' => '\t',
+                        'r' => '\r',
+                        other => other,
+                    });
+                    consumed = at + next.len_utf8();
+                }
+                '"' => {
+                    consumed = at + 1;
+                    break;
+                }
+                other => {
+                    text.push(other);
+                    consumed = at + other.len_utf8();
+                }
+            }
+        }
+        rest = &rest[consumed..];
+        if !text.trim().is_empty() {
+            out.push(text);
+        }
+    }
+    out
 }

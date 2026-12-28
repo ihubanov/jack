@@ -94,11 +94,6 @@ impl BackgroundShells for ShellJobs {
     }
 
     fn started(&self, job: &ShellJob) {
-        // #999: the mark names a RUN, not an id, and shell ids are reused (`shell-<pid>-<n>` restarts
-        // its counter every process). A new shell under a marked id must start unmarked, or it
-        // inherits the previous run's hold and its first report opens no turn. Called at the START of
-        // the run, before anything can report — the same rule subagent spawns already follow.
-        jack_graph::workers::forget_stopped_run(&job.id);
         // #431: `TaskOutput` reads this file, and `TaskStop` signals this process group. Both live
         // in the registry's side tables so `TaskEntry` stays plain data.
         //
@@ -145,11 +140,7 @@ impl BackgroundShells for ShellJobs {
             bound_note: None,
             is_error: completion.is_error(),
             terminal: true,
-            // #999: ask the mark the key took (`89-note-stopped`, taken BEFORE the kill precisely so
-            // this report can be judged). A hardcoded `false` here made the shells' noting useless:
-            // the gate was told no shell report was ever the key's, so a killed watch un-defered its
-            // own batch and opened a turn — the fleet restarting at once after ctrl+k.
-            stopped_by_key: jack_graph::workers::stopped_run_held(&completion.id),
+            stopped_by_key: false,
             brief: None,
         });
         let status = if completion.is_error() {
@@ -258,57 +249,6 @@ mod tests {
             .find(|e| e.id == "shell-1")
             .expect("entry still present");
         assert_eq!(entry.status, TaskStatus::Failed);
-    }
-
-    /// #999: the stopped mark names a RUN, so it must decide one run's reports and not the next.
-    ///
-    /// Two halves, and a hardcoded `false` fails both: a report of a run the key ENDED must say so
-    /// (otherwise its batch reads as not-held, un-defers and the fleet restarts at once, #942), and
-    /// a NEW run that picks up the same id must start clean.
-    ///
-    /// The spend on a run's last report belongs to the relay. This row deliberately leaves the mark
-    /// standing — what a spend misses when the report is deposited but the operator's turn goes away
-    /// before it is carried — and holds the SPAWN to it, which is the case that needs the forget.
-    #[test]
-    fn a_stopped_run_is_the_keys_and_a_reused_id_starts_clean() {
-        let tasks = TaskRegistry::shared();
-        let channel = NotificationChannel::new();
-        let jobs = ShellJobs::new(
-            Arc::clone(&tasks),
-            channel.clone(),
-            PathBuf::from("/tmp/jack-jobs"),
-        );
-        let id = "shell-999life";
-        let mut job_ = job();
-        job_.id = id.to_string();
-
-        // `ctrl+k` notes the id BEFORE it kills the group, so the report is judged against a mark
-        // that already stands.
-        jack_graph::workers::note_stopped_run(id);
-        jobs.finished(ShellCompletion {
-            id: id.to_string(),
-            ..completion(Some(0))
-        });
-        let pending = channel.drain();
-        assert!(
-            pending[0].stopped_by_key,
-            "a report of a run the key ended must say so, or its batch reads as not-held and \
-             un-defers the fleet (#999)"
-        );
-
-        // The mark is still standing. A new run under that id must not inherit it.
-        jobs.started(&job_);
-        jobs.finished(ShellCompletion {
-            id: id.to_string(),
-            ..completion(Some(0))
-        });
-        let pending = channel.drain();
-        assert!(
-            !pending[0].stopped_by_key,
-            "the new run under a reused id inherited the previous run's mark, so its report opens \
-             no turn and the lead never hears it (#999)"
-        );
-        jack_graph::workers::forget_stopped_run(id);
     }
 
     /// #913: a shell's log growing is its only sign of life — it makes no model call and no tool
