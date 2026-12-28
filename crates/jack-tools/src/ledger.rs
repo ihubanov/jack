@@ -183,8 +183,24 @@ fn admissible_canonical(path: &std::path::Path) -> Option<std::path::PathBuf> {
     admissible(&canon).then_some(canon)
 }
 
-fn insert_handed_out(set: &HandedOut, canon: std::path::PathBuf) {
-    set.lock().unwrap_or_else(|e| e.into_inner()).insert(canon);
+/// The ONE place a hand-out enters the set, so the two records cannot drift — `record_handed_out`
+/// and `rebuild_handed_out` both land here.
+///
+/// #1028: every insertion is mirrored into `jack-perm`, which decides the untrusted-path rule that
+/// runs in FRONT of the read scope. The scope already honoured this record (#996) but the rule did
+/// not, so Jack's own sentence sent the model to a log and the very next `Read` of it was refused.
+/// The mirror hangs on the INSERT rather than on the record function, because a resume rebuilds the
+/// paths straight to the set without appending to the record it is reading — with the mirror on
+/// `record_handed_out` alone, every resumed path is exempt for the scope and refused by the rule.
+///
+/// Returns whether the path was new, which is what the rebuild counts.
+fn insert_handed_out(set: &HandedOut, canon: std::path::PathBuf) -> bool {
+    let inserted = set
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(canon.clone());
+    jack_perm::peer_origin::note_handed_out(&canon);
+    inserted
 }
 
 /// Whether `canon` is a plain file under one of the config home's evidence folders.
@@ -279,10 +295,15 @@ pub(crate) fn handed_out_gate() -> std::sync::MutexGuard<'static, ()> {
 /// Drop every recorded path. Called when the session CHANGES (`/resume`, `/clear`, a fork): the set
 /// is process memory, so without this one session's paths are admitted in the next, possibly for
 /// another project.
+///
+/// #1028: the perm mirror is process memory too, so it is cleared in the same breath. A mirror that
+/// was only ever ADDED to kept the former session's paths, and a `Read` of another session's log was
+/// exempt after the change although nothing handed it over here.
 pub fn clear_handed_out() {
     let set = session_handed_out();
     let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
     guard.clear();
+    jack_perm::peer_origin::clear_handed_out_paths();
 }
 
 /// Append `canon` to the side file, one path per line. Best-effort: an unwritable record costs the
@@ -327,13 +348,13 @@ pub fn rebuild_handed_out(set: &HandedOut) -> usize {
     };
     let mut added = 0;
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        // Straight to the set, not `record_handed_out`: that one APPENDS, and a rebuild that wrote
-        // the record back into itself would double the file on every resume.
+        // Straight to the SET, not `record_handed_out`: that one APPENDS, and a rebuild that wrote
+        // the record back into itself would double the file on every resume. It goes through
+        // `insert_handed_out` all the same, so the perm mirror is rebuilt with the set (#1028).
         let Some(canon) = admissible_canonical(std::path::Path::new(line)) else {
             continue;
         };
-        let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.insert(canon) {
+        if insert_handed_out(set, canon) {
             added += 1;
         }
     }
