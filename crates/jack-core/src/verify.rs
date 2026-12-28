@@ -4785,17 +4785,33 @@ fn bare_output_values(text: &str) -> Vec<String> {
                 continue;
             }
             // Step over whitespace, the filler the deriver puts in the way ("prints ITS OUTPUT
-            // 462"), and any further introducer, all of which are not the value.
+            // 462"), and any further introducer, all of which are not the value. Also over the
+            // quoted command and an opening bracket: run14's goal is "its reported output is the
+            // result of `python3 -c '…'` (462)", where the value sits BEHIND the quotation, and
+            // stopping at the backquote left the goal with no value at all — the demand then fell
+            // back to the command, so a right reply and a wrong one were refused identically.
             let mut i = at + introducer.len();
             loop {
-                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'(') {
                     i += 1;
+                }
+                if matches!(bytes.get(i), Some(b'`') | Some(b'\'')) {
+                    let quote = bytes[i];
+                    let Some(close) = bytes[i + 1..].iter().position(|b| *b == quote) else {
+                        break;
+                    };
+                    i += 1 + close + 1;
+                    continue;
                 }
                 if i >= bytes.len() || !bytes[i].is_ascii_alphanumeric() {
                     break;
                 }
                 let word = word_from(i);
-                if !FILLER.contains(&word) && !INTRODUCERS.contains(&word) {
+                // A digit has no word to read: fall through to the NUMBER reader below. run14's
+                // goal is "…its reported output is the result of `python3 -c '…'` (462)", and
+                // stopping here left the goal with no value at all — the demand then fell back to
+                // the command, so a right reply and a wrong one were refused identically.
+                if word.is_empty() || (!FILLER.contains(&word) && !INTRODUCERS.contains(&word)) {
                     break;
                 }
                 i += word.len();
@@ -4901,6 +4917,35 @@ fn bare_output_values(text: &str) -> Vec<String> {
 /// form exists.
 fn demanded_literal(text: &str) -> Option<String> {
     demanded_literals(text).into_iter().next()
+}
+
+/// Does this literal name a COMMAND LINE rather than a value? A space, or a character no plain
+/// token holds, means the deriver quoted the invocation itself.
+///
+/// One reading, two users: `cite_from_log` proves such a literal by the call having RUN it, and
+/// [`output_demand`] uses it to decide that the reply need not repeat the same words.
+fn command_shaped(literal: &str) -> bool {
+    literal.chars().any(|c| {
+        c.is_whitespace() || !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+    })
+}
+
+/// **#1019 item 3**: the literal a reply must actually CARRY, when a goal is about a command and its
+/// output.
+///
+/// A goal like "`python3 job1.py` prints 462" yielded the quoted command as its literal, so a reply
+/// that said "462" and did not spell the command back was refused — "it is a claim about the reply,
+/// and the final reply does not contain `python3 job1.py`". The VALUE is the fact; the command word
+/// is not owed to the reply. So where the goal also names a value, that value is the demand.
+///
+/// `None` means there is nothing to demand of the reply — better than refusing over the wrong
+/// literal. A goal naming only a command ("run `cargo fmt`") still demands its command, and the
+/// plain reply-form [`reply_form_gap`] is left alone: it answers a different question (what a reply
+/// that was *supposed* to say a word is missing).
+fn output_demand(text: &str) -> Option<String> {
+    let literals = demanded_literals(text);
+    let value = literals.iter().find(|literal| !command_shaped(literal));
+    value.cloned().or_else(|| literals.into_iter().next())
 }
 
 // --- #609 §4: `prove_goal` — the evidence gate, COMPOSED onto the #600 done-check --------------
@@ -5082,7 +5127,7 @@ fn prove_goal_inner(
         // and keeps the shipped answer rather than passing on a guess.
         if kind == Some(GoalKind::Communicative) && reply.is_some() {
             unverified.retain(|item| item.text() != criterion.text);
-            if let Some(needle) = demanded_literal(&criterion.text) {
+            if let Some(needle) = output_demand(&criterion.text) {
                 let carries = reply.is_some_and(|reply| {
                     reply.to_ascii_lowercase().contains(&needle.to_lowercase())
                 });
@@ -6210,11 +6255,7 @@ fn cite_from_log(
     // A literal that names the COMMAND itself is proved by the call having run it; every other
     // literal ("462", "hello.html") must be in the OUTPUT. That is the operator's line: the input
     // may match only where the input is the demanded fact.
-    let command_like = |literal: &str| {
-        literal.chars().any(|c| {
-            c.is_whitespace() || !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
-        })
-    };
+    let command_like = command_shaped;
     let mut cited: Option<usize> = None;
     let mut missing: Option<String> = None;
     for literal in &wanted {
@@ -12581,6 +12622,61 @@ mod tests {
                 "`{refused}` names no result"
             );
         }
+    }
+
+    /// **#1019 item 3** (RED before the fix): the reply is asked for the OUTPUT VALUE, not for the
+    /// command word. The deriver wrote the invocation into the goal, so the reply that said `462`
+    /// and did not spell `python3 job1.py` back was refused for a literal it never owed.
+    #[test]
+    fn a_goal_naming_a_command_and_its_output_demands_the_output() {
+        assert_eq!(
+            output_demand("`python3 job1.py` prints 462"),
+            Some("462".to_string()),
+            "the value is the fact; the command line is not owed to the reply"
+        );
+        assert_eq!(
+            output_demand("running `python3 -c 'print(6*7*11)'` outputs 462"),
+            Some("462".to_string()),
+            "a quoted command with a space is command-shaped and is passed over"
+        );
+        assert_eq!(
+            output_demand("the command prints 6*7*11 = 462"),
+            Some("462".to_string()),
+            "an unquoted arithmetic spelling already yields the result"
+        );
+        // A goal naming ONLY a command keeps demanding it: there is no value to prefer.
+        assert_eq!(
+            output_demand("run `cargo fmt`"),
+            Some("cargo fmt".to_string()),
+            "nothing better is owed"
+        );
+        assert_eq!(output_demand("Job 1 is done"), None, "no literal at all");
+    }
+
+    /// The refusal the issue measured, end to end: a reply carrying the value is refused today
+    /// because the goal quoted the command.
+    ///
+    /// The goal must be COMMUNICATIVE-shaped (`the reply says …`) or the arm never runs at all —
+    /// `output_demand` is reached only from that arm, and a bare "`x` prints 462" classifies as
+    /// State and goes through the citation pass instead. The issue's own refusal ("it is a claim
+    /// about the reply, and the final reply does not contain …") is that arm's wording.
+    #[test]
+    fn a_reply_carrying_the_value_is_not_refused_for_the_command_word() {
+        let criterion = [citing("the reply says `python3 job1.py` prints 462", None)];
+        let calls = vec![ToolCall::new("Bash", false, "462")
+            .with_input(r#"{"command":"python3 job1.py"}"#)
+            .with_effect(0, false)];
+        assert_eq!(
+            prove_goal_against_reply_kinded(&criterion, &calls, "Job 1 ran and printed 462."),
+            Vec::new(),
+            "the value is in the reply, which is all the goal asked of it"
+        );
+        // And the other half still holds: a reply WITHOUT the value is still refused.
+        assert_eq!(
+            prove_goal_against_reply_kinded(&criterion, &calls, "Job 1 ran fine.").len(),
+            1,
+            "no value in the reply is still a real shortfall"
+        );
     }
 
     #[test]
