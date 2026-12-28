@@ -75,6 +75,7 @@ fn notification(completion: &ShellCompletion) -> CompletionNotification {
         brief: None,
         is_error: completion.is_error(),
         terminal: true,
+        stopped_by_key: false,
     }
 }
 

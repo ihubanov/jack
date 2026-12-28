@@ -874,6 +874,7 @@ impl ToolRunner for ChildMessageRunner {
             bound_note: None,
             is_error: false,
             terminal: false,
+            stopped_by_key: false,
             brief: None,
         });
         ToolOutput {

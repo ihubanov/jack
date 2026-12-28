@@ -47,6 +47,7 @@ pub fn notifier(
             // `done-*` closes it. Reporting an attention line as terminal would release the
             // end-of-run predicate while the job was still printing.
             terminal: latest.verdict.is_terminal(),
+            stopped_by_key: false,
             brief: None,
         });
         if let Some(change) = &on_change {
