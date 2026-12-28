@@ -177,6 +177,21 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      # No compiles and no toolchain, so it rides the fmt job rather than a cold one.
+      #
+      # NOTE the path: `scripts/`, not `ops/`. The other name gates live in `ops/`, which
+      # `ops/publish-exclude.txt` prunes from the export — so a gate under it is "No such file or
+      # directory" on the public run while passing here. `scripts/` is published and is where this
+      # workflow keeps its other gates (#205).
+      #
+      # The negative control runs FIRST and unconditionally: a scan that rotted into matching
+      # nothing would otherwise report a clean tree forever.
+      - name: a JACK_<number>_ name is a replay switch, not a setting (#1027)
+        run: |
+          set -eu
+          python3 scripts/no-test-switches-gate.py --self-test
+          python3 scripts/no-test-switches-gate.py
+
   # ---------------------------------------------------------------------------------------------
   # clippy — the FULL set GitLab's `fmt-clippy` job runs, which is FOUR commands, not one.
   #

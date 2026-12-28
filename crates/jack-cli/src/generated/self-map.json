@@ -214,26 +214,6 @@
       "config_home_dir": ".jack",
       "env_names": [
         {
-          "name": "JACK_1000_CORPUS",
-          "path": "crates/jack-core/src/deliverable_check.rs"
-        },
-        {
-          "name": "JACK_1000_OUT",
-          "path": "crates/jack-core/src/deliverable_check.rs"
-        },
-        {
-          "name": "JACK_929_CORPUS",
-          "path": "crates/jack-tools/src/probe_929.rs"
-        },
-        {
-          "name": "JACK_939_CASES",
-          "path": "crates/jack-tools/src/edit.rs"
-        },
-        {
-          "name": "JACK_952_CORPUS",
-          "path": "crates/jack-core/src/graph_workers.rs"
-        },
-        {
           "name": "JACK_ACTIVE_WAIT_WARN_SECS",
           "path": "crates/jack-cli/src/vitals.rs"
         },
