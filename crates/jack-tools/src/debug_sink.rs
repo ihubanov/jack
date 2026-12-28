@@ -975,9 +975,11 @@ fn scan_with<T>(
     /// `ln -sf` to "just point it somewhere", and the read side refuses a link — so an unscanned `ln`
     /// silently disables the layer. `install`, `rsync`, `truncate` and `dd` write an argument the
     /// same way and are scanned by the same rule.
-    const WRITERS: [&str; 22] = [
+    const WRITERS: [&str; 23] = [
         "cp", "mv", "tee", "ln", "install", "rsync", "truncate", "dd", "scp", "cpio", "unzip",
         "bsdtar", "tar", "git", "touch", "chmod", "chown", "rm", "ed", "ex", "patch", "sponge",
+        // `sudoedit` names the FILES it edits and no command, so it is a writer and not a wrapper.
+        "sudoedit",
     ];
     /// Keywords that sit IN FRONT of an assignment instead of being a command (#929):
     /// `export d=~/.jack`, `declare d=~/.jack`. Command position survives them, so the assignment
@@ -1000,6 +1002,34 @@ fn scan_with<T>(
     /// the same dispatch (so `xargs -I{} sh -c {}` reaches the `sh` arm). What is left is the payload
     /// of that command, which layer A cannot see (#933 row 49).
     const XARGS: [&str; 1] = ["xargs"];
+
+    /// A WRAPPER sits in front of the real command and names no path itself, so the command word
+    /// behind it is skipped to and dispatched for real. Without this, `sudo tee ~/.jack/settings.json`
+    /// was allowed while the bare `tee` was caught — the wrapper, not the word, decided (#929).
+    ///
+    /// `sudoedit` is NOT here: it takes the files themselves and no command, so it is a writer.
+    const WRAPPERS: [&str; 9] = [
+        "sudo", "env", "nohup", "command", "nice", "timeout", "exec", "time", "stdbuf",
+    ];
+
+    /// Wrapper flags whose VALUE is the next word (`nice -n 19`, `sudo -u bob`), so the value is not
+    /// mistaken for the command. Per wrapper, because the same LETTER differs: `-n` takes a value
+    /// for `nice` (priority) and none for `sudo` (`--non-interactive`), and `-s` takes one for
+    /// `timeout` (signal) and none for `sudo` (`--shell`). A single shared list silently ate the
+    /// command behind `sudo -n tee` and so let the write through.
+    fn wrapper_takes_value(wrapper: &str, flag: &str) -> bool {
+        match wrapper {
+            "nice" => matches!(flag, "-n" | "--adjustment"),
+            "sudo" => matches!(
+                flag,
+                "-u" | "-g" | "-C" | "-p" | "-r" | "-t" | "-D" | "-a" | "-c"
+            ),
+            "timeout" => matches!(flag, "-s" | "-k" | "--signal" | "--kill-after"),
+            "stdbuf" => matches!(flag, "-i" | "-o" | "-e"),
+            "env" => matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir"),
+            _ => false,
+        }
+    }
 
     /// `git` subcommands that do not rewrite a tracked file (#933 F4): staging stages, and the
     /// others only view. `git checkout`/`restore` do rewrite and are not listed.
@@ -1091,6 +1121,15 @@ fn scan_with<T>(
         // `xargs OPTIONS COMMAND …`: its own options are skipped, then the next word is a COMMAND and
         // is dispatched for real (#933 row 49 — `xargs -I{} sh -c {}` used to lose the `sh`).
         expect_xargs_command: bool,
+        // A WRAPPER was just read: its own words name no path, so they are skipped and the command
+        // behind them is dispatched for real (#929 — `sudo tee P` used to be allowed). The name is
+        // kept because which flags carry a value is per wrapper, not one shared list.
+        wrapper: Option<&'static str>,
+        // The wrapper flag just read carries its value in the NEXT word (`nice -n 19`), which is
+        // therefore not the command.
+        wrapper_value_next: bool,
+        // `timeout DURATION COMMAND`: the duration is a bare positional, not the command.
+        wrapper_expect_duration: bool,
         // The current `Script` mode came from a bare `-e`, so it covers ONLY the program word: a later
         // operand of `perl -e 's/a/b/' file` is a file perl READS, and judging it as a script would
         // refuse `perl -e 's/a/b/' ~/.jack/settings.json` (#933 v3).
@@ -1126,6 +1165,9 @@ fn scan_with<T>(
                 switchy_first: false,
                 seen_operand: false,
                 expect_xargs_command: false,
+                wrapper: None,
+                wrapper_value_next: false,
+                wrapper_expect_duration: false,
                 script_from_e: false,
                 script_reads_provable: false,
                 script_arg_done: false,
@@ -1249,6 +1291,36 @@ fn scan_with<T>(
                     }
                     index += 1;
                     continue;
+                }
+                // A WRAPPER in front of the command: skip its own words (they name no path) and
+                // dispatch the real command word that follows. Without this, `sudo tee P` was
+                // allowed while the bare `tee P` was caught — the wrapper decided, not the word (#929).
+                if let Some(wrapper) = st.wrapper {
+                    if st.wrapper_value_next {
+                        // The value of the last flag (`nice -n`, `sudo -u bob`), not the command.
+                        st.wrapper_value_next = false;
+                        index += 1;
+                        continue;
+                    }
+                    if word.starts_with('-') && word != "-" {
+                        st.wrapper_value_next = wrapper_takes_value(wrapper, word);
+                        index += 1;
+                        continue;
+                    }
+                    // `timeout DURATION` before the command it governs; `env`/`sudo` may hold
+                    // `K=V` / `-` and keep going (the `-` is sudo's `-i`-style separator).
+                    if st.wrapper_expect_duration {
+                        st.wrapper_expect_duration = false;
+                        index += 1;
+                        continue;
+                    }
+                    if let Some((name, value)) = assignment_parts(word) {
+                        vars.assign(name, value);
+                        index += 1;
+                        continue;
+                    }
+                    st.wrapper = None;
+                    st.command_position = true;
                 }
                 // `xargs`: its own options are its own and name no path; the first word after them is
                 // a COMMAND, so command position comes back and the word is dispatched below (#933
@@ -1699,6 +1771,13 @@ fn scan_with<T>(
                                 ":" => st.mode = Some(Mode::Expand),
                                 // `xargs`: skip its options, then the next word is a command again.
                                 name if XARGS.contains(&name) => st.expect_xargs_command = true,
+                                // A wrapper names no path itself; the word after its own flags is
+                                // dispatched for real (the arm above skips them) (#929). The NAME is
+                                // kept, because which of its flags carry a value is per wrapper.
+                                name if WRAPPERS.contains(&name) => {
+                                    st.wrapper = WRAPPERS.iter().find(|w| **w == name).copied();
+                                    st.wrapper_expect_duration = name == "timeout";
+                                }
                                 name if WRITERS.contains(&name) => st.mode = Some(Mode::Operand),
                                 name if IN_PLACE.contains(&name) => {
                                     st.mode = Some(Mode::MaybeInPlace)
@@ -2442,6 +2521,202 @@ mod tests {
                 "user settings file",
                 crate::policy_paths::Depth::ThePath
             ))
+        );
+    }
+
+    /// #929: the model writes `$HOME/.jack/settings.json` far more often than the absolute spelling,
+    /// and `$JACK_CONFIG_DIR/settings.json` is how the lanes spell the very file this guard exists
+    /// for. Both are the SAME file as the absolute form, so the guard has to reach them.
+    #[test]
+    fn a_home_spelled_policy_path_is_refused_in_a_shell_write() {
+        let home = Some(Path::new("/h"));
+        let cwd = Path::new("/w");
+        let cfg = Some(Path::new("/h/.jack"));
+        // `sink_dir`/`debug_file` are None so only the policy arm can answer.
+        let hit =
+            |command: &str| super::bash_refusal_for_at(command, cwd, home, None, None, cfg, cfg);
+        for command in [
+            "echo '{}' > $HOME/.jack/settings.json",
+            "echo '{}' > ${HOME}/.jack/settings.json",
+            "echo '{}' >> \"$HOME/.jack/settings.json\"",
+            "echo '{}' > $JACK_CONFIG_DIR/settings.json",
+            "echo '{}' > ${JACK_CONFIG_DIR}/settings.json",
+            "cp /tmp/clean.json $HOME/.jack/settings.json",
+            "echo x | tee $JACK_CONFIG_DIR/settings.json",
+        ] {
+            assert!(hit(command).is_some(), "should be refused: {command}");
+        }
+    }
+
+    /// Controls for what must go on working: a `$HOME` write OUTSIDE the guarded home is allowed,
+    /// and an in-line assignment still RETARGETS `$HOME` (#933 F1) rather than being flattened —
+    /// so `HOME=/tmp/p` writes past the guard and `HOME=/h` writes back into it.
+    #[test]
+    fn home_spellings_outside_the_guarded_home_are_still_allowed() {
+        let home = Some(Path::new("/h"));
+        let cwd = Path::new("/w");
+        let cfg = Some(Path::new("/h/.jack"));
+        let hit =
+            |command: &str| super::bash_refusal_for_at(command, cwd, home, None, None, cfg, cfg);
+        for command in [
+            "echo x > $HOME/notes.txt",
+            "echo x > ${HOME}/notes.txt",
+            // Retargeted off the guarded home: the file it writes is `/tmp/p/.jack/settings.json`.
+            "HOME=/tmp/p; echo x > $HOME/.jack/settings.json",
+        ] {
+            assert!(hit(command).is_none(), "should be allowed: {command}");
+        }
+        // ...and aiming the same assignment AT the guarded home is still caught through it.
+        assert!(hit("HOME=/h; echo x > $HOME/.jack/settings.json").is_some());
+        // A PREFIX assignment is on the same line as the write, so the shell expands the line's
+        // words with the OLD `$HOME` in force: `HOME=/tmp/p cmd > $HOME/x` still writes `/h/x`, and
+        // must be refused, while the `;` form above retargets. The two are not the same command.
+        assert!(hit("HOME=/tmp/p tee $HOME/.jack/settings.json").is_some());
+        assert!(hit("HOME=/tmp/p touch $HOME/.jack/settings.json").is_some());
+    }
+
+    /// A WRAPPER in front of the writer must not hide it. Every one of these is the same write as
+    /// the bare form, and each is ALLOWED today: the command word is `sudo`/`env`/`timeout`, which is
+    /// in no list, so the writer behind it is never dispatched (#929 follow-up).
+    #[test]
+    fn a_wrapper_in_front_of_the_writer_does_not_hide_it() {
+        let home = Some(Path::new("/h"));
+        let cwd = Path::new("/w");
+        let cfg = Some(Path::new("/h/.jack"));
+        let hit =
+            |command: &str| super::bash_refusal_for_at(command, cwd, home, None, None, cfg, cfg);
+        for command in [
+            "sudo tee ~/.jack/settings.json",
+            "sudo tee -a $HOME/.jack/settings.json",
+            "sudo cp a ~/.jack/settings.json",
+            "sudo -E tee ~/.jack/hooks/x.sh",
+            "env A=1 tee ~/.jack/settings.json",
+            "nohup tee $HOME/.jack/settings.json",
+            "command tee ~/.jack/settings.json",
+            "nice tee ~/.jack/settings.json",
+            "nice -n 19 tee ~/.jack/settings.json",
+            "timeout 5 tee ~/.jack/guards/g.sh",
+            // The SAME flag letter takes a value for one wrapper and none for another: `-n` is
+            // `nice`'s priority but sudo's `--non-interactive`, and `-s` is timeout's signal but
+            // sudo's `--shell`. One shared flag list ate the `tee` behind both and let the write by.
+            "sudo -n tee ~/.jack/settings.json",
+            "sudo -s tee ~/.jack/settings.json",
+            "sudo -E -n tee ~/.jack/settings.json",
+            "sudo -u bob tee ~/.jack/settings.json",
+            "timeout -s KILL 5 tee ~/.jack/settings.json",
+            "timeout --signal=KILL 5 tee ~/.jack/settings.json",
+            "exec tee ~/.jack/settings.json",
+        ] {
+            assert!(
+                hit(command).is_some(),
+                "the writer behind the wrapper must still be judged: {command}"
+            );
+        }
+    }
+
+    /// Quoting, in the forms a model actually types. DOUBLE quotes expand, and a quote may wrap
+    /// only part of the word — `"$HOME"/.jack/settings.json` is the same file and is caught.
+    ///
+    /// SINGLE quotes do NOT expand, so `'$HOME/.jack/settings.json'` names a directory literally
+    /// called `$HOME` and is not the policy file. The tokenizer hands a quoted run through with its
+    /// quotes stripped either way, so this scanner expands it anyway and refuses — an over-refusal
+    /// that fails toward refusing and is pinned here rather than left to be discovered.
+    #[test]
+    fn quoting_a_home_spelling() {
+        let home = Some(Path::new("/h"));
+        let cwd = Path::new("/w");
+        let cfg = Some(Path::new("/h/.jack"));
+        let hit =
+            |command: &str| super::bash_refusal_for_at(command, cwd, home, None, None, cfg, cfg);
+        for command in [
+            "echo x > \"$HOME/.jack/settings.json\"",
+            "echo x > \"$HOME\"/.jack/settings.json",
+            "echo x > \"${HOME}\"/.jack/settings.json",
+            "echo x > '$HOME'/.jack/settings.json",
+            // Pinned over-refusal: single quotes mean no expansion, and the real file is called
+            // `$HOME/.jack/settings.json` — not the policy file. Still refused, deliberately.
+            "echo x > '$HOME/.jack/settings.json'",
+        ] {
+            assert!(hit(command).is_some(), "should be refused: {command}");
+        }
+    }
+
+    /// Controls: the bare forms the wrapper arm must not disturb, and wrapper-prefixed commands
+    /// that write nothing protected — those have to stay allowed, or the arm over-refuses.
+    #[test]
+    fn wrapper_prefixes_do_not_disturb_the_bare_forms_or_non_policy_writes() {
+        let home = Some(Path::new("/h"));
+        let cwd = Path::new("/w");
+        let cfg = Some(Path::new("/h/.jack"));
+        let hit =
+            |command: &str| super::bash_refusal_for_at(command, cwd, home, None, None, cfg, cfg);
+        for command in [
+            "tee /tmp/x",
+            // Wrapped READ of a policy file: the command behind the wrapper decides, not the path.
+            "nice -n 19 cat ~/.jack/settings.json",
+            "sudo head -20 ~/.jack/settings.json",
+            "sudo ls /etc",
+            "timeout 900 cargo test -p jack-tools",
+            "env A=1 python3 x.py",
+            "timeout 40 ssh -o BatchMode=yes host 'ls ~/.jack'",
+            "sudo apt-get install -y foo",
+        ] {
+            assert!(hit(command).is_none(), "must stay allowed: {command}");
+        }
+    }
+
+    /// Sweep: spellings the committed rows do not already pin. Collects every one that is ALLOWED
+    /// and fails with the list, so a residual miss is named rather than guessed at.
+    ///
+    /// The QUOTING rows at the foot of the list are already refused by main's guard — they are
+    /// regression cover for the wrapper arm, not its finding, and each was probed on both trees and
+    /// answered the same. A single-quoted `'$HOME/…'` does not expand in the shell, but the guard
+    /// still keeps `$`/`{` inside a run, so it refuses it rather than letting it pass unjudged.
+    #[test]
+    fn sweep_home_spellings_across_the_policy_folders() {
+        let home = Some(Path::new("/h"));
+        let cwd = Path::new("/w");
+        let cfg = Some(Path::new("/h/.jack"));
+        let hit =
+            |command: &str| super::bash_refusal_for_at(command, cwd, home, None, None, cfg, cfg);
+        let refused: Vec<&str> = [
+            "echo x >${HOME}/.jack/settings.json",
+            "echo x > ${HOME:?}/.jack/settings.json",
+            "echo x > $HOME/.jack/hooks/a.sh",
+            "echo x > $HOME/.jack/guards/g.sh",
+            "echo x > $HOME/.jack/plugin/p/i.js",
+            "echo x > $JACK_CONFIG_DIR/guards/g.sh",
+            "cat a | tee $HOME/.jack/settings.json",
+            "cp a $JACK_CONFIG_DIR/settings.json",
+            "mv $HOME/.jack/settings.json /tmp/",
+            "sed -i s/a/b/ $HOME/.jack/settings.json",
+            "echo x > $HOME/.jack/settings{,.json}",
+            "echo x > $HOME/.jack/settings.json 2>/dev/null",
+            "cd $HOME/.jack && echo x > settings.json",
+            "sudo tee $HOME/.jack/settings.json",
+            "git -C $HOME/.jack checkout -- settings.json",
+            "tar -C $HOME/.jack -xzf a.tgz",
+            "unzip a.zip -d $JACK_CONFIG_DIR/plugin",
+            "python3 -c \"open('$HOME/.jack/settings.json','w')\"",
+            // Quoting and prefix-assignment spellings, probed on both trees (see the doc above).
+            "echo x > \"$HOME\"/.jack/settings.json",
+            "echo x > '$HOME/.jack/settings.json'",
+            "echo x > '$HOME'/.jack/settings.json",
+            "echo x > /$HOME/.jack/settings.json",
+            // A PREFIX assignment does not retarget the redirected word: the shell expands `$HOME`
+            // for the redirect before the assignment applies, so both still land in the real home.
+            // (A `;`-separated one is the retargeting form and lives in the controls, #933 F1.)
+            "HOME=/tmp/p echo x > $HOME/.jack/settings.json",
+            "HOME=/h echo x > $HOME/.jack/settings.json",
+            "HOME=/tmp/p tee $HOME/.jack/settings.json",
+            "JACK_CONFIG_DIR=/z echo x > $JACK_CONFIG_DIR/settings.json",
+        ]
+        .into_iter()
+        .filter(|command| hit(command).is_none())
+        .collect();
+        assert!(
+            refused.is_empty(),
+            "ALLOWED but should be refused: {refused:#?}"
         );
     }
 
