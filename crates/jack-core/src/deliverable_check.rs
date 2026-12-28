@@ -127,15 +127,6 @@ impl Unmet {
     }
 }
 
-/// #1000: the two names the print-mode replay is driven by, spelled HERE rather than only in
-/// `tests/` — the self-map scans a file's production region and never a test target, so a name
-/// spelled solely under test can never reach the map and the pre-push self-map guard reds on it
-/// (the #939 shape). `CORPUS_ENV` points at the collected requests, `OUT_ENV` at the per-request
-/// demand dump the two arms are diffed through; the replay row reads both from here.
-pub const CORPUS_ENV: &str = "JACK_1000_CORPUS";
-/// The path the replay dumps its per-request demands to, so the two arms can be diffed by count.
-pub const OUT_ENV: &str = "JACK_1000_OUT";
-
 /// The extensions the extractor will treat as a deliverable. Deliberately a **closed** list: an
 /// open "anything after a dot" rule picks up `e.g`, version strings and prose abbreviations, and
 /// every one of those is a false re-entry.

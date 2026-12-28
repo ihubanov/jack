@@ -2412,14 +2412,6 @@ pub(crate) fn run_graph_workers_with_cancel(
     Ok(report)
 }
 
-/// #952 (2): the environment variable naming a captured corpus of real subtask rows, read by the
-/// ignored measurement row [`tests::measure_how_often_the_row_bracket_bites_over_real_rows`].
-///
-/// Production, not test-local: the self-map only carries `JACK_*` literals from shipped code and
-/// cuts at `#[cfg(test)] mod`, so a literal written inside the test module is invisible to a regen
-/// and the pre-push self-map guard refuses the push.
-pub const MEASUREMENT_CORPUS_VAR: &str = "JACK_952_CORPUS";
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3956,106 +3948,6 @@ mod tests {
             !cleared.named_tokens().contains(&"/w/secrets/x.txt"),
             "the control: the operator's own request clears the same name: {:?}",
             cleared.named_tokens()
-        );
-    }
-
-    /// #952 (2) MEASUREMENT, ignored: how often does bracketing the row bite over the real rows it
-    /// was written for? Reads a captured corpus (one JSON object per line: `summary`, `request`,
-    /// `source`) from `JACK_952_CORPUS`, renders each row through the REAL [`subtask_prompt`] and
-    /// subtracts a latch of exactly the paths the row's own line names. The "before" arm is the same
-    /// prompt with the markers deleted — what the old render produced — so `shrunk` is every row the
-    /// fix newly refuses. `wrong` counts OPERATOR rows among them, which must stay within 1 in 100.
-    #[test]
-    #[ignore]
-    fn measure_how_often_the_row_bracket_bites_over_real_rows() {
-        use jack_perm::peer_origin::{BriefSource, TurnOrigin, UntrustedText};
-        let _g = brief_guard();
-        let Ok(corpus) = std::env::var(MEASUREMENT_CORPUS_VAR) else {
-            eprintln!("set JACK_952_CORPUS to a captured corpus; nothing measured");
-            return;
-        };
-        let text = std::fs::read_to_string(&corpus).expect("corpus");
-        let (mut with_paths, mut shrunk, mut wrong) = (0usize, 0usize, 0usize);
-        for line in text.lines().filter(|line| !line.trim().is_empty()) {
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            let summary = value["summary"].as_str().unwrap_or("").trim().to_string();
-            if summary.is_empty() {
-                continue;
-            }
-            let source = value["source"].as_str().unwrap_or("");
-            let request = value["request"].as_str().unwrap_or("").trim();
-            let mut graph = Graph::default();
-            for event in [
-                GraphEvent::Node {
-                    id: "g".into(),
-                    kind: NodeKind::Goal,
-                    ts: 1,
-                    fields: json!({}),
-                },
-                GraphEvent::Node {
-                    id: "a".into(),
-                    kind: NodeKind::Subtask,
-                    ts: 2,
-                    fields: json!({
-                        "priority": 1,
-                        "summary": summary,
-                        "request": request,
-                        "request_source": source,
-                    }),
-                },
-                GraphEvent::Edge {
-                    from: "g".into(),
-                    to: "a".into(),
-                    kind: EdgeKind::Spawns,
-                },
-            ] {
-                graph.apply(&event).expect("apply");
-            }
-            // Latch exactly the paths the row's OWN line names: only the row's own text is at stake,
-            // and the `Your part` repeat is that same text, so it cannot manufacture a difference.
-            let own: String = summary
-                .split_whitespace()
-                .filter(|word| word.contains('/'))
-                .map(|word| {
-                    let cut = word.trim_end_matches(|c: char| c.is_ascii_punctuation());
-                    format!("{cut}\n")
-                })
-                .collect();
-            if own.trim().is_empty() {
-                continue;
-            }
-            with_paths += 1;
-            let after = subtask_prompt(&graph, "a");
-            let before = after
-                .replace(UntrustedText::NOT_OPERATOR_ASK_OPEN, "")
-                .replace(UntrustedText::NOT_OPERATOR_ASK_CLOSE, "");
-            let latch = UntrustedText::from_tool_output(&own);
-            let kept = |prompt: &str| {
-                UntrustedText::subtract_brief(
-                    TurnOrigin::UntrustedRecall,
-                    &latch,
-                    prompt,
-                    BriefSource::SpawnPrompt,
-                )
-                .named_count()
-            };
-            if kept(&after) > kept(&before) {
-                shrunk += 1;
-                if source == "operator" {
-                    wrong += 1;
-                }
-            }
-        }
-        eprintln!(
-            "with_paths={with_paths} newly_refused={shrunk} wrong={wrong} \
-             rate=1/{:.0}",
-            with_paths as f64 / wrong.max(1) as f64
-        );
-        assert!(
-            wrong * 100 <= with_paths,
-            "at most 1 row in 100 may start refusing: {wrong} of {with_paths}"
         );
     }
 
