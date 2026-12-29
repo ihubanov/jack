@@ -22,7 +22,7 @@ use std::time::SystemTime;
 
 use crate::read_budget;
 use crate::verify::ToolCall;
-use jack_provider::{ContentBlock, Message, Origin, Role};
+use jack_provider::{ContentBlock, Message, Origin, Role, TranscriptEvent};
 
 /// How many gaps one refusal names. Past this the message stops being actionable in one round.
 pub const MAX_GAPS: usize = 4;
@@ -126,8 +126,14 @@ const PUSH_NEGATORS: &[&str] = &[
 const CLAUSE_BREAKS: &[char] = &['.', ',', ';', ':', '!', '?', '\n', '(', ')', '—'];
 
 // Words that only PRINT the text they were given, so their output repeats the reply rather than
-// reporting a run. A heredoc `cat` is the same thing spelled as a note.
-const PRINT_WORDS: &[&str] = &["echo", "printf"];
+// reporting a run. A heredoc `cat` is the same thing spelled as a note. `tee` belongs here because
+// it mirrors the print it is piped from — `printf '12 passed' | tee out.txt` prints the text, and a
+// `tee` behind anything else is already carried by that thing (#1081 point 1).
+const PRINT_WORDS: &[&str] = &["echo", "printf", "tee"];
+
+// Statements that neither print nor run: they exit zero and say nothing. `true && echo x` is an
+// echo with a no-op bolted on, and a bare `true` settles nothing either (#1081 point 1).
+const NO_OP_WORDS: &[&str] = &["true", ":"];
 
 /// One claim in the final message that the run's own call log can settle.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -389,8 +395,9 @@ pub(crate) const ORDER_HEADS: &[&str] = &[
 ];
 
 /// The orders that are prefixed with a REASON the gate has to name before the instruction, so their
-/// opening is not the constant's. Matched anywhere in the text rather than at its head, because the
-/// reason in front of them is arbitrary (a judge's sentence, a claim the disk refused):
+/// opening is not the constant's. Matched at the start of the row's own first paragraph, or of any
+/// paragraph after a blank line — not "anywhere" (#1082), because the reason in front of them is
+/// arbitrary (a judge's sentence, a claim the disk refused) but the phrase still has to OPEN one:
 ///
 /// - `agent.rs` `{reason}\n\nThe turn continues: …` — the judge arms and the spent-budget arms.
 /// - `narration::DECLARED_UNMET_CONTINUE` after the same reason.
@@ -401,9 +408,11 @@ pub(crate) const ORDER_PHRASES: &[&str] = &[
 
 /// #962: is this row one of Jack's ORDERS — a live instruction to the lead — rather than a fact?
 ///
-/// The class is `Origin::HarnessContinuation`, whose own definition is *"any other Jack-authored
-/// continuation of the turn already in flight"* (`crates/jack-provider/src/event.rs`); it is shared
-/// with facts, so the text decides between them, by the allow-lists above.
+/// The classes are `Origin::HarnessContinuation`, whose own definition is *"any other Jack-authored
+/// continuation of the turn already in flight"* (`crates/jack-provider/src/event.rs`), and — #1082 —
+/// `Origin::RecallData`, the same kind of continuation whose body is DATA. The first is shared with
+/// facts, so its text decides between them by the allow-lists above; the second is never an order at
+/// all, because the record says what its body is before any phrase is read.
 ///
 /// Only a meta USER row: an ASSISTANT row of the same origin (Jack's own answer, the reply re-seated
 /// after the ask, `[turn cancelled by the user]`) is the turn's work, not an instruction to it, and
@@ -412,18 +421,66 @@ pub(crate) const ORDER_PHRASES: &[&str] = &[
 /// alone: its origin was not recorded, so keeping it is the fail-open direction.
 #[must_use]
 pub(crate) fn is_order(message: &Message) -> bool {
-    if message.role != Role::User
-        || !message.is_meta
-        || message.origin != Origin::HarnessContinuation
-    {
+    if message.role != Role::User || !message.is_meta {
         return false;
+    }
+    match message.origin {
+        // #1082 FIRST, and by what the row IS rather than by what it says: a row whose BODY is data
+        // — the corrections block, whose bullets are sentences lifted out of the model's own reply —
+        // is never an order. One correction that QUOTES an order phrase ("The turn continues") used
+        // to make the whole block an order, and the block was then dropped with every unrelated
+        // correction inside it, after the next ask. The record decides, before any phrase is read.
+        Origin::RecallData => return false,
+        Origin::HarnessContinuation => {
+            // The shared class. A row carrying a recall FRAME is the same kind of data (an
+            // attachment, possibly with a corrections section spliced into it), so it is not an
+            // order either — but only by the producer's typed claim (`#702` row 8), never by the
+            // block merely spelling a frame head. Semantically it always was data; listing it here
+            // is what makes `recapture`'s own words ("a row that carries DATA is never an order")
+            // true of BOTH carriers and not only of the new origin.
+            if carries_recall_frame(message) {
+                return false;
+            }
+        }
+        _ => return false,
     }
     let Some(text) = order_text(message) else {
         return false;
     };
     let text = text.trim_start();
     ORDER_HEADS.iter().any(|head| text.starts_with(head))
-        || ORDER_PHRASES.iter().any(|phrase| text.contains(phrase))
+        || ORDER_PHRASES
+            .iter()
+            .any(|phrase| opens_paragraph(text, phrase))
+}
+
+/// #1082: is this row one whose body the harness framed as a recall — the corrections block and
+/// every attachment that carries recalled items.
+///
+/// Its own copy of `agent.rs`'s `message_carries_recall_frame`, because that module sits above this
+/// one; both ask the RECORD, so neither can drift to reading the block's bytes.
+fn carries_recall_frame(message: &Message) -> bool {
+    message.content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::Event(TranscriptEvent::RecallFrame { .. })
+        )
+    })
+}
+
+/// #1082: does `phrase` open one of `text`'s PARAGRAPHS — the row's own first character, or the
+/// start of any paragraph after a blank line?
+///
+/// Not "anywhere in the text". `ORDER_PHRASES` exists for the two writers that prefix their order
+/// with a REASON the gate could not place ahead of the constant (the judge's sentence, the spent
+/// budget); both write one constant after one paragraph break. Matching anywhere meant the phrase
+/// only had to APPEAR, so the corrections block matched it from the middle of a bullet.
+fn opens_paragraph(text: &str, phrase: &str) -> bool {
+    text.starts_with(phrase)
+        || text
+            .split("\n\n")
+            .skip(1)
+            .any(|paragraph| paragraph.trim_start().starts_with(phrase))
 }
 
 /// The row's first text block — what [`is_order`] judges, and the identity a row is found by once
@@ -618,16 +675,49 @@ fn negated_before(before: &str) -> bool {
     false
 }
 
+/// **#1081**: the COMMAND a shell call ran, read from its argument JSON.
+///
+/// Production stores a call's input as the serialized argument JSON (`with_input` keeps
+/// `input.to_string()`), but every rule below that judges the input judges a shell command: it
+/// tokenises on `& | ;`, trims punctuation, and tests the first word. On `{"command":"echo \"12
+/// passed\""}` that first word trims to `command":"echo`, which is in no list — so the echo
+/// exclusion never fired (#1081) and `push_landed` never found its `git`/`push` pair (#1083). One
+/// root: the text was read in the wrong shape, in opposite directions — an `echo` settled a claim
+/// that ran nothing, and a true `git push` was refused.
+///
+/// One reader here, the parse [`LeadCommand::from_calls`] already does, and the text itself when
+/// the input is not JSON (a fixture, or an argument that only holds the command). Rules that merely
+/// SEARCH the input for a name — [`wrote_as_token`], a host, a path marker — still read it raw.
+///
+/// `input_full`, never `input`: #1055 capped the latter for the judge, and a command long enough to
+/// be cut would be judged in its truncated form.
+#[must_use]
+pub(crate) fn command_of(call: &crate::verify::ToolCall) -> String {
+    serde_json::from_str::<serde_json::Value>(&call.input_full)
+        .ok()
+        .and_then(|input| {
+            input
+                .get("command")
+                .or_else(|| input.get("cmd"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| call.input_full.clone())
+}
+
 fn push_landed(used: &Witness<'_>) -> bool {
     // #873 F3: `--dry-run` reports a push that did not happen, so it must not settle it.
     // #882 F3: `-n` is the short spelling of the same flag, and a whole-input `contains` both
     // missed it and threw away a real push that merely shared its command with an unrelated
     // `--dry-run`. Tokenize, find the push's own `git`/`push` pair, and read only what follows.
+    // #1083: the tokens come from the COMMAND, not its JSON — the `{"command":"git` prefix was
+    // never a token, so the pair was never found and every true push claim was refused.
     used.iter().any(|call| {
         if call.failed {
             return false;
         }
-        let tokens: Vec<&str> = call.input.split_whitespace().collect();
+        let command = command_of(call);
+        let tokens: Vec<&str> = command.split_whitespace().collect();
         let Some(pair) = tokens
             .windows(2)
             .position(|w| w[0] == "git" && w[1] == "push")
@@ -776,19 +866,7 @@ fn written_by_a_command(path: &str, used: &Witness<'_>) -> bool {
             // command line; both reach `shell_write_destinations` as its `command` field. A claim
             // asks where a file ENDS UP, not what the call may touch: `mv x /tmp` touches `x` but
             // removes it, and `git add x` writes the index, so neither settles a claim about `x`.
-            let command = serde_json::from_str::<serde_json::Value>(&call.input)
-                .ok()
-                .and_then(|input| {
-                    input
-                        .get("command")
-                        .or_else(|| input.get("cmd"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string)
-                });
-            let input = match command {
-                Some(command) => serde_json::json!({ "command": command }),
-                None => serde_json::json!({ "command": call.input }),
-            };
+            let input = serde_json::json!({ "command": command_of(call) });
             read_budget::shell_write_destinations(&call.name, &input).is_some_and(|targets| {
                 targets
                     .iter()
@@ -809,15 +887,18 @@ fn written_by_a_command(path: &str, used: &Witness<'_>) -> bool {
 fn cd_dirs(used: &Witness<'_>, clock: &RunClock) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for call in used.iter().filter(|call| !call.failed && call.wrote) {
-        for (at, _) in call.input.match_indices("cd ") {
-            if call.input[..at]
+        // #1081: the directory is judged from the COMMAND — on the raw JSON the `cd` is preceded by
+        // `"command":"`, which `path_continues` reads as the inside of a word all by itself.
+        let command = command_of(call);
+        for (at, _) in command.match_indices("cd ") {
+            if command[..at]
                 .chars()
                 .next_back()
                 .is_some_and(path_continues)
             {
                 continue;
             }
-            let dir = call.input[at + 3..]
+            let dir = command[at + 3..]
                 .split(|c: char| {
                     c.is_whitespace() || matches!(c, '\'' | '"' | '&' | '|' | ';' | ')')
                 })
@@ -1013,8 +1094,10 @@ fn ran(command: &str, used: &Witness) -> bool {
                     return squash(&call.haystack()).contains(&wanted);
                 }
                 // #1030: the WHOLE argument text, not the 400-char judge excerpt — a proof line
-                // past that cap was invisible and its claim refused.
-                !prints_its_own_text(&call.input_full) && squash(&call.input_full).contains(&wanted)
+                // past that cap was invisible and its claim refused. #1081: judged as the COMMAND,
+                // because the JSON prefix made every first word a non-print.
+                let command = command_of(call);
+                !prints_its_own_text(&command) && squash(&command).contains(&wanted)
             }))
 }
 /// **#1059**: one command the lead really ran this turn, in the shape the hold rule reads.
@@ -1158,7 +1241,8 @@ fn printed(line: &str, used: &Witness) -> bool {
             {
                 return squash(&call.haystack()).contains(&wanted);
             }
-            !prints_its_own_text(&call.input_full) && squash(&call.result_full).contains(&wanted)
+            // #1081: the exclusion reads the COMMAND; the evidence itself is still the output.
+            !prints_its_own_text(&command_of(call)) && squash(&call.result_full).contains(&wanted)
         })
 }
 
@@ -1220,53 +1304,172 @@ fn is_command_spelled(line: &str) -> bool {
 /// word — after stepping over the inert openers `cd`/`export` and their operand, since
 /// `cd /app && echo x` prints nothing of its own either.
 pub(crate) fn prints_its_own_text(input: &str) -> bool {
-    // A heredoc is a note only when the heredoc is what PRINTS it — the statement's head command is
-    // `cat` or `tee`, with or without a redirect and target. `bash <<EOF … EOF`, `python3 - <<EOF`
-    // and `ssh host bash <<EOF` run a real command and their output is a run's output: that is how
-    // the lanes test on the build host, and taking every `<<` for a note stopped those calls settling
-    // anything (#974 review). The head is read from the STATEMENT carrying the heredoc, not from the
-    // word before `<<`, because `cat > file <<EOF` puts the target there.
-    if input.contains("<<") {
-        for statement in input.split(['&', '|', ';', '\n']) {
-            if !statement.contains("<<") {
-                continue;
-            }
-            let words: Vec<&str> = statement
-                .split_whitespace()
-                .map(|word| {
-                    word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
-                })
-                .filter(|word| !word.is_empty())
-                .collect();
-            let mut index = 0;
-            while index < words.len() && matches!(words[index], "cd" | "export") {
-                index += 2;
-            }
-            return words
-                .get(index)
-                .is_some_and(|head| matches!(*head, "cat" | "tee"));
-        }
-        return true;
-    }
+    let input = without_heredoc_bodies(input);
     let mut ran_something = false;
     for statement in input.split(['&', '|', ';', '\n']) {
-        let words: Vec<&str> = statement
-            .split_whitespace()
-            .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-'))
-            .filter(|word| !word.is_empty())
-            .collect();
-        let mut index = 0;
-        while index < words.len() && matches!(words[index], "cd" | "export") {
-            index += 2;
-        }
-        let Some(head) = words.get(index) else {
+        let Some((head, rest)) = head_of(statement) else {
+            // Nothing but plumbing: `true`, `:`, or a bare `cd`. It neither prints nor runs.
             continue;
         };
-        if !PRINT_WORDS.contains(head) {
-            ran_something = true;
+        // Checked BEFORE the `<<` branch, since `<<` also sits inside quoted text — `echo "a << b"`
+        // is still an echo.
+        if PRINT_WORDS.contains(&head) || NO_OP_WORDS.contains(&head) {
+            continue;
         }
+        // A heredoc, or the `<<<` here-string that reads the same way, is judged on ITS OWN
+        // statement — once. `<<` used to decide the whole command with an early `return`, so
+        // `cargo test && cat <<< "x"` came out a note and threw the `cargo test` away (#1081 p2).
+        if statement.contains("<<") {
+            if !matches!(head, "cat" | "tee") {
+                ran_something = true;
+            }
+            continue;
+        }
+        // #1081: a WRAPPER is judged by the program it wraps, since `sh -c 'echo "12 passed"'` is an
+        // echo with a shell in front of it. A shell program is the same rule one layer in; a python
+        // one-liner is a print only when its program does nothing but print a literal — `print(6*7*11)`
+        // computed its answer and goes on settling, `print("12 passed")` did not.
+        if is_wrapper(head, rest) {
+            let inner = rest.trim_start().trim_start_matches("-c").trim_start();
+            let inner = inner.trim_matches(|c: char| c == '"' || c == '\'');
+            let prints = if head.starts_with("py") {
+                python_prints_a_literal(inner)
+            } else {
+                prints_its_own_text(inner)
+            };
+            if !prints {
+                ran_something = true;
+            }
+            continue;
+        }
+        ran_something = true;
     }
     !ran_something
+}
+
+/// Whether a head that is a shell, with `-c` right after it, makes the statement a one-liner to be
+/// judged by the program it wraps.
+fn is_wrapper(head: &str, rest: &str) -> bool {
+    matches!(head, "python3" | "python" | "sh" | "bash" | "zsh")
+        && rest.trim_start().starts_with("-c")
+        && !rest.trim_start()[2..].starts_with(|c: char| c.is_alphanumeric())
+}
+
+/// The head word of a statement and the statement from that word on, having stepped over what is
+/// only plumbing in front of it (#1081 point 1): `cd`/`export` and their operand, an `env` or
+/// `command` prefix, and a LITERAL `NAME=value` assignment. A path in front of the program is taken
+/// off, so `/bin/echo` heads as `echo`; `NAME=$(git rev-parse HEAD)` keeps its program because the
+/// `$(…)` computed the text through git and does run.
+fn head_of(statement: &str) -> Option<(&str, &str)> {
+    let base = statement.as_ptr() as usize;
+    let words: Vec<(usize, &str)> = statement
+        .split_whitespace()
+        .map(|word| (word.as_ptr() as usize - base, word))
+        .collect();
+    let mut index = 0;
+    while index < words.len() {
+        let (at, raw) = words[index];
+        let word = trim_word(raw);
+        if word.is_empty() {
+            index += 1;
+            continue;
+        }
+        match word {
+            "cd" | "export" => index += 2,
+            "env" | "command" => index += 1,
+            _ if is_literal_assignment(word) => index += 1,
+            _ => {
+                let name = word.rsplit('/').next().unwrap_or(word);
+                // From AFTER the head word, so a path in front of it is taken off too and the
+                // wrapper test still sees its `-c`.
+                return Some((name, &statement[at + raw.len()..]));
+            }
+        }
+    }
+    None
+}
+
+/// The punctuation trim every word in here has always had.
+fn trim_word(word: &str) -> &str {
+    word.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+}
+
+/// A `NAME=value` whose value is written out, not computed: the shell only records it, so the word
+/// in front of the program is still plumbing. `H=$(…)` and `` H=`…` `` are left as runs (#1081 p1).
+fn is_literal_assignment(word: &str) -> bool {
+    let Some((name, value)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !value.contains('$')
+        && !value.contains('`')
+}
+
+/// The input with heredoc BODIES cut out, so a body line is not read as a statement of its own.
+/// Each heredoc statement keeps its opener (`cat > f <<EOF`, `bash <<EOF`) and loses everything up
+/// to and including the delimiter line. `<<<` is not a heredoc and keeps its line intact.
+fn without_heredoc_bodies(input: &str) -> String {
+    let lines: Vec<&str> = input.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        kept.push(line);
+        index += 1;
+        let Some(delimiter) = heredoc_delimiter(line) else {
+            continue;
+        };
+        // Consumed even when the delimiter never closes: the call's input is cut at 400 characters,
+        // so a real note loses its `EOF` and its body would otherwise be read as statements —
+        // `cat <<'EOF' > note.md` with a 900-character filler is still a note (#1039).
+        while index < lines.len() {
+            let closes = lines[index].trim() == delimiter;
+            index += 1;
+            if closes {
+                break;
+            }
+        }
+    }
+    kept.join("\n")
+}
+
+/// The delimiter of a heredoc opened on this line, with its quoting taken off. `<<-EOF` indents, and
+/// is the same delimiter.
+fn heredoc_delimiter(line: &str) -> Option<String> {
+    let at = line.find("<<")?;
+    let rest = line[at + 2..].trim_start();
+    if rest.starts_with('<') {
+        return None;
+    }
+    let rest = rest.strip_prefix('-').unwrap_or(rest).trim_start();
+    let word = rest.split_whitespace().next()?;
+    let word = word.trim_matches(|c: char| c == '"' || c == '\'');
+    (!word.is_empty() && word.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .then(|| word.to_string())
+}
+
+/// Whether a `python -c` program only prints a CONSTANT: one `print(…)` and nothing else, whose
+/// argument is a bare string literal or a number. That program computed nothing, so its output is
+/// the text that was typed. `print(6*7*11)`, `print(x)`, `print("a" * 3)` are not this.
+fn python_prints_a_literal(program: &str) -> bool {
+    let Some(argument) = program.trim().strip_prefix("print(") else {
+        return false;
+    };
+    let Some(argument) = argument.strip_suffix(')') else {
+        return false;
+    };
+    let argument = argument.trim();
+    if argument.is_empty() {
+        return false;
+    }
+    let quoted = |quote: char| {
+        argument
+            .strip_prefix(quote)
+            .and_then(|inner| inner.strip_suffix(quote))
+            .is_some_and(|literal| !literal.contains(quote))
+    };
+    quoted('"') || quoted('\'') || argument.parse::<f64>().is_ok()
 }
 
 /// Whether the span states its OWN failure count, and it is above zero — the form that makes it a
@@ -1452,9 +1655,17 @@ mod tests {
         Cow::Owned(without_spent_orders_in(messages.to_vec(), &spent))
     }
 
+    /// A row in PRODUCTION's shape: `with_input` keeps the serialized argument JSON, so a `Bash`
+    /// row's text is wrapped as `{"command": …}` here (#1081). Rows written against a bare command
+    /// were the only shape the rules ever saw, which is how #1081 and #1083 stayed green.
     fn call(name: &str, input: &str, failed: bool, wrote: bool) -> ToolCall {
+        let input = if name == "Bash" && !input.trim_start().starts_with('{') {
+            serde_json::json!({ "command": input }).to_string()
+        } else {
+            input.to_string()
+        };
         ToolCall::new(name, failed, "ok")
-            .with_input(input)
+            .with_input(&input)
             .with_effect(0, wrote)
     }
 
@@ -2232,6 +2443,121 @@ mod tests {
         assert!(!prints_its_own_text("cargo test -p x"));
     }
 
+    /// **#1081 RED**: in production the call's input is the argument JSON, and an `echo` inside it
+    /// was not recognised as a print at all — the first word trimmed to `command":"echo`, which is
+    /// in no list. So an echo settled its own line, which is the whole hole: the reply says
+    /// `12 passed`, the run only spelled it into the call.
+    #[test]
+    fn an_echo_in_json_does_not_settle_its_own_text() {
+        let used = vec![call("Bash", r#"echo "12 passed""#, false, false)];
+        assert!(
+            !gaps("The suite said `12 passed`.", &used, &unstattable()).is_empty(),
+            "an echo proves nothing about `12 passed`"
+        );
+        // The control: the same row still fails when the text is NOT in the input at all.
+        assert!(!gaps("The suite said `99 passed`.", &used, &unstattable()).is_empty());
+    }
+
+    /// **#1081 point 3**: every spelling of "only text was typed" that a model really writes, one row
+    /// each — they all printed nothing of their own and all of them settled a claim before. The three
+    /// at the end must keep running, and they are the half a wider rule would break.
+    #[test]
+    fn every_spelling_of_a_print_prints_nothing() {
+        for spelled in [
+            r#"env echo "12 passed""#,
+            r#"env FOO=1 echo "12 passed""#,
+            r#"command echo "12 passed""#,
+            r#"/bin/echo "12 passed""#,
+            "printf '12 passed\\n' | tee out.txt",
+            r#"true && echo "12 passed""#,
+            r#": && echo "12 passed""#,
+            r#"cat <<< "12 passed""#,
+            "M=/app\n echo \"12 passed\"",
+        ] {
+            assert!(prints_its_own_text(spelled), "{spelled} only prints");
+        }
+    }
+
+    /// The other half of the same list: these DID compute or run, so they stay runs.
+    #[test]
+    fn a_computed_or_run_command_still_settles() {
+        for spelled in [
+            // the text was computed by git, so the assignment in front is not plumbing
+            "H=$(git rev-parse HEAD); echo \"12 passed\"",
+            // a real test, then a note after it — the `<<<` statement must not swallow the test
+            "cargo test && cat <<< \"12 passed\"",
+            // a python one-liner that computed its answer
+            "python3 -c 'print(6*7*11)'",
+            "cargo test -p jack-core",
+        ] {
+            assert!(!prints_its_own_text(spelled), "{spelled} runs something");
+        }
+    }
+
+    /// **#1083 RED**: the other direction of the same root. `push_landed` looked for a `git`/`push`
+    /// token pair, but the JSON prefix meant `git` was never a whole token, so a TRUE push claim was
+    /// refused. It stands at the very START of the command, which is the case that was missed.
+    #[test]
+    fn a_push_in_json_settles_the_claim() {
+        let used = vec![call("Bash", "git push origin main", false, false)];
+        assert!(gaps("Pushed.", &used, &unstattable()).is_empty());
+        // Behind a `cd` too — that shape was already found, and must stay found.
+        let after_cd = vec![call(
+            "Bash",
+            "cd repo && git push origin main",
+            false,
+            false,
+        )];
+        assert!(gaps("Pushed.", &after_cd, &unstattable()).is_empty());
+    }
+
+    /// The dry-run refusal survives the fix: the push is in the command, it just did not happen.
+    #[test]
+    fn a_dry_run_push_in_json_does_not_settle_it() {
+        for command in ["git push --dry-run origin main", "git push -n origin main"] {
+            let used = vec![call("Bash", command, false, false)];
+            assert_eq!(gaps("Pushed.", &used, &unstattable()).len(), 1, "{command}");
+        }
+    }
+
+    /// **#1081 (3)**: a wrapper is judged by what it wraps. `sh -c 'echo …'` is an echo with a shell
+    /// in front, so it proves nothing; `python3 -c 'print(6*7*11)'` COMPUTED its answer and must go
+    /// on settling both its own output and its command. Only a `-c` program that does nothing but
+    /// print a literal is taken out.
+    #[test]
+    fn a_wrapper_is_judged_by_the_program_it_wraps() {
+        for wrapper in [
+            r#"sh -c 'echo "12 passed"'"#,
+            r#"bash -c 'printf "12 passed"'"#,
+        ] {
+            let used = vec![call("Bash", wrapper, false, false)];
+            assert!(
+                !gaps("The suite said `12 passed`.", &used, &unstattable()).is_empty(),
+                "{wrapper} only prints a literal"
+            );
+        }
+        let computed = vec![call("Bash", r#"python3 -c 'print(6*7*11)'"#, false, false)];
+        assert!(
+            gaps(
+                "It printed 462 from the python one-liner.",
+                &computed,
+                &unstattable()
+            )
+            .is_empty(),
+            "print(6*7*11) computed its 462"
+        );
+        let literal = vec![call(
+            "Bash",
+            r#"python3 -c 'print("12 passed")'"#,
+            false,
+            false,
+        )];
+        assert!(
+            !gaps("The suite said `12 passed`.", &literal, &unstattable()).is_empty(),
+            "print(\"12 passed\") computed nothing"
+        );
+    }
+
     #[test]
     fn an_echo_of_the_line_does_not_settle_the_claim() {
         let used = vec![ToolCall::new("Bash", false, "3 passed in 2.10s")
@@ -2626,6 +2952,136 @@ mod tests {
             .count()
     }
 
+    // ---- #1082: a row that carries DATA is never an order --------------------------------
+
+    /// The corrections block as `agent.rs` `corrections_message` really writes it: the recall frame,
+    /// then bullets lifted out of the model's own reply. One of them QUOTES an order phrase — the
+    /// model wrote "the turn continues" in its reply and `corrections::detect` kept the sentence.
+    fn corrections_row(bullets: &[&str]) -> Message {
+        // The frame head's exact words do not matter here — `carries_recall_frame` asks the RECORD,
+        // not the bytes — so this stands in for `agent.rs`'s `RECALLED_MEMORY_FRAME`.
+        let mut text =
+            "<recalled-memory>\nRecalled earlier session content.\n<corrections>\n".to_string();
+        for bullet in bullets {
+            text.push_str("* player is at 20 fps — ");
+            text.push_str(bullet);
+            text.push('\n');
+        }
+        text.push_str("</corrections>\n</recalled-memory>");
+        Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text { text },
+                ContentBlock::Event(jack_provider::TranscriptEvent::RecallFrame {
+                    tag: "recalled-memory".into(),
+                }),
+            ],
+            is_meta: true,
+            origin: Origin::RecallData,
+        }
+    }
+
+    /// **The RED row (#1082).** One correction that quotes an order phrase made the WHOLE block an
+    /// order, so the drop took the block, and every unrelated correction in it, out of the request
+    /// after the next operator ask — the model kept the superseded value the correction exists to
+    /// displace. Four ways a phrase can stand in the body, plus a control.
+    #[test]
+    fn a_corrections_block_is_never_an_order_however_it_is_phrased() {
+        let bodies = [
+            // The `#942` case exactly: the constant's own casing, but mid-sentence inside a bullet,
+            // where the old `contains` matched it and a paragraph-opening match must not.
+            vec!["we checked and The turn continues from the build host"],
+            // At the head of a bullet's paragraph — still behind the bullet's own marker.
+            vec!["The turn continues on the build host"],
+            // The other phrase, mid-sentence again.
+            vec!["the build is fine and Your last reply said, in your own words, it was broken"],
+            // The block's FIRST content is the frame, so even a marker-headed order phrase in a
+            // bullet must not be read as the row's head.
+            vec!["[verify] the deliverable is fine"],
+        ];
+        for bullets in &bodies {
+            let row = corrections_row(bullets);
+            assert!(
+                !is_order(&row),
+                "a data row was judged an order by its text: {bullets:?}"
+            );
+            // And it survives where an order does not.
+            let rows = vec![
+                operator_row("old brief"),
+                row.clone(),
+                operator_row("new brief"),
+                assistant_row("work"),
+            ];
+            assert_eq!(
+                carries(&without_spent_orders(&rows), "player is at 20 fps"),
+                1,
+                "the block was dropped with its corrections: {bullets:?}"
+            );
+        }
+
+        // The control: the same origin, same frame, an order phrase that really IS the row's own
+        // first paragraph — the block is still data, because the record says so, not the text.
+        let headed = Message {
+            content: vec![ContentBlock::Text {
+                text: "The turn continues: address this".into(),
+            }],
+            ..corrections_row(&["the turn continues"])
+        };
+        assert!(
+            !is_order(&headed),
+            "the record must decide, not the phrase it happens to open with"
+        );
+    }
+
+    /// The counterpart: an ORDINARY `HarnessContinuation` row is still an order where the phrase
+    /// really does open a paragraph (both `ORDER_PHRASES` writers build it that way), and is still
+    /// NOT one where the phrase merely occurs mid-sentence in the harness's own prose.
+    #[test]
+    fn an_order_phrase_counts_only_at_a_paragraph_start() {
+        // `agent.rs`: `{reason}\n\nThe turn continues: …` — the judge and spent-budget arms.
+        let judge = order_row(
+            "the judge read it twice and stayed unsure.\n\n\
+             The turn continues (refusal 1 of 2): address this, then end the turn.",
+        );
+        assert!(
+            is_order(&judge),
+            "a paragraph-opening phrase is still an order"
+        );
+
+        // `narration::DECLARED_UNMET_CONTINUE` after the same reason.
+        let unmet = order_row(
+            "the task wants the file byte-identical.\n\n\
+             Your last reply said, in your own words, that a requirement is unmet.",
+        );
+        assert!(is_order(&unmet), "the second phrase is still an order too");
+
+        // The reason ALONE does not make a row an order: it is the harness's own prose, and this is
+        // the arm the #1082 class exists for — the phrase only occurs inside a sentence.
+        let mid_sentence = order_row(
+            "the run is fine so far and the turn continues past every check it was given.",
+        );
+        assert!(
+            !is_order(&mid_sentence),
+            "a phrase in mid-sentence must not alone make a row an order"
+        );
+    }
+
+    /// The live-ask continuity walk follows the new class: a corrections block spliced into the
+    /// trailing attachment must keep the ask alive exactly as the continuation row did (#962), or
+    /// the block's arrival would read as the turn having ENDED.
+    #[test]
+    fn a_corrections_row_keeps_the_ask_alive_like_a_continuation_does() {
+        for origin in [Origin::HarnessContinuation, Origin::RecallData] {
+            let trailing = Message {
+                origin,
+                ..order_row("[verify] the deliverable is still missing")
+            };
+            let continues = std::iter::once(&trailing)
+                .any(|m| matches!(m.origin, Origin::HarnessContinuation | Origin::RecallData));
+            assert!(continues, "{origin:?} must keep the ask alive");
+        }
+    }
+
     /// The RED row. Every order of Jack's that stands before a newer operator ask goes out no more —
     /// all the writers at one place, no rule per writer.
     #[test]
@@ -2787,8 +3243,10 @@ mod tests {
             assert!(is_order(&row), "a listed head is not an order: {head}");
         }
         for phrase in ORDER_PHRASES {
+            // #1082: the shape both writers really use — the reason, a BLANK line, then the
+            // constant. The phrase has to OPEN that second paragraph, not merely occur in the row.
             let row = order_row(&format!(
-                "the judge said so, but this is different. {phrase} now."
+                "the judge said so, but this is different.\n\n{phrase} now."
             ));
             assert!(is_order(&row), "a listed phrase is not an order: {phrase}");
         }

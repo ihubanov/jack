@@ -1061,7 +1061,10 @@ fn call_started_the_file(call: &ToolCall, name: &str) -> bool {
         return false;
     }
     let needle = name.to_ascii_lowercase();
-    let command = call.input.to_ascii_lowercase();
+    // #1081: the COMMAND, not the argument JSON — on the raw JSON the file's name is preceded by
+    // `"command":"`, so `before.is_empty()` was never true and a file that WAS the command read as
+    // an argument to something else.
+    let command = crate::claims::command_of(call).to_ascii_lowercase();
     // Every place the file appears, read forwards from there.
     let mut from = 0;
     while let Some(at) = command[from..].find(&needle) {
