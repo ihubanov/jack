@@ -15018,7 +15018,8 @@ mod tests {
     }
 
     /// A node stand-in that LISTENS, which [`has_live_client`] can then see a peer on: it publishes
-    /// its port in `<home>/port`, accepts, and HOLDs the connection without reading or closing, so
+    /// its port in `<home>/port` (renamed into place, so a reader that waits for the file never finds
+    /// it empty), accepts, and HOLDs the connection without reading or closing, so
     /// only the client's own departure ends the established state. `exec -a` for the same reason as
     /// [`stand_in_node`], and so [`looks_like_a_node`] still accepts it.
     #[cfg(unix)]
@@ -15030,7 +15031,10 @@ mod tests {
              s = socket.socket()\n\
              s.bind(('127.0.0.1', 0))\n\
              s.listen(8)\n\
-             open(os.path.join(os.environ['SAGE_HOME'], 'port'), 'w').write(str(s.getsockname()[1]))\n\
+             port = os.path.join(os.environ['SAGE_HOME'], 'port')\n\
+             with open(port + '.new', 'w') as f:\n\
+             \x20   f.write(str(s.getsockname()[1]))\n\
+             os.replace(port + '.new', port)\n\
              held = []\n\
              while True:\n\
              \x20   held.append(s.accept())\n",
