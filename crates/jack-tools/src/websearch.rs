@@ -73,7 +73,7 @@ impl WebSearch {
     #[must_use]
     pub fn new() -> Self {
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        Self::with_env(&DescriptionEnv::from_process(&cwd))
+        Self::with_env(&DescriptionEnv::from_process(&cwd, true))
     }
 
     /// A tool whose description is rendered for `env` (#304 × #316), talking to the configured

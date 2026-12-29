@@ -3528,9 +3528,9 @@ fn single_tool_permission_chain(add_write_dir: &[PathBuf]) -> Arc<dyn jack_perm:
     // decides for an egress tool on an untrusted-origin turn answers `ask` as a session does.
     Arc::new(WriteScopeEngine::new(
         Arc::new(EgressOriginEngine::new(Arc::new(
-            CredentialStoreEngine::new(Arc::new(BuiltinRedirectEngine::new(Arc::new(
-                RulesEngine::allow_all(),
-            )))),
+            CredentialStoreEngine::new(Arc::new(
+                BuiltinRedirectEngine::new(Arc::new(RulesEngine::allow_all())).dispatched(true),
+            )),
         ))),
         add_write_dir.to_vec(),
     ))

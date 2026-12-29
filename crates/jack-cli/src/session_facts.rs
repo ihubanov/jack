@@ -414,6 +414,9 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
     // so the two never disagree about which session they name.
     let scratchpad_dir = scratchpad(&cfg.layers, &cfg.config_home, &session_id);
     Facts {
+        // #1024: a session's own runner wires a dispatcher (`with_background`), so every background
+        // sentence in its guidance is true for it.
+        dispatched: true,
         cwd: cfg.cwd.display().to_string(),
         is_git: is_git(&cfg.cwd),
         is_worktree: is_worktree(&cfg.cwd),

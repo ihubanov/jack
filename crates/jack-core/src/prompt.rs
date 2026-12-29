@@ -110,6 +110,15 @@ pub struct Facts {
     /// **#168** — the token-accounting metrics directory (`<config-home>/ledger`), named by the
     /// self-location section as the store that is NOT a transcript. Empty → described generically.
     pub ledger_dir: String,
+    /// **#1024** — whether the runner that will serve this prompt has a background dispatcher, i.e.
+    /// whether it can be woken by a `run_in_background` job, `Schedule`, `WatchOutput` or `Monitor`.
+    ///
+    /// Filled by the caller that builds the prompt (`session_facts::build_facts` for a session, the
+    /// child factory for a helper), never read from a process-wide cell: a cell answered "no" at
+    /// every later read — the discipline renders when the prompt is assembled, which is not the
+    /// block that builds a tool set — so the LEAD lost every background route in its own guidance.
+    /// A helper genuinely has none, so it is `false` there.
+    pub dispatched: bool,
 }
 
 /// One memory / persistent-instruction file (**P-12**), injected verbatim under a path marker.
@@ -828,10 +837,43 @@ fn output_efficiency(_: &Facts) -> String {
     SPEC_OUTPUT_EFFICIENCY.to_string()
 }
 
+/// **#1024** — the watcher paragraph, for a runner with NO background dispatcher.
+///
+/// It replaces the lead's text from `**Pick the watcher by what the` to `are stopping.` and names
+/// none of `WatchOutput` or `run_in_background`, because a helper has neither (its `WatchOutput` is
+/// the unwired registration and its `Bash` has no such parameter). `Monitor` stays, because it
+/// really does work here: the child factory hands the child the session's own sink, so an armed
+/// script wakes it exactly as it wakes the lead. The route out otherwise is a bounded wait.
+const WATCHER_FOREGROUND: &str = "**Keep the wait bounded, or say you are stopping.** There is no \
+background dispatcher here — a `run_in_background` shell is not offered and nothing reports a job \
+you leave behind — so a job that outlives the call is gone from view. Either arm a `Monitor` around \
+it, which does wake you, or keep watching with a bounded FOREGROUND wait: put the longest `timeout` \
+that fits on the command, the maximum if the job truly needs it, and read the output when it \
+returns. When even the maximum would not cover it, say so and name who must resume it rather than \
+promising a wake-up.";
+
 /// **#391** `# Operating discipline`. Static — identical in every session, so it must stay above the
 /// cache boundary. Jack's own text (see [`SPEC_OPERATING_DISCIPLINE`]).
-fn operating_discipline(_: &Facts) -> String {
-    SPEC_OPERATING_DISCIPLINE.to_string()
+///
+/// #1024 is the one exception: an agent whose runner has no dispatcher gets [`WATCHER_FOREGROUND`]
+/// in place of the watcher paragraph. The swap is textual because the spec text is pinned verbatim
+/// by the tests below, so the lead's bytes must not change.
+///
+/// The answer comes from [`Facts::dispatched`], carried by the caller that built the prompt — not
+/// from a process-wide cell. `_` used to ignore the facts here, and the cell read "no dispatcher"
+/// at this point for the LEAD too (this renders at assembly, while the cell was only ever set
+/// inside the tool-set build), so every lead was handed the helper's foreground guidance.
+fn operating_discipline(facts: &Facts) -> String {
+    if facts.dispatched {
+        return SPEC_OPERATING_DISCIPLINE.to_string();
+    }
+    let (before, rest) = SPEC_OPERATING_DISCIPLINE
+        .split_once("**Pick the watcher by what the")
+        .expect("the watcher paragraph is in the discipline");
+    let tail = rest
+        .split_once("are stopping.")
+        .expect("the watcher paragraph has its end");
+    format!("{before}{WATCHER_FOREGROUND}{}", tail.1)
 }
 
 /// §2.9 `# Session-specific guidance`. Dynamic (assembled from the applicable bullets); the standard
@@ -912,6 +954,9 @@ mod tests {
 
     fn facts() -> Facts {
         Facts {
+            // #1024: the document is the LEAD's text, so the fixture states a dispatcher; a helper
+            // would be `false` and the document's own bytes would not be the fence.
+            dispatched: true,
             cwd: "/work/project".into(),
             is_git: true,
             is_worktree: false,

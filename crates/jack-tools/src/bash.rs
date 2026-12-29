@@ -796,6 +796,13 @@ fn with_poll_note(outcome: Outcome, note: String) -> Outcome {
 #[derive(Debug, Clone)]
 pub struct Bash {
     description: String,
+    /// **#1024** — the environment the description was rendered for, kept so `input_schema` reads
+    /// the SAME answer ([`crate::description::DescriptionEnv::background`]) instead of asking a
+    /// process-wide cell at request time. The cell was only ever set inside the block that builds a
+    /// tool set, so at the request it answered "no dispatcher" for the LEAD too and dropped the
+    /// handover clause from the lead's own schema. Stored whole rather than as one `bool` so the one
+    /// owner of the value is whatever the description was built from.
+    env: crate::description::DescriptionEnv,
     confinement: Confinement,
     /// #680: paths this session's own tools created. `Bash` is the tool that creates the paths the
     /// corpus error is about (`mkdir -p /tmp/frames` plus a frame loop), so this is where the
@@ -858,9 +865,27 @@ impl Bash {
     ///
     /// Session code builds the tool with [`Self::with_env`] so the guidance matches the tools it
     /// actually advertises.
+    ///
+    /// #1024: the background sentences are the one exception to "captured" — `default_set()` is
+    /// also how a spawned HELPER gets its tools, and a helper's runner has no dispatcher. The
+    /// answer is a PARAMETER ([`Self::with_dispatch`]) so the caller states it, rather than a
+    /// process-wide cell the tool would have to re-read at request time.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_env(&crate::description::DescriptionEnv::captured())
+        Self::with_dispatch(true)
+    }
+
+    /// A `Bash` tool for a runner that either does or does not have a background dispatcher (#1024).
+    ///
+    /// Everything else is the captured environment; only that one bit differs, so a caller that
+    /// knows its own answer (a session: `true`, a spawned helper: `false`) says so here and both the
+    /// description and `input_schema` follow it.
+    #[must_use]
+    pub fn with_dispatch(dispatched: bool) -> Self {
+        Self::with_env(&crate::description::DescriptionEnv {
+            background: dispatched,
+            ..crate::description::DescriptionEnv::captured()
+        })
     }
 
     /// A `Bash` tool whose description is rendered for `env`.
@@ -868,6 +893,8 @@ impl Bash {
     pub fn with_env(env: &crate::description::DescriptionEnv) -> Self {
         Self {
             description: crate::description::bash(env),
+            // #1024: kept so `input_schema` reads the same answer this description was built from.
+            env: env.clone(),
             // #428: OFF unless `JACK_SANDBOX` says otherwise. With `Confinement::Off` the call
             // path below is exactly what it was before this issue.
             confinement: Confinement::from_process(),
@@ -1052,7 +1079,7 @@ impl Tool for Bash {
     }
 
     fn schema(&self) -> Value {
-        json!({
+        let mut schema = json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
             "additionalProperties": false,
@@ -1068,7 +1095,17 @@ impl Tool for Bash {
                 },
                 "timeout": {
                     "type": "number",
-                    "description": "Optional timeout in ms (default 120000, max 3600000); expiry kills the process group, output still returned. Naming one also keeps the call in the FOREGROUND for that whole wait instead of the 15s default budget, after which an unnamed call is moved to the background rather than killed. Ask for the room a long build needs — an over-max value is clamped and the result says so."
+                    // #1024: the handover clause is dropped where the runner has no dispatcher. A
+                    // helper's `budget` needs `ctx.background`, so without one an unnamed call is
+                    // simply waited on to the full default and this sentence would be a lie.
+                    // #1024: read from the tool's own `env`, the same value the description was
+                    // built from — not a process-wide cell, which at request time answered "no
+                    // dispatcher" for the LEAD and dropped this clause from the lead's schema.
+                    "description": if self.env.background {
+                        "Optional timeout in ms (default 120000, max 3600000); expiry kills the process group, output still returned. Naming one also keeps the call in the FOREGROUND for that whole wait instead of the 15s default budget, after which an unnamed call is moved to the background rather than killed. Ask for the room a long build needs — an over-max value is clamped and the result says so."
+                    } else {
+                        "Optional timeout in ms (default 120000, max 3600000); expiry kills the process group, output still returned. There is no background dispatcher here, so the call is waited on for the timeout you name and nothing moves it out of view — ask for the room a long build needs, the maximum if it needs it. An over-max value is clamped and the result says so."
+                    }
                 },
                 "run_in_background": {
                     "type": "boolean",
@@ -1083,7 +1120,17 @@ impl Tool for Bash {
                     "description": "Set to true to run this command now, whatever the session would otherwise reuse: it re-runs instead of holding for a poll's output to change, and re-runs instead of serving an identical earlier result from the transcript."
                 }
             }
-        })
+        });
+        // A runner with no dispatcher is not only told so in the description: the property is
+        // WITHDRAWN from the schema, because `Bash` refuses it at the call. Same `env` value the
+        // description was rendered from, so the two cannot disagree (#1024).
+        if !self.env.background {
+            schema["properties"]
+                .as_object_mut()
+                .expect("properties is an object")
+                .remove("run_in_background");
+        }
+        schema
     }
 
     async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
@@ -1230,8 +1277,10 @@ impl Tool for Bash {
         {
             let Some(background) = ctx.background.clone() else {
                 return Outcome::harness_error(
-                    "Bash: `run_in_background` is not available in this session (no background \
-                     supervision is wired); run the command in the foreground",
+                    "Bash: `run_in_background` is not available in this session (its runner has \
+                     no background dispatcher) — re-run it in the foreground with a longer \
+                     `timeout`, up to the maximum, and report back that it takes longer if it \
+                     does",
                 );
             };
             let description = input

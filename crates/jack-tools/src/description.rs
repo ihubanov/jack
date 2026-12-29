@@ -96,6 +96,13 @@ pub struct DescriptionEnv {
     /// from the running session's clock, not from the capture, so it is rendered here once and
     /// kept for the session like the other environment facts (#316 × #304).
     pub month_year: String,
+    /// **#1024** — whether the runner this session runs on has a background dispatcher, so
+    /// `run_in_background` and `Monitor` actually report back.
+    ///
+    /// Statement, not a lookup: [`Self::from_process`] takes it from the caller that is building the
+    /// runner, because only that caller knows. A helper's runner has no dispatcher, and telling it
+    /// otherwise sends it to a refusal.
+    pub background: bool,
 }
 
 impl DescriptionEnv {
@@ -114,6 +121,9 @@ impl DescriptionEnv {
             pdf_pages: crate::read::PDF_MAX_PAGES,
             line_prefix: crate::read::LINE_PREFIX,
             month_year: "October 2026".to_string(),
+            // #1024: the capture was taken in a lead session, which has a dispatcher. Pinned `true`
+            // so the captured bytes stay byte-identical.
+            background: true,
         }
     }
 
@@ -122,8 +132,12 @@ impl DescriptionEnv {
     /// `cwd` is the same value the session passes as [`ToolContext::cwd`](crate::ToolContext) —
     /// Jack's session runs from the workspace root, so this is the directory the guidance applies
     /// to.
+    ///
+    /// `dispatched` is the #1024 answer for the runner being built: `true` for a session, `false`
+    /// for a spawned helper. It is a parameter because the build is the one place that knows, and
+    /// a process-wide cell answered it wrongly for whoever asked later.
     #[must_use]
-    pub fn from_process(cwd: &Path) -> Self {
+    pub fn from_process(cwd: &Path, dispatched: bool) -> Self {
         Self {
             shell: std::env::var("SHELL").unwrap_or_default(),
             git: cwd.join(".git").exists(),
@@ -141,6 +155,7 @@ impl DescriptionEnv {
             pdf_pages: crate::read::PDF_MAX_PAGES,
             line_prefix: crate::read::LINE_PREFIX,
             month_year: month_year_now(),
+            background: dispatched,
         }
     }
 }
@@ -185,6 +200,50 @@ preserve the exact indentation (tabs/spaces) as it appears AFTER the line number
 number prefix format is: line number + tab. Everything after that is the actual file content to \
 match. Never include any part of the line number prefix in the old_string or new_string.";
 
+/// **#1024** — the timeout bullet's second half when the runner HAS a dispatcher.
+const LONG_CALL_DISPATCHED: &str = "Anything expected to outlive that bound — a build, a training \
+run, a download, a long-running server — should go to `run_in_background` and be watched with \
+`Monitor`, not run in the foreground.";
+
+/// The same bullet when it does not: name what is actually there (a longer timeout) and nothing
+/// that is not.
+const LONG_CALL_FOREGROUND: &str = "Anything expected to outlive that bound — a build, a training \
+run, a download, a long-running server — takes a longer timeout instead (up to the maximum above); \
+there is no background here to hand it to.";
+
+/// **#1024** — the `run_in_background` bullet, rendered only when the runner has a dispatcher.
+const BACKGROUND_PARAM_DISPATCHED: &str =
+    "You can use the `run_in_background` parameter to run the \
+command in the background. Only use this if you don't need the result immediately and are OK being \
+notified when the command completes later. You do not need to check the output right away - you'll \
+be notified when it finishes. You do not need to use '&' at the end of the command when using this \
+parameter.";
+
+/// What replaces it when the runner has none. One sentence on what to do INSTEAD, because a
+/// helper's `Bash` has no `run_in_background` and its `Monitor` is not the reporter either.
+const BACKGROUND_PARAM_FOREGROUND: &str = "There is no `run_in_background` parameter here: give a \
+long command a longer `timeout`, and if it needs longer than the maximum, report back that it \
+takes longer. A trailing '&' still returns at once, but nothing reports the job to you later.";
+
+/// The sleep bullets that only make sense with a dispatcher — a job to wait on, and a wake to
+/// wait for. Two slots, not one: the capture interleaves these between the static bullets, so a
+/// single slot could not reproduce its order.
+const SLEEP_ADVICE_A_DISPATCHED: &str = "  - Use the Monitor tool to stream events from a \
+background process (each stdout line is a notification). For one-shot \"wait until done,\" use Bash \
+with run_in_background instead.\n  - If your command is long running and you would like to be \
+notified when it finishes — use `run_in_background`. No sleep needed.\n";
+
+const SLEEP_ADVICE_B_DISPATCHED: &str =
+    "  - If waiting for a background task you started with `run_in_background`, you will be notified \
+when it completes — do not poll.\n";
+
+/// The same run with nothing to be woken by: a long command is answered with a longer timeout, not
+/// with a sleep and not with a poll. It occupies slot `a` only, so it flows into the static
+/// `sleep N` bullet below it.
+const SLEEP_ADVICE_A_FOREGROUND: &str =
+    "  - A long command gets a longer `timeout` set on it, up to \
+the maximum. No sleep in front of it and no poll behind it.\n";
+
 /// The line-prefix guidance when `Read` returns raw text.
 const RAW_LINE_GUIDANCE: &str = "When editing text from Read tool output, match the file's raw text \
 exactly: Read returns the file without a line-number prefix, so `old_string` and `new_string` carry \
@@ -193,11 +252,50 @@ no gutter.";
 /// The `Bash` description for `env`.
 #[must_use]
 pub fn bash(env: &DescriptionEnv) -> String {
+    // #1024: ONE answer decides every sentence that sends the model to a background job. The
+    // runner says whether it has a dispatcher; a helper's does not, so it must not be told to use
+    // `run_in_background` and `Monitor`. A slot renders EMPTY (not the word "none") when there is
+    // no dispatcher, so the surviving bullets stay a list.
+    let dispatched = env.background;
     BASH_TEMPLATE
         .replace("{{profile_shell}}", &shell_phrase(&env.shell))
         .replace(
             "{{dedicated_tools_block}}",
             &dedicated_tools_block(&env.dedicated),
+        )
+        .replace(
+            "{{long_call}}",
+            if dispatched {
+                LONG_CALL_DISPATCHED
+            } else {
+                LONG_CALL_FOREGROUND
+            },
+        )
+        .replace(
+            "{{background_param_advice}}",
+            if dispatched {
+                BACKGROUND_PARAM_DISPATCHED
+            } else {
+                BACKGROUND_PARAM_FOREGROUND
+            },
+        )
+        .replace(
+            "{{sleep_advice_a}}",
+            if dispatched {
+                SLEEP_ADVICE_A_DISPATCHED
+            } else {
+                SLEEP_ADVICE_A_FOREGROUND
+            },
+        )
+        .replace(
+            "{{sleep_advice_b}}",
+            // Empty, not a lone blank: slot `b` has no bullet of its own without a dispatcher, so
+            // the `sleep N` bullet below it follows on directly.
+            if dispatched {
+                SLEEP_ADVICE_B_DISPATCHED
+            } else {
+                ""
+            },
         )
         .replace("{{git_sections}}", if env.git { BASH_GIT } else { "\n\n" })
 }
