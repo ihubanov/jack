@@ -26,6 +26,64 @@ use crate::verify::ToolCall;
 /// How many gaps one refusal names. Past this the message stops being actionable in one round.
 pub const MAX_GAPS: usize = 4;
 
+/// **#1030 (3)**: how many BYTES of earlier turns are kept for a later turn to be judged against.
+///
+/// A count bound was the wrong unit: most calls are small and a few carry megabytes, so 256 of them
+/// was both too much for a clean session and too little for a busy one — and it was the largest
+/// remaining cause of refused endings. Bounded by bytes, the window holds thousands of ordinary
+/// calls and still cannot grow without limit. [`crate::verify::TOOL_CALLS_KEPT`] is the judge's own
+/// bound and stays what it is; this is the wider claim window.
+pub const SESSION_BYTES_KEPT: usize = 16 * 1024 * 1024;
+
+/// A read-only view of the session's calls, the two parts chained by reference.
+///
+/// The full texts live in [`ToolCall`], so the owned concatenation `gaps_with` used to build copied
+/// every byte of the session three times at every end of a turn. This holds the two slices instead;
+/// only pointers move.
+#[derive(Clone, Copy)]
+struct Witness<'a> {
+    parts: [&'a [ToolCall]; 2],
+}
+
+impl<'a> Witness<'a> {
+    fn new(earlier: &'a [ToolCall], current: &'a [ToolCall]) -> Self {
+        Self {
+            parts: [earlier, current],
+        }
+    }
+
+    /// Taken by value and iterated by value, so the returned iterator borrows nothing of `self`: the
+    /// slices it walks outlive it, and a `&self` receiver made the `impl Trait` capture the anonymous
+    /// borrow instead (E0700).
+    fn iter(self) -> impl Iterator<Item = &'a ToolCall> {
+        self.parts.into_iter().flat_map(<[ToolCall]>::iter)
+    }
+}
+
+/// The bytes a call contributes to [`SESSION_BYTES_KEPT`].
+fn call_bytes(call: &ToolCall) -> usize {
+    call.input_full.len() + call.result_full.len()
+}
+
+/// Bound the EARLIER part at [`SESSION_BYTES_KEPT`], oldest out first (#1030 (3)).
+///
+/// This run's own calls are never cut, so the bound may only eat into the earlier part — draining
+/// past `base` dropped this run's own proof. The newest earlier call is always kept, even alone
+/// over the cap. `base` is the boundary in `log`, and it steps back with the drain.
+pub fn bound_earlier(log: &mut Vec<ToolCall>, base: &mut usize) {
+    *base = (*base).min(log.len());
+    let mut total: usize = log[..*base].iter().map(call_bytes).sum();
+    let mut drop = 0;
+    while total > SESSION_BYTES_KEPT && drop < *base {
+        total -= call_bytes(&log[drop]);
+        drop += 1;
+    }
+    if drop > 0 {
+        log.drain(..drop);
+        *base -= drop;
+    }
+}
+
 // Words that claim a file was written. Read in the context around a path-shaped token.
 const WRITE_VERBS: &[&str] = &[
     "wrote", "written", "created", "saved", "updated", "edited", "appended", "added to",
@@ -79,6 +137,21 @@ pub enum Claim {
     Wrote(String),
     /// The reply says this command passed.
     Ran(String),
+    /// **#1030**: the reply quotes a line a command PRINTED (`test result: ok. 1 passed`), and no
+    /// output of this session holds it. Refused with wording that fits, not "run it".
+    Printed(String),
+}
+
+impl Claim {
+    /// The claim's own text, as a key for "this one was already refused this session" (#1030 (5)).
+    /// The push has no text, so it is named by its word.
+    #[must_use]
+    pub fn text(&self) -> String {
+        match self {
+            Claim::Push => "push".to_string(),
+            Claim::Wrote(text) | Claim::Ran(text) | Claim::Printed(text) => text.clone(),
+        }
+    }
 }
 
 /// A claim the reply made and the log does not back. The model's next round is asked to close it.
@@ -91,42 +164,140 @@ pub struct Gap {
     pub remedy: String,
 }
 
-/// The claims in `reply` that `used` does not settle, in a stable order.
+/// The claims in `reply` that `log` does not settle, in a stable order.
 ///
-/// `used` is the RUN's log, not this turn's slice: a push or a write made earlier in the same run
-/// still backs a claim made at its end, and the wider window is the direction that avoids refusing
-/// a run which really did the work.
+/// `log` is read as the SESSION's earlier turns and the freshness cut of [`gaps_with`] applies to
+/// all of it. That is the shape a test wants when it hands over one list, and the shape a caller
+/// without a run boundary gets; the stop gate has the boundary and calls [`gaps_with`] itself.
+#[must_use]
+pub fn gaps(reply: &str, log: &[ToolCall], clock: &RunClock) -> Vec<Gap> {
+    gaps_with(reply, log, &[], clock, &BTreeSet::new())
+}
+
+/// The full form: the two log parts kept apart, plus the texts a refusal has already named.
 ///
-/// `clock` is where and when this run began, and `used` is also read for the directories it `cd`-ed
+/// `earlier` is the session's calls from EARLIER turns, `current` is this run's — kept apart
+/// because they are cut differently (#1030 (1)). A proof given in an earlier turn of the same
+/// session still stands at its end, and only THERE is the freshness rule applied: a state-changing
+/// call since makes old proof stale, because the write may have invalidated it (the same rule, in
+/// the same direction, as the goal check #1020). **This run's own calls are never cut**: `cargo
+/// test` green, a CHANGELOG written, `tests pass` is still the same run and still true — and a
+/// write must not disconnect a claim from the proof of the very same run that made it.
+///
+/// **#1030 (2)**: a quoted block is judged LINE BY LINE, not as one span. A fenced block of five
+/// output lines used to need all five in one call; one line that had scrolled out refused the whole
+/// block, and the block was one claim that could never be closed.
+///
+/// **#1030 (5)**: `already` holds the claim texts a refusal has already named. The answer to a
+/// refusal quotes the proof again, and quoting it must not be refused in its turn. The set is
+/// SESSION-wide (correction 3, taken back): a text refused once is quiet for the rest of the
+/// session, and the repeat is marked `claim-repeated-unproven` in the debug log instead of being
+/// refused again. Measured on the release replay: run-scoping refused 104 true endings that
+/// session-scoping lets through, and session-scoping freed 809 against the run-scoped 223.
+///
+/// `clock` is where and when this run began, and the log is also read for the directories it `cd`-ed
 /// into — a relative claim may belong to another tree. See [`written`] for the order the witnesses
 /// are taken in.
 #[must_use]
-pub fn gaps(reply: &str, used: &[ToolCall], clock: &RunClock) -> Vec<Gap> {
+pub fn gaps_with(
+    reply: &str,
+    earlier: &[ToolCall],
+    current: &[ToolCall],
+    clock: &RunClock,
+    already: &BTreeSet<String>,
+) -> Vec<Gap> {
+    // (1): earlier-turn proof counts, but a write after it makes it stale — the same rule a goal
+    // follows (#1020). Only the EARLIER calls are cut, at the last state-changing call of any later
+    // turn: this run's own calls are never cut, so `cargo test` green then a CHANGELOG written then
+    // `tests pass` still settles (a run-local cut refused that), while a write landing in this run
+    // does invalidate what an earlier turn had proved.
+    let cut = earlier.iter().rposition(|call| call.wrote);
+    let base: &[ToolCall] = if current.iter().any(|call| call.wrote) {
+        &[]
+    } else {
+        cut.map_or(earlier, |at| &earlier[at..])
+    };
+    // Both views are borrowed slices, not copies: the full texts are the session's whole log and a
+    // 16 MB bound would be 48 MB of copy at every end of a turn (#1030 (3)).
+    let proved = Witness::new(base, current);
+    let whole = Witness::new(earlier, current);
     let mut found: BTreeSet<Claim> = BTreeSet::new();
-    if claims_push(reply) && !push_landed(used) {
+    // (2): a push stays a push when something is written after it, and so does a write — neither is
+    // read through the cut, so both see the whole session.
+    if claims_push(reply) && !push_landed(&whole) {
         found.insert(Claim::Push);
     }
     for (start, end) in backticked(reply) {
         let span = &reply[start..end];
         let context = window(reply, start, end).to_ascii_lowercase();
-        // A path-shaped token introduced by a write verb, or a command-shaped one carrying a pass
-        // word. The path arm is tried first, so a path containing a SPACE still lands on it rather
-        // than falling through to the command arm (#882 F4) — the old order checked the
-        // whitespace-only classifier first and misclassified those as commands.
-        if path_shaped(span) && contains_any(&context, WRITE_VERBS) {
-            if !written(span, used, clock) {
-                found.insert(Claim::Wrote(span.to_string()));
+        for line in span.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
             }
-        } else if is_command_like(span)
-            && contains_any(&context, PASS_WORDS)
-            && !states_own_failure(span)
-            && !ran(span, used)
-        {
-            found.insert(Claim::Ran(span.to_string()));
+            // A path-shaped token introduced by a write verb, or a command-shaped one carrying a
+            // pass word. The path arm is tried first, so a path containing a SPACE still lands on
+            // it rather than falling through to the command arm (#882 F4) — and a single-token
+            // path (`crates/x.rs`) must reach it too, which is why the bare-word filter sits BELOW
+            // this arm and not above it.
+            if path_shaped(line) && contains_any(&context, WRITE_VERBS) {
+                // (2): a write is read through the WHOLE log. Its proof IS a write, so cutting at
+                // writes would drop the very call that settles it.
+                //
+                // A line the run PRINTED settles it too: a path-shaped line in a reply is usually
+                // quoted output (`"url":"…/issues/1#issuecomment-42"`, a source line), and the call
+                // that printed it is evidence the thing it names exists and was put there — the
+                // write itself (`gh api -X POST`) leaves nothing on disk to see.
+                if !written(line, &whole, clock) && !printed(line, &whole) {
+                    found.insert(Claim::Wrote(line.to_string()));
+                }
+                continue;
+            }
+            // #1030 (2): a line that is neither a command nor a result is no claim at all.
+            if !contains_any(&context, PASS_WORDS)
+                || states_own_failure(line)
+                || reports_failure_near(reply, start, end)
+                || !is_claim_line(line)
+            {
+                continue;
+            }
+            // A quoted pass word on its own is a summary, not a statement — it states what the LIST
+            // holds, and nothing in a run prints a bare vocabulary word. The gate read ` clean`,
+            // ` ok` and `exit 0` as claims, so the honest answer to a trim was to prove words with
+            // an `echo`. Sits below the path arm: a single-token path (`crates/x.rs`) is a write
+            // claim and must not be taken here. A line carrying more than the word stays a claim.
+            if is_bare_pass_word(line) {
+                continue;
+            }
+            // Both kinds are judged by [`ran`], which takes EITHER witness: a line the call printed,
+            // or the line standing in the typed text of a call that actually did something. Main
+            // settled a result line through the typed text, and a line whose proof stands in the
+            // command that produced it (`grep -c '12 passed'`) was refused here although nothing
+            // about its evidence had changed. Only the refusal's WORDING differs by kind.
+            // Neither may be settled by an `echo`, and neither may borrow the other's half.
+            // The test is `is_command_spelled`, not `is_command_like`: a result line carries spaces
+            // too, so "carries whitespace" cannot tell the two apart (`test result: ok. 1 passed`).
+            if is_result_shaped(line) && !is_command_spelled(line) {
+                if !ran(line, &proved) {
+                    found.insert(Claim::Printed(line.to_string()));
+                }
+            } else if !ran(line, &proved) {
+                found.insert(Claim::Ran(line.to_string()));
+            }
         }
     }
     found
         .into_iter()
+        .filter(|claim| {
+            let seen = already.contains(&claim.text());
+            if seen {
+                jack_provider::debug::log(&format!(
+                    "jack-claims: claim-repeated-unproven {}",
+                    claim.text()
+                ));
+            }
+            !seen
+        })
         .take(MAX_GAPS)
         .map(|claim| Gap {
             remedy: remedy_for(&claim),
@@ -170,6 +341,13 @@ fn remedy_for(claim: &Claim) -> String {
             "the reply says `{}` passed, but no successful call ran it in this run. Run it and \
              report the exit, or say plainly that it was not run.",
             command
+        ),
+        // #1030 (4): the sentence fits the thing. Nobody can "run" a line a command PRINTED — the
+        // answer is the output that carried it, so that is what the refusal asks for.
+        Claim::Printed(line) => format!(
+            "the reply quotes `{}` as output, but no successful call in this session printed it. \
+             Show the call whose output holds the line, or say plainly where it came from.",
+            line
         ),
     }
 }
@@ -241,7 +419,7 @@ fn negated_before(before: &str) -> bool {
     false
 }
 
-fn push_landed(used: &[ToolCall]) -> bool {
+fn push_landed(used: &Witness<'_>) -> bool {
     // #873 F3: `--dry-run` reports a push that did not happen, so it must not settle it.
     // #882 F3: `-n` is the short spelling of the same flag, and a whole-input `contains` both
     // missed it and threw away a real push that merely shared its command with an unrelated
@@ -362,7 +540,7 @@ fn is_file_tool(name: &str) -> bool {
 /// Whether a successful file tool wrote this path, at a component boundary (#873 F3/#882 F1): the
 /// value is `"`-anchored and a suffix is `/`-anchored, so a write to `out.md.bak` cannot settle
 /// `out.md`, while a claim and a call may spell one file from different sides of the cwd.
-fn written_by_a_file_tool(path: &str, used: &[ToolCall]) -> bool {
+fn written_by_a_file_tool(path: &str, used: &Witness<'_>) -> bool {
     let suffixes = path_suffixes(path);
     used.iter().any(|call| {
         !call.failed
@@ -387,7 +565,7 @@ fn written_by_a_file_tool(path: &str, used: &[ToolCall]) -> bool {
 /// The budget's sibling [`read_budget::shell_write_paths`] is deliberately NOT used here: it answers
 /// the wider fence question, "what may this call touch", where both ends of a `mv` count and
 /// `git add`/`rm`/`apply` name a path. Touching a path is not leaving a file there.
-fn written_by_a_command(path: &str, used: &[ToolCall]) -> bool {
+fn written_by_a_command(path: &str, used: &Witness<'_>) -> bool {
     let suffixes = path_suffixes(path);
     // The flag is required as well as the text: an interpreter's write is a CUE in its body, which
     // the text alone reads the same way whether the run let it write or not, so a read-only
@@ -429,7 +607,7 @@ fn written_by_a_command(path: &str, used: &[ToolCall]) -> bool {
 /// counted a tree the run merely passed THROUGH — `cd tree-b && ls` — so a fresh file somebody else
 /// had left there settled a claim about the stale copy in the session's own directory. A `cd` in a
 /// call that wrote is the case the arm exists for: the run really did work in that tree.
-fn cd_dirs(used: &[ToolCall], clock: &RunClock) -> Vec<PathBuf> {
+fn cd_dirs(used: &Witness<'_>, clock: &RunClock) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     for call in used.iter().filter(|call| !call.failed && call.wrote) {
         for (at, _) in call.input.match_indices("cd ") {
@@ -499,7 +677,7 @@ fn verdict_in(path: &str, dir: &Path, clock: &RunClock) -> DiskVerdict {
 /// What the DISK says about a claimed path: against the session directory, and — for a RELATIVE
 /// claim — against every directory the run `cd`-ed into. Fresh anywhere wins, because one real
 /// fresh file is the file; otherwise the first definite answer stands.
-fn disk_verdict(path: &str, clock: &RunClock, used: &[ToolCall]) -> DiskVerdict {
+fn disk_verdict(path: &str, clock: &RunClock, used: &Witness<'_>) -> DiskVerdict {
     if std::env::var_os("JACK_CLAIMS_DISK_OFF").is_some() {
         return DiskVerdict::Unknown;
     }
@@ -540,7 +718,7 @@ fn disk_verdict(path: &str, clock: &RunClock, used: &[ToolCall]) -> DiskVerdict 
 /// enough by itself.
 ///
 /// (4) Unknown — a container path, a remote host — falls back to the value-boundary arm.
-fn written(path: &str, used: &[ToolCall], clock: &RunClock) -> bool {
+fn written(path: &str, used: &Witness<'_>, clock: &RunClock) -> bool {
     if written_by_a_file_tool(path, used) {
         return true;
     }
@@ -585,8 +763,8 @@ fn path_suffixes(path: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether some successful call in the run shows `command` — in the call's own ARGUMENTS, or in its
-/// RESULT.
+/// Whether some call shows `command` — as a line it PRINTED, or in the ARGUMENTS of a call that
+/// succeeded.
 ///
 /// **#956 (axis F): the result arm is the one that was missing.** A backticked span is not always a
 /// command the model typed; it is very often a RESULT line the run printed (`1 passed`,
@@ -596,8 +774,12 @@ fn path_suffixes(path: &str) -> Vec<String> {
 /// the exit", and re-running the identical script changed nothing. Reading the excerpt too is what
 /// lets the printed line settle its own claim.
 ///
-/// The `!call.failed` bar is unchanged: a red line in a FAILED call still cannot settle a GREEN
-/// claim on its own. A span that is ITSELF a red report is handled a level up by
+/// **#1030: the two halves witness different things, and only one of them survives a red exit.**
+/// A FAILED call is witness to what it PRINTED — the error text really stood on its screen, and
+/// quoting it is how a reply reports the red. It is NOT witness that the command it was typed with
+/// passed: `cargo test -p x` can run and fail while the reply says `cargo test -p x` passes, and the
+/// failed call's own input would happily settle that false sentence. So the argument arm is taken
+/// over successful calls only. A span that is ITSELF a red report is handled a level up by
 /// [`states_own_failure`] — it is not a pass claim at all, so it is never asked to match.
 ///
 /// **One limit on the result arm: the call must have done something.** A call that only PRINTS the
@@ -605,29 +787,99 @@ fn path_suffixes(path: &str) -> Vec<String> {
 /// that, and it gates the argument arm too, because `echo "3 passed"` and a heredoc note spell the
 /// line inside their own input. Without the limit echoing the line would settle a claim on words the
 /// model itself typed.
-fn ran(command: &str, used: &[ToolCall]) -> bool {
+fn ran(command: &str, used: &Witness) -> bool {
     let wanted = squash(command);
     !wanted.is_empty()
+        && (printed(command, used)
+            || used.iter().filter(|call| !call.failed).any(|call| {
+                // #956 (1): a spawn call is settled by its CHILD's printed lines, not by the brief
+                // the lead wrote — a brief names the command whether or not it was ever run. Those
+                // lines are carried pre-filtered (successful, non-print calls of the child only).
+                //
+                // The EMPTY case is the same rule: no child lines (its calls all failed, or it is
+                // still running in the background) means no evidence, so a spawn is never read on
+                // its own input. `haystack()` already answers the bare name for it, and nothing in
+                // the brief can match a command. An ordinary call keeps its own input as evidence —
+                // that is where its proof is when it is the one that ran something.
+                if !call.child_lines.is_empty() || crate::dispatch::is_handoff_tool(&call.name) {
+                    return squash(&call.haystack()).contains(&wanted);
+                }
+                // #1030: the WHOLE argument text, not the 400-char judge excerpt — a proof line
+                // past that cap was invisible and its claim refused.
+                !prints_its_own_text(&call.input_full) && squash(&call.input_full).contains(&wanted)
+            }))
+}
+
+/// **#1030 (2/4)**: whether some not print-only call PRINTED this line.
+///
+/// A printed line is judged on the OUTPUT alone, never on the command text: a line that stands only
+/// in what was TYPED (`grep '12 passed' out.log`) is a result nobody printed, and stays refused.
+/// An `echo` settles nothing, and a spawn is read on its child's lines.
+///
+/// Unlike the argument arm of [`ran`], this one keeps FAILED calls: a command that died still wrote
+/// its error text, and quoting that text is exactly how a reply reports the failure.
+///
+/// **But a failed call gets no exemption from the print exclusion.** An all-print call is a
+/// repetition whether or not it exited non-zero: `echo '3 passed'; exit 1` was taken as proof of
+/// `3 passed` by an earlier shape of this function, and that is exactly the shape the exclusion is
+/// meant to stop — the echo ran, but so would it have run on words the reply itself chose.
+fn printed(line: &str, used: &Witness) -> bool {
+    let wanted = squash(line);
+    !wanted.is_empty()
         && used.iter().any(|call| {
-            if call.failed {
-                return false;
-            }
-            // #956 (1): a spawn call is settled by its CHILD's printed lines, not by the brief the
-            // lead wrote — a brief names the command whether or not it was ever run. Those lines are
-            // carried pre-filtered (successful, non-print calls of the child only).
-            //
-            // The EMPTY case is the same rule: no child lines (its calls all failed, or it is still
-            // running in the background) means no evidence, so a spawn is never read on its own
-            // input. `haystack()` already answers the bare name for it, and nothing in the brief can
-            // match a command. An ordinary call keeps its own input as evidence — that is where its
-            // proof is when it is the one that ran something.
             if !call.child_lines.is_empty() || crate::dispatch::is_handoff_tool(&call.name) {
                 return squash(&call.haystack()).contains(&wanted);
             }
-            !prints_its_own_text(&call.input)
-                && (squash(&call.input).contains(&wanted)
-                    || squash(&call.excerpt).contains(&wanted))
+            !prints_its_own_text(&call.input_full) && squash(&call.result_full).contains(&wanted)
         })
+}
+
+/// **#1030 (2/4)**: whether a line is shaped like something a command PRINTED rather than a command
+/// itself. Read to pick the witness half (output, never input) and the wording of the refusal.
+///
+/// Deliberately narrow: a test summary (`;`, `test `, `test result`), an `NAME=value` report line, a
+/// verdict word, a compiler diagnostic.
+fn is_result_shaped(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains(';')
+        || lower.starts_with("test ")
+        || lower.contains("test result")
+        || lower
+            .split_whitespace()
+            .next()
+            .is_some_and(|head| head.contains('='))
+        || [
+            " passed",
+            " failed",
+            " ok",
+            "err]",
+            "warning:",
+            " filtered out",
+            " finished in",
+        ]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+/// **#1030 (2)**: whether a line is a claim at all, and the same test main used: a line a command
+/// could have carried. `is_result_shaped` picks the KIND below, never the gate — otherwise a bare
+/// `CLIPPY_ALL_RC=0` (no whitespace, not a path) becomes a claim of its own and a reply that passes
+/// on main is refused here, though nothing about its proof changed.
+fn is_claim_line(line: &str) -> bool {
+    is_command_like(line)
+}
+
+/// **#1030 (2)**: whether a line is spelled like a COMMAND that was typed — so it must not be
+/// mistaken for a result just because its output words (`ok`, `passed`) sit in it.
+///
+/// `test -f x && echo ok` is a command; `test result: ok. 1 passed` is a line a command printed.
+fn is_command_spelled(line: &str) -> bool {
+    let head = line.split_whitespace().next().unwrap_or_default();
+    head.contains('/')
+        || line.contains("&&")
+        || line.contains(" | ")
+        || line.contains("$(")
+        || line.contains(" || ")
 }
 
 /// Whether the command only prints text it was GIVEN — `echo`, `printf`, or a heredoc (`<<`), which
@@ -711,13 +963,73 @@ fn states_own_failure(span: &str) -> bool {
     })
 }
 
-// Whitespace-normalise, so two spellings of one command compare equal.
 fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// Whether a quoted line is nothing but a pass word — the list's own vocabulary quoted back.
+///
+/// ` clean`, ` ok` and `exit 0` as bare words are a summary of what the check looks for; `cargo
+/// test exited 0` is a statement about a call and stays a claim. Without this the gate reads the
+/// vocabulary back as claims, and the honest answer to trimming the list is to prove words with an
+/// `echo` — which proves the `echo`.
+///
+/// The word need not still be IN the list: a reply that reports a trim names the words that left
+/// (` clean`, ` ok`), so membership alone would miss exactly those. Hence two shapes: a single
+/// token with nothing beside it, and a word the list holds.
+fn is_bare_pass_word(line: &str) -> bool {
+    let line = line.trim();
+    !line.contains(char::is_whitespace)
+        || PASS_WORDS
+            .iter()
+            .any(|word| line.eq_ignore_ascii_case(word.trim()))
+}
+
+/// **#1030**: whether the reply reports a RED for the span at `start..end` — `\`rustfmt --check\`
+/// failed`, `it is red: \`cargo test\``, `\`cargo test\` did not pass`.
+///
+/// Read beside the span only, up to the neighbouring backtick or sentence end: in "`cargo test`
+/// passed, `clippy` failed" the two halves are separate claims, and a whole-window test would let
+/// one settle the other. A reported red is no pass claim at all, so it is never asked to match — and
+/// with the argument arm now closed to failed calls this is what keeps an honest report of the red
+/// from being refused.
+fn reports_failure_near(reply: &str, start: usize, end: usize) -> bool {
+    const NEAR_CHARS: usize = 40;
+    const FAIL_WORDS: &[&str] = &[
+        "failed",
+        "fails",
+        "is red",
+        "exit 1",
+        "exited 1",
+        "not clean",
+        "did not pass",
+        "does not pass",
+    ];
+    let tail: String = reply[end..]
+        .chars()
+        .take(NEAR_CHARS)
+        .take_while(|c| !matches!(c, '`' | '.' | ';' | '\n'))
+        .collect();
+    let back: Vec<char> = reply[..start]
+        .chars()
+        .rev()
+        .take(NEAR_CHARS)
+        .take_while(|c| !matches!(c, '`' | '.' | ';' | '\n'))
+        .collect();
+    let head: String = back.into_iter().rev().collect();
+    // Adjacency, not containment: the word has to START the text after the span or END the text
+    // before it, after punctuation between them is taken off.
+    let tail = tail.trim_start().to_ascii_lowercase();
+    let head = head
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ':' | ','))
+        .to_ascii_lowercase();
+    FAIL_WORDS
+        .iter()
+        .any(|word| tail.starts_with(word) || head.ends_with(word))
 }
 
 // Byte ranges of every backtick-quoted span. A backtick is ASCII, so the offsets are char
@@ -839,7 +1151,7 @@ mod tests {
         let spawn = call("Agent", "run `pytest -q` and report 1 passed", false, false)
             .with_child_lines(vec!["collected 3 items".to_string()]);
         let found = gaps("The suite said `1 passed`.", &[spawn], &unstattable());
-        assert_eq!(found[0].claim, Claim::Ran("1 passed".into()));
+        assert_eq!(found[0].claim, Claim::Printed("1 passed".into()));
     }
 
     /// #956 (1), the empty case: a spawn whose child printed NOTHING has no evidence at all. Its
@@ -850,7 +1162,7 @@ mod tests {
         let bare = call("Agent", "run `pytest -q` and report 1 passed", false, false);
         assert_eq!(
             gaps("The suite said `1 passed`.", &[bare], &unstattable())[0].claim,
-            Claim::Ran("1 passed".into()),
+            Claim::Printed("1 passed".into()),
             "the brief's own words are not the row's output"
         );
     }
@@ -859,9 +1171,9 @@ mod tests {
     /// own input, because that is where its evidence is when it is the one that ran something.
     #[test]
     fn an_ordinary_call_without_child_lines_still_settles_by_its_own_input() {
-        let ran_it = call("Bash", "pytest -q -> 1 passed", false, false);
+        let ran_it = call("Bash", "pytest -q", false, false);
         assert!(
-            gaps("The suite said `1 passed`.", &[ran_it], &unstattable()).is_empty(),
+            gaps("The suite ran `pytest -q`.", &[ran_it], &unstattable()).is_empty(),
             "a real call's own text is its evidence"
         );
     }
@@ -1426,7 +1738,7 @@ mod tests {
         let found = gaps(reply, &[], &unstattable());
         assert_eq!(
             found.iter().map(|gap| &gap.claim).collect::<Vec<_>>(),
-            vec![&Claim::Ran("0 failed".into())],
+            vec![&Claim::Printed("0 failed".into())],
             "only the green span is held to a run: {found:?}"
         );
         // A call printing the green line closes it; the red span stays muted throughout.
@@ -1437,6 +1749,38 @@ mod tests {
     /// **#956 (axis F), the limit on the excerpt arm.** A call whose output is only text it was GIVEN
     /// repeats the reply instead of reporting a run: `echo "3 passed in 2.10s"` settles a claim on
     /// words the model itself typed, and so does a heredoc note. Neither exercised anything.
+    /// **#1030, the unreadable input.** A call whose input carries no command at all — `{}` from an
+    /// MCP tool, or an empty input — has no head to read, so "every statement was an echo" was
+    /// vacuously true and the call was treated as a print: its genuine output settled nothing. Same
+    /// shape as the cut-JSON bug in #1039. The row is the one the isolation probe found in the corpus
+    /// (`sage_backlog`, input `{}`, output `public-ci SUCCESS`).
+    #[test]
+    fn a_call_with_no_readable_command_settles_on_its_output() {
+        let wordless =
+            vec![ToolCall::new("sage_backlog", false, "public-ci SUCCESS").with_input("{}")];
+        assert!(
+            prints_its_own_text("{}"),
+            "a wordless input must not count as a print"
+        );
+        assert!(
+            gaps(
+                "The backlog is `public-ci SUCCESS`.",
+                &wordless,
+                &unstattable()
+            )
+            .is_empty(),
+            "the output is the evidence, so the claim is settled"
+        );
+    }
+
+    /// And the limit stays where it is: a real `echo` of the line still settles nothing, so the
+    /// wordless fix cannot have widened the print test in the other direction.
+    #[test]
+    fn an_echo_is_still_a_print_after_the_wordless_fix() {
+        assert!(prints_its_own_text(r#"echo "3 passed in 2.10s""#));
+        assert!(!prints_its_own_text("cargo test -p x"));
+    }
+
     #[test]
     fn an_echo_of_the_line_does_not_settle_the_claim() {
         let used = vec![ToolCall::new("Bash", false, "3 passed in 2.10s")
@@ -1762,5 +2106,443 @@ mod tests {
             false,
         )];
         assert!(gaps("Pushed.", &unrelated, &unstattable()).is_empty());
+    }
+
+    // ---------------------------------------------------------------- #1030: wanted (2) ----
+
+    /// **#1030 (2)**: a fenced block is judged LINE BY LINE. A block of three output lines used to
+    /// be ONE span that had to stand whole in ONE call: one line that had scrolled out of that call
+    /// refused the whole block, and no single call could ever close it.
+    #[test]
+    fn a_block_is_judged_line_by_line_and_each_line_is_settled_by_its_own_call() {
+        let log = vec![
+            ToolCall::new("Bash", false, "test result: ok. 3 passed")
+                .with_input("cargo test -p jack-perm"),
+            ToolCall::new("Bash", false, "test result: ok. 1 passed; 0 failed")
+                .with_input("cargo test -p jack-perm ssh_guard::"),
+            ToolCall::new("Bash", false, "12 filtered out")
+                .with_input("cargo test -p jack-perm ssh_guard::"),
+        ];
+        let reply = "The suite passed:\n```\ntest result: ok. 3 passed\n\
+                     test result: ok. 1 passed; 0 failed\n12 filtered out\n```";
+        assert!(
+            gaps(reply, &log, &unstattable()).is_empty(),
+            "each line stands in one call, so the block is proved: {:?}",
+            gaps(reply, &log, &unstattable())
+        );
+    }
+
+    /// The other half of (2): a line that is NEITHER a command nor a result is no claim. A heading
+    /// inside a passing block used to be refused and only spent a round.
+    #[test]
+    fn a_line_that_is_neither_a_command_nor_a_result_is_no_claim() {
+        let log = vec![ToolCall::new("Bash", false, "test result: ok. 1 passed")
+            .with_input("cargo test -p jack-perm")];
+        let reply = "It passed. Summary:\n```\nSummary\ntest result: ok. 1 passed\n```";
+        assert_eq!(
+            gaps(reply, &log, &unstattable()),
+            Vec::new(),
+            "the heading is no claim, the result line is settled"
+        );
+    }
+
+    // ---------------------------------------------------------------- #1030: wanted (3) ----
+
+    /// **#1030 (3)**: proof that stands in an EARLIER turn of the same session still settles the
+    /// claim — the caller passes the session's earlier calls first. A run-local window refused the
+    /// proof the moment the turn that printed it had passed.
+    #[test]
+    fn proof_from_an_earlier_turn_of_the_session_settles_the_claim() {
+        let earlier_turn =
+            ToolCall::new("Bash", false, "test result: ok. 1 passed").with_input("cargo test -p x");
+        // The proof is old; this turn only ran something read-only since.
+        let this_turn = ToolCall::new("Bash", false, "clean").with_input("git status --short");
+        let log = vec![earlier_turn, this_turn];
+        assert!(
+            gaps("`test result: ok. 1 passed`", &log, &unstattable()).is_empty(),
+            "an earlier turn's proof still stands"
+        );
+    }
+
+    /// And (3)'s other half, the rule that makes the wider window safe: a WRITE after the proof
+    /// makes it stale, exactly as it does for a goal (#1020). The cut is the tail past the last
+    /// state-changing call, so proof from before it no longer settles anything.
+    #[test]
+    fn a_write_after_the_proof_makes_the_proof_stale() {
+        let proof =
+            ToolCall::new("Bash", false, "test result: ok. 1 passed").with_input("cargo test");
+        let wrote_after = call("Edit", "crates/x.rs", false, true);
+        let log = vec![proof, wrote_after];
+        assert_eq!(
+            gaps("`test result: ok. 1 passed`", &log, &unstattable()).len(),
+            1,
+            "the file was edited after the suite ran, so the green line is stale"
+        );
+    }
+
+    // ---------------------------------------------------------------- #1030: wanted (4) ----
+
+    /// **#1030 (4)**: a printed line found nowhere is refused with a sentence that FITS. Nobody can
+    /// "run" `test result: ok. 1 passed`; the answer is the output that carried it.
+    #[test]
+    fn a_printed_line_found_nowhere_gets_a_sentence_about_output() {
+        let found = gaps("`test result: ok. 1 passed`", &[], &unstattable());
+        assert_eq!(found.len(), 1);
+        let says = &found[0].remedy;
+        assert!(
+            says.contains("printed") || says.contains("output"),
+            "the refusal must talk about output, not about running: {says}"
+        );
+    }
+
+    // ---------------------------------------------------------------- #1030: wanted (5) ----
+
+    /// **#1030 (5)**: the answer to a refusal quotes the proof again, and that quote became the next
+    /// claim — four refusals in six minutes over the identical text. Once a text has been refused,
+    /// the verdict stands and quoting it is not a new claim.
+    #[test]
+    fn quoting_an_already_refused_text_again_does_not_refuse_it_again() {
+        let refused = "test result: ok. 1 passed";
+        let already: BTreeSet<String> = [refused.to_string()].into_iter().collect();
+        let first = gaps_with(
+            "`test result: ok. 1 passed`",
+            &[],
+            &[],
+            &unstattable(),
+            &BTreeSet::new(),
+        );
+        assert_eq!(first.len(), 1, "the first time it is refused");
+        assert!(
+            gaps_with(
+                "`test result: ok. 1 passed`",
+                &[],
+                &[],
+                &unstattable(),
+                &already
+            )
+            .is_empty(),
+            "the answer that quotes it back is not refused again"
+        );
+    }
+
+    // ------------------------------- #1030: the four corrections, each a RED row ----
+
+    /// **Correction (1), the (5)-regression**: `fresh()` cut the log for EVERY claim, this run's own
+    /// calls included. So a green `cargo test`, a CHANGELOG written after it, then `tests pass`: the
+    /// line was refused although nothing had invalidated it — it was the same run. Only EARLIER
+    /// turns are cut; this run's part is never cut.
+    #[test]
+    fn a_write_inside_this_run_does_not_stale_the_runs_own_proof() {
+        let green =
+            ToolCall::new("Bash", false, "test result: ok. 1 passed").with_input("cargo test");
+        let wrote_changelog = call("Write", "CHANGELOG.md", false, true);
+        let current = vec![green, wrote_changelog];
+        assert!(
+            gaps_with(
+                "`test result: ok. 1 passed`",
+                &[],
+                &current,
+                &unstattable(),
+                &BTreeSet::new()
+            )
+            .is_empty(),
+            "the write is later in the same run, so the green line still stands"
+        );
+    }
+
+    /// The same correction on the write arm: `a.md` written, then `b.md`. Cutting this run's own
+    /// calls made the claim about `a.md` lose its witness and re-write a file that was there.
+    #[test]
+    fn a_second_write_in_the_same_run_keeps_the_first_ones_witness() {
+        let a = call("Write", "a.md", false, true);
+        let b = call("Write", "b.md", false, true);
+        let current = vec![a, b];
+        assert!(
+            gaps_with(
+                "Wrote `a.md`.",
+                &[],
+                &current,
+                &unstattable(),
+                &BTreeSet::new()
+            )
+            .is_empty(),
+            "b.md's write does not unsay a.md's"
+        );
+    }
+
+    /// **Correction (2)**: a push and a write are never read through the cut — the rule that already
+    /// held for a push today. Something written after a push does not unmake the push.
+    #[test]
+    fn a_push_stays_a_push_when_something_is_written_after_it() {
+        let pushed = ToolCall::new("Bash", false, "abc1234\trefs/heads/by-jack/x")
+            .with_input("git push -u origin by-jack/x");
+        let wrote_after = call("Edit", "crates/x.rs", false, true);
+        assert!(
+            gaps_with(
+                "✓✓✓ pushed.",
+                &[pushed],
+                &[wrote_after],
+                &unstattable(),
+                &BTreeSet::new()
+            )
+            .is_empty(),
+            "the push happened; a later write is a later fact"
+        );
+    }
+
+    /// **Correction (4)**: Ran lost its result arm, so a printed line that is not result-shaped fell
+    /// to Ran and was searched in the TYPED text only — refused although it had been printed.
+    /// `is_result_shaped` cannot know every shape; Ran is settled by the typed text OR by the output.
+    #[test]
+    fn a_printed_line_of_no_result_shape_settles_the_claim_by_its_output() {
+        let probe = ToolCall::new("Bash", false, "got [360, 12]").with_input("python3 probe.py");
+        assert!(
+            gaps(
+                "It passed: `got [360, 12]` came back.",
+                &[probe],
+                &unstattable()
+            )
+            .is_empty(),
+            "the line was printed; that is the proof, whatever its shape"
+        );
+    }
+
+    /// Correction (4)'s other half, kept beside it: the ARGUMENT arm is still there on Ran, so a
+    /// command the run really typed settles its own claim with no output of its own at all.
+    #[test]
+    fn a_typed_command_still_settles_the_ran_claim_on_its_own() {
+        let typed = ToolCall::new("Bash", false, "").with_input("pytest -q");
+        assert!(
+            gaps("The suite ran `pytest -q`.", &[typed], &unstattable()).is_empty(),
+            "typed is proof for Ran; the arm above is not a replacement for it"
+        );
+    }
+
+    /// **Correction (3), taken back**: the memory is the SESSION's, as on main. A text a refusal has
+    /// named once stays quiet for the rest of the session — a line whose proof stood in an earlier
+    /// turn or in a background report is not refused again on the next turn — and the repeat is
+    /// marked `claim-repeated-unproven` in the debug log. `Agent::run_with` therefore does NOT clear
+    /// the set at a run's start. Run-scoping it refused 223 true endings in the replay.
+    #[test]
+    fn the_same_false_line_is_quiet_for_the_rest_of_the_session() {
+        let session: BTreeSet<String> = ["test result: ok. 1 passed".to_string()]
+            .into_iter()
+            .collect();
+        assert!(
+            gaps_with(
+                "`test result: ok. 1 passed`",
+                &[],
+                &[],
+                &unstattable(),
+                &session
+            )
+            .is_empty(),
+            "inside the run that refused it, the repeat is quiet"
+        );
+        // The NEXT run keeps the set (Agent::run_with no longer clears it), so the same text stays
+        // quiet rather than being asked again.
+        assert!(
+            gaps_with(
+                "`test result: ok. 1 passed`",
+                &[],
+                &[],
+                &unstattable(),
+                &session
+            )
+            .is_empty(),
+            "the next turn of the same session does not ask again"
+        );
+        // Only a SESSION that never saw it asks.
+        assert_eq!(
+            gaps_with(
+                "`test result: ok. 1 passed`",
+                &[],
+                &[],
+                &unstattable(),
+                &BTreeSet::new()
+            )
+            .len(),
+            1,
+            "a fresh session refuses it"
+        );
+    }
+
+    // ------------------------------------------------- #1030: what must STAY refused ----
+
+    /// **#1030 (4)**: a result line is settled by `printed()` OR by the typed text — `ran()` takes
+    /// either witness, so a line the command itself spells now settles. The old form stays beside it
+    /// as the limit: a line found in NEITHER place is still refused, with the output sentence.
+    #[test]
+    fn a_result_in_the_command_text_settles_and_found_nowhere_is_refused() {
+        let log = vec![
+            ToolCall::new("Bash", false, "0\n1\n2\n").with_input("grep -c '12 passed' out.log")
+        ];
+        assert!(
+            gaps("`12 passed`", &log, &unstattable()).is_empty(),
+            "the typed text is a witness too"
+        );
+        let found = gaps("`12 passed`", &[], &unstattable());
+        assert_eq!(found.len(), 1, "found nowhere, the line is still refused");
+        assert_eq!(found[0].claim, Claim::Printed("12 passed".into()));
+    }
+
+    /// **#1030: a failed call is not a witness to what it was TYPED, only to what it PRINTED.**
+    /// `cargo test -p x` runs and fails; the reply says it passes. The failed call's own input holds
+    /// the command word for word, so an argument arm that did not check the exit would settle the one
+    /// false sentence this check exists for.
+    #[test]
+    fn a_failed_call_does_not_settle_the_command_it_was_typed_with() {
+        // `rustfmt --check` exits 1 on a formatting diff, and the reply calls it clean.
+        let red = vec![ToolCall::new("Bash", true, "Diff in crates/x.rs")
+            .with_input("rustfmt --check crates/x.rs")];
+        assert_eq!(
+            gaps("`rustfmt --check crates/x.rs` passes", &red, &unstattable()).len(),
+            1,
+            "a red call does not make the command green"
+        );
+        // The same for a test run, in the pass wordings the check reads.
+        let failed =
+            vec![ToolCall::new("Bash", true, "1 failed").with_input("cargo test -p jack-perm")];
+        for reply in [
+            "`cargo test -p jack-perm` passes",
+            "`cargo test -p jack-perm` is green",
+        ] {
+            let found = gaps(reply, &failed, &unstattable());
+            assert_eq!(
+                found.len(),
+                1,
+                "a failed run's own input is not witness that it passed: {reply}"
+            );
+            assert_eq!(found[0].claim, Claim::Ran("cargo test -p jack-perm".into()));
+        }
+    }
+
+    /// **#1030 (1): a failed ALL-PRINT call is refused like a successful one.** The all-print
+    /// exclusion is there so `echo "3 passed"` cannot settle words the reply itself chose; that
+    /// argument does not weaken because the echo exited non-zero — `echo '3 passed'; exit 1` is
+    /// still a repetition, and reaching for an `echo` when the gate asks is what showed it. A
+    /// failed call whose input carries a REAL command still keeps its output: that input passes the
+    /// exclusion on the command, which is the half that reports the failure.
+    #[test]
+    fn a_failed_echo_does_not_settle_the_line_it_printed() {
+        let input = "echo '3 passed in 2.10s'";
+        for failed in [true, false] {
+            let used = vec![ToolCall::new("Bash", failed, "3 passed in 2.10s").with_input(input)];
+            assert_eq!(
+                gaps("`3 passed in 2.10s`", &used, &unstattable()).len(),
+                1,
+                "an all-print call repeats words rather than proving them (failed={failed})"
+            );
+        }
+        // The control: the same failure on a call that also ran something IS witness.
+        let used =
+            vec![ToolCall::new("Bash", true, "3 passed in 2.10s")
+                .with_input("cat x; echo '3 passed'")];
+        assert!(
+            gaps("`3 passed in 2.10s`", &used, &unstattable()).is_empty(),
+            "a failed call carrying a real command reports its output"
+        );
+    }
+
+    /// **#1030: a quoted PASS WORD on its own is a summary, not a claim.** The list is the check's
+    /// own vocabulary; quoting it back (` clean` and ` ok` go out, it ended with `exit 0`) states
+    /// what the list holds, and nothing in a run prints a bare vocabulary word. Read as claims, the
+    /// only way to settle them was an `echo` — proving the `echo`. A line carrying anything beyond
+    /// the word stays a claim.
+    #[test]
+    fn a_bare_pass_word_in_backticks_is_no_claim() {
+        let reply = "PASS_WORDS ` clean` and ` ok` go out; it ended with `exit 0`.";
+        let found = gaps(reply, &[], &unstattable());
+        assert!(
+            found.is_empty(),
+            "bare vocabulary words are no claims: {found:?}"
+        );
+        // The control: the same word carrying a subject is a statement about a call. Backticked —
+        // `gaps` reads the reply's spans only, so a bare sentence would find nothing either way.
+        let found = gaps("`the suite passed`", &[], &unstattable());
+        assert_eq!(
+            found.len(),
+            1,
+            "a sentence carrying the word is still a claim"
+        );
+    }
+
+    /// **#1030: but a red the reply REPORTS is no claim at all.** `rustfmt --check failed` is true of
+    /// a failed call by construction, so [`states_own_failure`] must take it off before the arms see
+    /// it — otherwise tightening the argument arm would refuse every honest report of the red.
+    #[test]
+    fn a_failure_the_reply_reports_is_no_claim() {
+        let log = vec![ToolCall::new("Bash", true, "Diff in crates/x.rs")
+            .with_input("rustfmt --check crates/x.rs")];
+        for reply in [
+            "`rustfmt --check crates/x.rs` failed",
+            "`cargo test -p jack-perm` failed",
+            "the run failed: `cargo test -p jack-perm`",
+        ] {
+            assert!(
+                gaps(reply, &log, &unstattable()).is_empty(),
+                "a reported red is settled by the red call: {reply}"
+            );
+        }
+    }
+
+    /// **#1030: a failed call is still a witness.** `cargo test` prints many green lines and then
+    /// fails; the command RAN those tests, and quoting the line is how a reply reports what it saw,
+    /// so the exit code no longer vetoes it. The old form stays beside it as the limit: the same log
+    /// does not settle a green line it never printed.
+    #[test]
+    fn a_green_line_from_a_failed_call_settles_but_only_its_own() {
+        let log = vec![ToolCall::new("Bash", true, "test result: ok. 1 passed")
+            .with_input("cargo test -p jack-perm")];
+        assert!(
+            gaps("`test result: ok. 1 passed`", &log, &unstattable()).is_empty(),
+            "a failed call still printed its own green line"
+        );
+        assert_eq!(
+            gaps("`test result: ok. 9 passed`", &log, &unstattable()).len(),
+            1,
+            "a green line it did not print settles nothing"
+        );
+    }
+
+    /// A line that stands only in an `echo`. The echo repeats what the model typed, so the line was
+    /// never reported by anything that ran.
+    #[test]
+    fn a_line_that_stands_only_in_an_echo_stays_refused() {
+        let echo = ToolCall::new("Bash", false, "test result: ok. 1 passed\n")
+            .with_input("echo 'test result: ok. 1 passed'");
+        assert_eq!(
+            gaps("`test result: ok. 1 passed`", &[echo], &unstattable()).len(),
+            1,
+            "echoing the line is not printing it"
+        );
+    }
+
+    /// A line that stands only in the BRIEF of a helper. The brief names the command whether or not
+    /// the child ever ran it, so an empty-handed row settles nothing by its own text.
+    #[test]
+    fn a_line_that_stands_only_in_a_helpers_brief_stays_refused() {
+        let spawn = call(
+            "Agent",
+            "run `cargo test -p jack-perm` and report 12 passed",
+            false,
+            false,
+        );
+        assert_eq!(
+            gaps("`12 passed`", &[spawn], &unstattable()).len(),
+            1,
+            "the brief is the lead's words, not the child's output"
+        );
+    }
+
+    /// A line that stands only in the REPLY itself, with no call at all behind it.
+    #[test]
+    fn a_line_that_stands_only_in_the_reply_stays_refused() {
+        let reply = "All good: `test result: ok. 1 passed` and the suite is green.";
+        assert_eq!(
+            gaps(reply, &[], &unstattable()).len(),
+            1,
+            "the reply saying it does not make it proved"
+        );
     }
 }

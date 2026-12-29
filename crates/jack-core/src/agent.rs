@@ -5553,6 +5553,24 @@ pub struct Agent {
     /// gaps every round it looks, so a second refusal would buy the identical verdict; the latch is
     /// what makes it one correction round rather than a loop.
     claims_refused: Mutex<bool>,
+    /// **#1030 (3)**: the SESSION's calls, every turn, oldest first — earlier turns and this run in
+    /// one store, split at [`Self::claims_run_base`]. `used` is per run, so proof that stands in an
+    /// earlier turn was invisible and its claim refused. Holding this run's calls HERE too (and not
+    /// reading `used` again at the gate) keeps the two apart without counting a call twice.
+    /// Bounded by [`crate::claims::SESSION_BYTES_KEPT`].
+    claims_log: Mutex<Vec<crate::verify::ToolCall>>,
+    /// **#1030 (correction 1)**: how many entries of [`Self::claims_log`] belong to EARLIER turns of
+    /// the session. Set at each run's start, and so also where this run's own calls begin. Only the
+    /// earlier part is cut at the last state-changing call; this run's part is never cut.
+    claims_run_base: Mutex<usize>,
+    /// **#1030 (5)**: the claim texts a refusal has already named. The answer to a refusal quotes
+    /// the proof again, and the quote became the next claim; once a text has been refused, the
+    /// verdict on it stands and it is not asked again. **Session-wide**, as on main: it is never
+    /// cleared, so a line refused on one turn is not refused again on the next — the repeat is
+    /// marked `claim-repeated-unproven` in the debug log instead. (Correction 3 was taken back: run
+    /// scoping refused 104 true endings the session-wide set lets through.)
+    claims_already: Mutex<std::collections::BTreeSet<String>>,
+
     /// #820: when this run started, so a write claim can be judged against the file's own mtime —
     /// a file that predates the run was not written by it. `None` until a run begins, and read as
     /// "cannot say" (the call-log fallback) when it stays `None`.
@@ -6131,6 +6149,9 @@ impl Agent {
             last_done_or_continue: Arc::new(Mutex::new(None)),
             deliverables: None,
             claims_refused: Mutex::new(false),
+            claims_log: Mutex::new(Vec::new()),
+            claims_run_base: Mutex::new(0),
+            claims_already: Mutex::new(std::collections::BTreeSet::new()),
             claims_run_start: Mutex::new(None),
             claims_cwd: Mutex::new(None),
             workspace_root: None,
@@ -7855,6 +7876,21 @@ impl Agent {
         *self.claims_run_start.lock_ok() = Some(std::time::SystemTime::now());
         *self.claims_cwd.lock_ok() = std::env::current_dir().ok();
         *self.claims_refused.lock_ok() = false;
+        // #1030 (corrections 1 and 3): every run begins here, so this is the one place the run's
+        // boundary is taken and its per-run memory cleared.
+        //
+        // The boundary splits the session log into EARLIER turns (everything below the base) and
+        // THIS run (from the base on). Only the earlier part is ever cut at a state-changing call:
+        // a proof from before a later write is stale, but a write INSIDE this run leaves the run's
+        // own calls intact — `cargo test` green, a CHANGELOG written, `tests pass` is one run.
+        //
+        // The already-refused texts are NOT cleared here (correction 3, taken back): a text a
+        // refusal has named once holds for the whole SESSION, as on main. A refused ending whose
+        // proof stood in an earlier turn or a background report stays quiet on every later turn
+        // rather than being refused again, and the repeat is marked `claim-repeated-unproven` in
+        // the debug log.
+        let base = self.claims_log.lock_ok().len();
+        *self.claims_run_base.lock_ok() = base;
         // #1019: the "too large to picture" memory is per RUN, not per session — a tree that was
         // over the bound last turn may have been pruned since.
         self.scanner.clear_over();
@@ -11476,6 +11512,21 @@ impl Agent {
                                 out.outcome.as_ref(),
                             )),
                     );
+                    // #1030 (correction 1): the same call joins the session's ONE log, so the gate
+                    // does not hold this run's calls twice (`used` is not read there any more). It
+                    // lands in this run's part, past `claims_run_base`; the bound drops from the
+                    // front, so the base steps back with the drain.
+                    {
+                        let mut log = self.claims_log.lock_ok();
+                        log.extend(used.last().cloned());
+                        let mut base = self.claims_run_base.lock_ok();
+                        // (correction 1): this RUN's calls are never cut, so the bound may only
+                        // eat into the earlier part. Draining past `claims_run_base` dropped this
+                        // run's own proof and contradicted the rule the split exists for.
+                        // Byte-bounded, not count-bounded (#1030 (3)): most calls are small, so a
+                        // count both over-kept a clean session and under-kept a busy one.
+                        crate::claims::bound_earlier(&mut log, &mut base);
+                    }
                     // #886 ask 2: a shell call is the one thing that grows a scratch tree, so this is
                     // where the size is looked at. `check_session` carries its own throttle (a minute)
                     // and its own silence (small, unreadable, already said at this doubling), so the
@@ -20566,9 +20617,30 @@ impl Agent {
                 started: (*self.claims_run_start.lock_ok())
                     .unwrap_or_else(std::time::SystemTime::now),
             };
-            let gaps = crate::claims::gaps(&self.last_assistant_text(messages), used, &clock);
+            // #1030 (3): the earlier turns of this session first, this run's calls last — the wider
+            // window, so a proof that already stands is not refused. Both parts come from the ONE
+            // log: `used` is already its tail, so extending by `used` again counted every call twice
+            // and made this run's part look cut. `gaps_with` cuts only the EARLIER part, at its last
+            // state-changing call (correction 1).
+            // (#1030 (3)) The log is BORROWED, not cloned: at the byte bound a clone is tens of MB
+            // of full texts at every end of a turn, and `gaps_with` only reads it.
+            let log = self.claims_log.lock_ok();
+            let base = (*self.claims_run_base.lock_ok()).min(log.len());
+            let (earlier, current) = log.split_at(base);
+            let gaps = crate::claims::gaps_with(
+                &self.last_assistant_text(messages),
+                earlier,
+                current,
+                &clock,
+                &self.claims_already.lock_ok(),
+            );
             if !gaps.is_empty() {
                 *self.claims_refused.lock_ok() = true;
+                // #1030 (5): the texts just refused hold for the rest of the session, so the answer
+                // that quotes them back is not refused for quoting them.
+                self.claims_already
+                    .lock_ok()
+                    .extend(gaps.iter().map(|gap| gap.claim.text()));
                 let reason = crate::claims::refusal(&gaps);
                 emit(crate::verify::AXIS_CLAIM_UNSET, "block", None, &reason);
                 return Some(StopDecision {
@@ -27689,6 +27761,80 @@ mod tests {
             cleared.is_none(),
             "an unpushed admission is not a claim, got {:?}",
             cleared.map(|d| d.reason)
+        );
+    }
+
+    /// **#1030 (5), over the REAL loop**: the turn that was refused four times.
+    ///
+    /// The model is refused a line nothing ran, then answers by quoting the refusal back — and the
+    /// quote is the identical text. Before (5) each quote was a fresh claim, so the same line was
+    /// refused again and again: four refusals in six minutes over one sentence, every round spending
+    /// a model call. Once a text has been refused its verdict stands, so the FIRST repeat is quiet
+    /// and the run settles on two calls.
+    ///
+    /// The control is the script itself: the same line has to be re-quoted every turn, or a run that
+    /// simply stopped saying it would pass with the set doing nothing.
+    #[tokio::test]
+    async fn a_claim_quoted_back_after_a_refusal_is_not_refused_again() {
+        // A pass word, and nothing that ran it: the line is refused every turn it is stated.
+        let claim = "The suite is green: `test result: ok. 1 passed`.";
+        let mut stub = StubProvider::new(Quirks::VANILLA);
+        for _ in 0..4 {
+            stub = stub.with_script(end_turn_script(claim));
+        }
+        let provider = SharedStub::new(stub);
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                // Off, so no judge is asked and the log arms are the only ones that speak.
+                verify: crate::verify::VerificationSettings {
+                    gate: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "run the suite".into(),
+                    }],
+                    is_meta: false,
+                    origin: Origin::Legacy,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+
+        // The first reply is refused (one correction round), the second states the same text and is
+        // let through, so the run ends there: two model calls, not the whole script.
+        assert_eq!(
+            provider.requests().len(),
+            2,
+            "the re-quoted text must not be refused a second time"
+        );
+        assert_eq!(run.outcome, TurnOutcome::EndTurn);
+        // The transcript carries the refusals as harness blocks, so the reason is checked there: it
+        // names the line once, and the set (not a rewritten reply) is what stopped the repeat.
+        let harness: Vec<String> = run
+            .messages
+            .iter()
+            .filter_map(|message| match &message.content[0] {
+                ContentBlock::Text { text } if message.is_meta => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            harness
+                .iter()
+                .filter(|text| text.contains("1 passed"))
+                .count(),
+            1,
+            "the line is named by exactly one refusal: {harness:?}"
         );
     }
 

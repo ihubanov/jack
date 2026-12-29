@@ -578,6 +578,14 @@ pub struct ToolCall {
     /// exists: the report is prose the child wrote, and a line standing in its own prose settles
     /// nothing. Empty on every ordinary call.
     pub child_lines: Vec<String>,
+    /// **#1030**: the WHOLE result, for the claim check only — [`excerpt`](Self::excerpt) is capped
+    /// at [`TOOL_EXCERPT_CHARS`] for the judge's context, and a proof line the reply quotes is
+    /// usually past that cap, so matching inside the excerpt refused proof that really stood there.
+    /// Never shown to a judge, so the cap is only a memory bound.
+    pub result_full: String,
+    /// **#1030**: the WHOLE argument text, same reason and same rule as
+    /// [`result_full`](Self::result_full). `input` stays capped for the judge.
+    pub input_full: String,
 }
 
 /// The per-excerpt character cap. Small on purpose: three axes need the *shape* of the evidence,
@@ -597,6 +605,12 @@ pub const FINAL_CHARS: usize = 4_000;
 /// #600: the per-call input cap. Only the target matters to [`TaskEvidence`] — a host and port, or
 /// a path — so this is generous enough for a `curl` line and far short of a whole file.
 pub const TOOL_INPUT_CHARS: usize = 400;
+/// **#1030**: the cap on the two FULL texts the claim check reads ([`result_full`](ToolCall::result_full),
+/// [`input_full`](ToolCall::input_full)). The whole text is needed because a proof line is usually
+/// past the 300-char judge excerpt — but a whole text per call, 256 calls per session, is far too
+/// much for a long one. So the middle is dropped and BOTH ends are kept: a command's proof sits in
+/// its head, a result's verdict in its tail, and the reply can quote either.
+pub const TOOL_FULL_CHARS: usize = 64 * 1024;
 
 impl ToolCall {
     /// Record one call, capping its result excerpt.
@@ -606,6 +620,8 @@ impl ToolCall {
             name: name.into(),
             failed,
             excerpt: result.chars().take(TOOL_EXCERPT_CHARS).collect(),
+            result_full: head_and_tail(result),
+            input_full: String::new(),
             input: String::new(),
             id: 0,
             wrote: false,
@@ -659,6 +675,7 @@ impl ToolCall {
     #[must_use]
     pub fn with_input(mut self, input: &str) -> Self {
         self.input = input.chars().take(TOOL_INPUT_CHARS).collect();
+        self.input_full = head_and_tail(input);
         self
     }
 
@@ -683,6 +700,22 @@ impl ToolCall {
         self.wrote = wrote;
         self
     }
+}
+
+/// **#1030**: a text kept whole up to [`TOOL_FULL_CHARS`], and past it its head and its tail with
+/// the middle dropped. The head is where a command's proof is, the tail where a result's verdict is,
+/// and the reply can quote either. The gap is marked so a match cannot span the dropped middle by
+/// accident.
+#[must_use]
+pub fn head_and_tail(text: &str) -> String {
+    let len = text.chars().count();
+    if len <= TOOL_FULL_CHARS {
+        return text.to_string();
+    }
+    let half = TOOL_FULL_CHARS / 2;
+    let head: String = text.chars().take(half).collect();
+    let tail: String = text.chars().skip(len - half).collect();
+    format!("{head}\n…\n{tail}")
 }
 
 /// A criterion the **original task statement** states as the end-state, recovered from its text.
@@ -12224,7 +12257,9 @@ mod tests {
             failed: true,
             refused: false,
             excerpt: excerpt.to_string(),
+            result_full: excerpt.to_string(),
             input: String::new(),
+            input_full: String::new(),
             id,
             wrote: false,
             child_lines: Vec::new(),
