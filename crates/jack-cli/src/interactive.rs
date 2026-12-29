@@ -8192,6 +8192,8 @@ pub async fn run_interactive(
                                 // "stopped N background shell process group(s) on exit" (#396).
                                 // Killing here first left that count at zero, so the line was
                                 // silently skipped and #396's acceptance gate went red.
+                                // (nothing is reported from this Esc: the turn's own result carries
+                                // its STILL RUNNING clause, #1064.)
                                 if matches!(&ev, Some(InputEvent::Interrupt)) {
                                     #[cfg(unix)]
                                     jack_tools::kill_foreground_children();
@@ -9439,7 +9441,7 @@ fn cancel_foreground_tasks(tasks: &jack_core::TaskRegistry) {
     // foreground child was live, so a plain Esc stays exactly what it was.
     if cancelled > 0 {
         #[cfg(unix)]
-        jack_tools::kill_live_children();
+        let _ = jack_tools::kill_live_children();
     }
 }
 
@@ -9484,8 +9486,11 @@ async fn stop_running_agents(
         || !live_monitor_ids.is_empty()
         || !live_waits.is_empty()
         || !live_foreground.is_empty();
+    // #1064: the press number, when there is a press. `still_running` is the one field that can only
+    // be answered by the kill, so the rest is published before it and the press is completed after.
+    let mut press = None;
     if anything_live {
-        jack_graph::workers::stop_pool(jack_core::queued_seq_now());
+        press = Some(jack_graph::workers::stop_pool(jack_core::queued_seq_now()));
     }
     let mut stopped = 0usize;
     // #1044: the facts of this moment, taken BEFORE the first cancel — the only window in which a
@@ -9665,10 +9670,40 @@ async fn stop_running_agents(
         // id differs" print the same empty screen and a red row cannot say which it measured.
         jack_provider::debug::log(&format!("89-note-stopped: id={} src=press", id));
     }
-    #[cfg(unix)]
-    let killed = jack_tools::kill_live_children();
-    #[cfg(not(unix))]
-    let killed = 0usize;
+    // #1064 point 1: what is ALREADY known — every row and every unstarted task this press found —
+    // goes out BEFORE the kill. The request is assembled 30–400 ms after the keystroke, which is
+    // inside the kill's grace and its walks, so a publication only after the kill left the fast
+    // requests carrying nothing (the bare sentence) or the PREVIOUS press's facts. `still_running` is
+    // the one field only the kill can answer, and it is published by `finish_stop_facts` below.
+    // `still_running` is empty here by construction: only the kill below can fill it. So this
+    // publishes the whole known half — every ended row and every unstarted task — and nothing that
+    // the finished press overwrites.
+    jack_graph::workers::set_stop_facts(facts.clone());
+    // #1064 point 3: the kill runs OFF this task. Every `end_command` sleeps its TERM grace and its
+    // bounded look, so awaiting it inline held the reactor that the request is assembled on. As a
+    // blocking-pool task it progresses on its own thread even while a request waits for it below.
+    let kill = tokio::task::spawn_blocking(|| {
+        #[cfg(unix)]
+        {
+            jack_tools::kill_live_children()
+        }
+        #[cfg(not(unix))]
+        {
+            (0usize, Vec::new())
+        }
+    });
+    // #1065: if that task DIED (panicked, aborted) nothing is known — not even how many were
+    // signalled. An empty answer would stand for "nothing was left", which is a claim; leaving the
+    // press UNFINISHED is the honest shape, because the waiting request then hits its bound and
+    // says the ending is still under way.
+    let killed_result = kill.await;
+    let kill_lost = killed_result.is_err();
+    let (killed, left) = killed_result.unwrap_or_else(|_| (0usize, Vec::new()));
+    let still_running: Vec<jack_graph::workers::StillRunning> = left
+        .into_iter()
+        .map(|(pid, command)| jack_graph::workers::StillRunning { command, pid })
+        .collect();
+    facts.still_running = still_running.clone();
     // #942 point (e): the key ENDS the lead's round only when it actually stopped something. With
     // nothing running the honest notice is "no agents are running", and a turn that carries on is
     // right — so the mark is taken HERE and not at the keystroke. A live `run_in_background` command
@@ -9685,10 +9720,19 @@ async fn stop_running_agents(
         && monitors_stopped == 0
         && !anything_live
         && facts.ended.is_empty();
-    // Set HERE and not before the kills: `found_nothing` is part of the same fact set, and it is the
-    // one field only the counters above can answer. Nothing reads the facts between the two points —
-    // `set_stop_facts` is what publishes them.
-    jack_graph::workers::set_stop_facts(facts);
+    // #1064 point 1: the press is COMPLETE — `still_running` is known and the rest was published
+    // before the kill. `finish_stop_facts` republishes the whole set and wakes every request waiting
+    // on this press, which is what makes the sentence carry THIS press's facts.
+    //
+    // #1065: unless the kill task DIED. The facts are still published (what was found before the
+    // kill is true either way), but the press is left UNFINISHED, so a request waiting on it runs
+    // into its bound and speaks the still-ending sentence instead of "nothing is running" over a
+    // machine nobody looked at. The gap heals by itself: the next press bumps the number and its own
+    // completion clears both.
+    match press {
+        Some(press) if !kill_lost => jack_graph::workers::finish_stop_facts(press, facts),
+        _ => jack_graph::workers::set_stop_facts(facts),
+    }
     // #942 review 2, ONE `stop_pool` and it is the one at the top. A second press here used to make
     // the human STOP again, which is no harm, but it also bumped the generation and set `admitted`
     // back to 0 — and it does so AFTER the first cancel, by which time the lead's answer to the key
@@ -9726,11 +9770,36 @@ async fn stop_running_agents(
     if jack_graph::workers::pool_is_stopped() {
         message.push_str("; the operator stopped the helpers, their rows are open");
     }
+    let message = with_still_running(message, &still_running, anything_stopped);
     ui.emit(UiEvent::Notice {
         level: jack_tui::NoticeLevel::Info,
         message,
     })
     .await;
+}
+
+/// #1064 point 2: the operator's line must name what the bounded kill could NOT end.
+///
+/// "no agents are running" is the line's own claim of an empty machine, and a survivor makes it
+/// false in the same way it makes the lead's sentence false. The clause replaces that opening
+/// rather than being appended to it, so the two halves cannot contradict each other.
+fn with_still_running(
+    message: String,
+    still_running: &[jack_graph::workers::StillRunning],
+    stopped_anything: bool,
+) -> String {
+    if still_running.is_empty() {
+        return message;
+    }
+    let names: Vec<String> = still_running
+        .iter()
+        .map(|left| format!("{} (pid {})", left.command, left.pid))
+        .collect();
+    if stopped_anything {
+        format!("{message}; still running: {}", names.join(", "))
+    } else {
+        format!("stopped nothing; still running: {}", names.join(", "))
+    }
 }
 
 /// Whether a live registry entry is a **background shell** rather than a dispatched child (#772).
@@ -12939,6 +13008,41 @@ mod tests {
         assert_eq!(ok.exit, Some(0));
         assert!(ok.is_success());
         assert_eq!(ok.combined(), "ok");
+    }
+
+    /// #1064 point 2: the operator's own line names a survivor instead of claiming an empty machine.
+    ///
+    /// The lead's sentence is not the only place the claim stood: `no agents are running` is printed
+    /// to the screen over a process the bounded kill could not end. The survivor replaces the
+    /// opening rather than being appended to it, so the line cannot say both things.
+    #[test]
+    fn the_stop_line_names_a_survivor_instead_of_claiming_nothing_is_running() {
+        let left = vec![jack_graph::workers::StillRunning {
+            command: "timeout 600 python3 train.py".to_string(),
+            pid: 4343,
+        }];
+        let quiet = with_still_running("no agents are running".to_string(), &left, false);
+        assert!(
+            !quiet.starts_with("no agents are running"),
+            "the empty-machine claim is dropped: {quiet}"
+        );
+        assert!(
+            quiet.contains("still running")
+                && quiet.contains("timeout 600 python3 train.py")
+                && quiet.contains("4343"),
+            "the survivor is named with its command and pid: {quiet}"
+        );
+        // Something else WAS stopped: the survivor is added to that report, not made to replace it.
+        let partly = with_still_running("stopped 2 agent(s)".to_string(), &left, true);
+        assert!(
+            partly.starts_with("stopped 2 agent(s)") && partly.contains("still running"),
+            "a partial stop keeps its own count and adds the survivor: {partly}"
+        );
+        // The control: nothing left, the line is untouched.
+        assert_eq!(
+            with_still_running("no agents are running".to_string(), &[], false),
+            "no agents are running"
+        );
     }
 
     /// #913 item 3: a turn that ends with "I'll report when the watcher lands" must leave the

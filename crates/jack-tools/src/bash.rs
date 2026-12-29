@@ -1995,6 +1995,612 @@ pub fn confinement_from_process() -> bool {
     Confinement::from_process().is_on()
 }
 
+/// #1064: how long a TERM is given before the KILL.
+#[cfg(unix)]
+const END_COMMAND_GRACE: Duration = Duration::from_millis(300);
+
+/// #1064: how long the look after the KILL is given before what is left is reported.
+#[cfg(unix)]
+const END_COMMAND_BOUND: Duration = Duration::from_secs(2);
+
+/// #1064: the longest ONE press can take to say what it left — the TERM grace plus the look's bound.
+///
+/// The groups are ended side by side, not one after the other, so several commands do NOT add up:
+/// this is a bound on the whole press, which is exactly what a request waiting for the press's facts
+/// has to budget. A request that passes it must speak what is known and say Jack is still ending the
+/// rest — never that nothing is running.
+#[cfg(unix)]
+#[must_use]
+pub fn end_command_max() -> Duration {
+    END_COMMAND_GRACE + END_COMMAND_BOUND
+}
+
+/// #1064: Windows has no group to walk and no grace to give.
+#[cfg(not(unix))]
+#[must_use]
+pub fn end_command_max() -> Duration {
+    Duration::ZERO
+}
+
+/// #1064: how often the bounded look polls. 50 ms: a pass over a laptop's process table is a few
+/// milliseconds, and a tighter poll spends the CPU for no earlier answer.
+#[cfg(unix)]
+const END_COMMAND_POLL: Duration = Duration::from_millis(50);
+
+/// #1064: the session a pid belongs to, from `/proc`.
+#[cfg(target_os = "linux")]
+fn session_of(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    let _pgrp = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+/// #1064: the session a pid belongs to, from `getpid`-side `getsid(2)` (no `/proc` on macOS).
+#[cfg(all(unix, not(target_os = "linux")))]
+fn session_of(pid: u32) -> Option<u32> {
+    // SAFETY: `getsid` only reads; `-1` is the error case.
+    let sid = unsafe { libc::getsid(pid as libc::pid_t) };
+    (sid != -1).then_some(sid as u32)
+}
+
+/// #1064: every pid in the session `sid`, zombies excluded — a killed, unreaped member has already
+/// closed its descriptors and is gone for this purpose.
+///
+/// The stat line is read ONCE per pid: the state and the session come from the same bytes, and a
+/// second read per pid doubles the cost of a pass over a laptop's whole process table.
+#[cfg(target_os = "linux")]
+fn session_members(sid: u32) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = rest.split_whitespace();
+        let Some(state) = fields.next() else { continue };
+        if matches!(state, "Z" | "X") {
+            continue;
+        }
+        let _ppid = fields.next();
+        let _pgrp = fields.next();
+        if fields.next().and_then(|field| field.parse::<u32>().ok()) == Some(sid) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// #1064: the same list through `ps`, for the platforms without `/proc`.
+///
+/// `ps -o sess=` is NOT usable for it: on macOS it prints 0 for every process (measured on 15.5), so
+/// a list read that way is EMPTY — `owns_its_session` then said "yes" while no member was ever
+/// signalled, and the whole stop became a no-op on a Mac. `getsid(2)` does answer there, so only
+/// the pid list and the state come from `ps` and the session is asked per pid.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn session_members(sid: u32) -> Vec<u32> {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=,stat="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid: u32 = fields.next()?.parse().ok()?;
+            let state = fields.next().unwrap_or("");
+            (!state.starts_with('Z') && session_of(pid) == Some(sid)).then_some(pid)
+        })
+        .collect()
+}
+
+/// #1064: a pid's command line, flattened, for naming a survivor in the report.
+fn command_of(pid: u32) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let text = String::from_utf8_lossy(&raw).replace('\0', " ");
+        let text = text.trim();
+        if !text.is_empty() {
+            return text.chars().take(200).collect();
+        }
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output();
+    out.ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|text| !text.is_empty())
+        .map(|text| text.chars().take(200).collect())
+        .unwrap_or_else(|| format!("pid {pid}"))
+}
+
+/// #1064: the start time of a process, as the OS reports it, or `None` if it is gone.
+///
+/// Remembered at the SPAWN (see [`track_group`]) and compared before a session is walked under a
+/// pid: a recycled pid would otherwise hand `owns_its_session` a stranger's session, and the walk
+/// would signal whatever has since taken the number. Only the leader's own identity answers for the
+/// session being the command's.
+#[cfg(target_os = "linux")]
+fn start_stamp(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (comm) state ppid pgrp session … starttime(22) …` — counted from the LAST `)` because
+    // `comm` may itself hold spaces and brackets: starttime is field 22, i.e. index 19 from there.
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// #1064: the same on macOS, where the start time is the `lstart` text.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn start_stamp(pid: u32) -> Option<u64> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    // Folded to a number so the table stays one type; the text itself is not compared, the value a
+    // ps prints for the same process is stable, which is the only property needed.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Some(hash)
+}
+
+#[cfg(not(unix))]
+fn start_stamp(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// #1064: the start stamps of the leaders still alive, keyed by their pid — which is their group.
+#[cfg(unix)]
+fn leader_stamps() -> &'static Mutex<std::collections::HashMap<u32, u64>> {
+    static STAMPS: OnceLock<Mutex<std::collections::HashMap<u32, u64>>> = OnceLock::new();
+    STAMPS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// #1064: remember a leader's start stamp, taken at the spawn. Best-effort: a process already gone
+/// leaves no stamp, and the session is then simply not walked under it.
+#[cfg(unix)]
+fn remember_stamp(pid: u32) {
+    let Some(stamp) = start_stamp(pid) else {
+        return;
+    };
+    leader_stamps()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pid, stamp);
+}
+
+/// #1064: overwrite a leader's stamp, so a test can stand a foreign process in for a reused pid.
+#[cfg(all(unix, test))]
+pub fn plant_stamp(pid: u32, stamp: u64) {
+    leader_stamps()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(pid, stamp);
+}
+
+/// #1064: whether the leader still standing under `pid` is the one this process started.
+///
+/// A stamp that was never taken (an older spawn, a process already gone when it was asked for) is
+/// not a mismatch — it must behave exactly as before. A stamp that DIFFERS is: the number has been
+/// recycled, so nothing here may be trusted about the session.
+#[cfg(unix)]
+fn stamp_matches(pid: u32) -> bool {
+    let recorded = leader_stamps()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&pid)
+        .copied();
+    let Some(recorded) = recorded else {
+        return true;
+    };
+    match start_stamp(pid) {
+        // A DIFFERENT stamp is a recycled number: nothing here may be trusted about the session.
+        Some(current) => current == recorded,
+        // The process is gone. Its session outlives it and the walk is exactly what the drain paths
+        // need there, so a vanished leader is not a mismatch — it is the ordinary end.
+        None => true,
+    }
+}
+
+/// #1064: may `leader`'s SESSION be signalled, or is it Jack's own?
+///
+/// A shell spawned through [`apply_own_session`] is a session leader: its sid IS its pid, and it
+/// differs from Jack's. Only then is "the command" the same thing as "the session".
+///
+/// The check is not cosmetic. A child started with `process_group(0)` ALONE sits in Jack's own
+/// session, so signalling "its session" would end Jack, the operator's terminal and every helper.
+/// The session id is re-read here, right before the signals, because a recycled pid can carry
+/// either shape.
+#[cfg(unix)]
+fn owns_its_session(leader: u32) -> bool {
+    let mine = session_of(std::process::id()).unwrap_or(0);
+    if leader == mine {
+        return false;
+    }
+    // #1064 security: the number must still be OUR leader. A recycled pid answers for a stranger's
+    // session, and walking it would signal whatever has since taken the number. A mismatch falls
+    // back to the group alone, which is exactly as harmless as before this branch.
+    if !stamp_matches(leader) {
+        return false;
+    }
+    match session_of(leader) {
+        Some(sid) => sid == leader && sid != mine,
+        // The leader is already reaped, but its SESSION outlives it: the session table only
+        // answers for `leader` if that was the session id, so a member proves it. This is the
+        // drain paths (the child has been waited for) and the pipe holder (it exited).
+        None => !session_members(leader).is_empty(),
+    }
+}
+
+/// #1064: end the WHOLE command a shell started — every process of its session, not only its group.
+///
+/// GNU `timeout` calls `setpgid(0, 0)` unless `--foreground`, so it and everything under it are in a
+/// process group of their own INSIDE the command's session. The kill used to address the group it
+/// started, which is the shell's, so `timeout 600 python3 …` was never signalled: the shell died, the
+/// work under it ran on past the call, and the lead was told "nothing is running". An interactive
+/// `bash -i`, `script` or any job-control shell has the same shape.
+///
+/// Signalling the session's GROUPS instead reaches all of it, whatever group a child moved itself
+/// into. TERM first so a command can shut down, a short grace, then KILL, then a bounded look — a
+/// member stuck in uninterruptible sleep must not pin the call.
+///
+/// Returns what is STILL RUNNING: the report says so rather than claiming everything ended. A
+/// process that made itself a new SESSION (a `setsid`ing daemon) is out of reach here by design and
+/// is left alone, exactly as before.
+///
+/// A child that is not a session leader of its own is walked by its descendants instead — see
+/// [`owns_its_session`].
+#[cfg(unix)]
+pub(crate) fn end_command(leader: u32) -> Vec<(u32, String)> {
+    end_command_with(leader, END_COMMAND_GRACE)
+}
+
+/// #1064: whether `pid` is still a live (non-zombie) process, for a survivor list read a moment
+/// after the press, when the press's own `KILL` has landed and the entry may now be stale.
+#[cfg(target_os = "linux")]
+pub fn still_alive(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return false;
+    };
+    !matches!(rest.split_whitespace().next(), Some("Z" | "X") | None)
+}
+
+/// #1064: the same liveness through `kill(pid, 0)`, for the platforms without `/proc`.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn still_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 sends nothing; `EPERM` still means the process exists.
+    let refused = unsafe { libc::kill(pid as libc::pid_t, 0) } == -1;
+    !refused || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+pub fn still_alive(_pid: u32) -> bool {
+    false
+}
+
+/// #1064: SIGKILL the whole command at once, for a caller that cannot wait (`Esc`, session end).
+///
+/// `finished` says the child was already WAITED FOR, i.e. this is a NORMAL end: one syscall on the
+/// group and nothing else, exactly as before this branch. A straggler left under `timeout … &` after
+/// a normal end is therefore left where it is — the walk below would have found it in the session,
+/// but a normal end must not pay a pass over the process table for it.
+///
+/// Everything else — a cancel, `kill_now`, a guard dropped over an unfinished call — always walks,
+/// because those are exactly the cases where `timeout`'s `setpgid` moved the work out of the group.
+#[cfg(unix)]
+pub(crate) fn kill_command(leader: u32, finished: bool) {
+    // SAFETY: a plain group `kill(2)`; a stale pgid is a harmless `ESRCH`.
+    unsafe {
+        libc::kill(-(leader as libc::pid_t), libc::SIGKILL);
+    }
+    if !finished {
+        let _ = end_command_with(leader, Duration::ZERO);
+    }
+}
+
+/// #1064 security: ONE snapshot of the process table, shared by every group of a sweep.
+///
+/// The sweeps used to walk the table once PER GROUP and wait out a grace and a bound per group, so
+/// ctrl+D over three stubborn shells took seconds and added up, Esc stopped being instant, and the
+/// lead's request — which waits for the press — waited for all of it. Read once per round and handed
+/// to every group, so the cost is the number of ROUNDS and no longer the number of commands.
+#[cfg(unix)]
+struct TablePass {
+    /// pid -> (state, ppid, session), the four facts a walk needs.
+    rows: std::collections::HashMap<u32, (char, u32, u32)>,
+}
+
+#[cfg(target_os = "linux")]
+impl TablePass {
+    fn take() -> Self {
+        let mut rows = std::collections::HashMap::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Self { rows };
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            // `pid (comm) state ppid pgrp session …` — fields counted from the LAST `)`, because
+            // `comm` may itself hold spaces and brackets.
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let Some(state) = fields.next().and_then(|s| s.chars().next()) else {
+                continue;
+            };
+            let ppid = fields.next().and_then(|f| f.parse().ok());
+            let _pgrp = fields.next();
+            let sid = fields.next().and_then(|f| f.parse().ok());
+            if let (Some(ppid), Some(sid)) = (ppid, sid) {
+                rows.insert(pid, (state, ppid, sid));
+            }
+        }
+        Self { rows }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+impl TablePass {
+    fn take() -> Self {
+        let mut rows = std::collections::HashMap::new();
+        // The pid list and the state come from ONE `ps`; `sess` is useless on macOS (0 for every
+        // process), so the session is asked per pid with `getsid`.
+        let Ok(out) = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,stat=,ppid="])
+            .output()
+        else {
+            return Self { rows };
+        };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            let Some(pid) = fields.next().and_then(|f| f.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(state) = fields.next().and_then(|s| s.chars().next()) else {
+                continue;
+            };
+            let Some(ppid) = fields.next().and_then(|f| f.parse().ok()) else {
+                continue;
+            };
+            if let Some(sid) = session_of(pid) {
+                rows.insert(pid, (state, ppid, sid));
+            }
+        }
+        Self { rows }
+    }
+}
+
+#[cfg(unix)]
+impl TablePass {
+    fn live(&self, pid: u32) -> bool {
+        matches!(self.rows.get(&pid), Some((state, _, _)) if !matches!(state, 'Z' | 'X'))
+    }
+
+    /// The pids still under `leader` this pass: its whole session when it owns one, else its
+    /// descendants. Same rule as [`live_pids_of`], on the pass instead of the table.
+    fn members(&self, leader: u32) -> Vec<u32> {
+        let me = std::process::id();
+        if owns_its_session(leader) {
+            let mut out: Vec<u32> = self
+                .rows
+                .iter()
+                .filter(|(pid, row)| row.2 == leader && **pid != me && !matches!(row.0, 'Z' | 'X'))
+                .map(|(pid, _)| *pid)
+                .collect();
+            out.sort_unstable();
+            return out;
+        }
+        // Descendants, walked one level at a time from the parent links of this pass.
+        let mut out = Vec::new();
+        let mut frontier = vec![leader];
+        while let Some(current) = frontier.pop() {
+            for (pid, (state, ppid, _)) in &self.rows {
+                if *ppid == current && !matches!(state, 'Z' | 'X') && !out.contains(pid) {
+                    out.push(*pid);
+                    frontier.push(*pid);
+                }
+            }
+        }
+        out.retain(|pid| *pid != me && self.live(*pid));
+        out
+    }
+
+    fn any_left(&self, leaders: &[u32]) -> bool {
+        leaders
+            .iter()
+            .any(|leader| self.live(*leader) || !self.members(*leader).is_empty())
+    }
+}
+
+/// #1064: end WHOLE commands, all of them at the same time — TERM to every group, ONE grace, KILL to
+/// every group still there, ONE bound, one table pass per round.
+///
+/// This is the batched form the sweeps need: `ctrl+D` and `Esc` reach many commands at once and must
+/// not pay each one's grace in turn, and the lead's request waits for a press, so a press that adds
+/// up per command is a press the request waits out.
+#[cfg(unix)]
+fn kill_groups(leaders: &[u32], grace: Duration) -> Vec<(u32, String)> {
+    let signal_group = |leader: u32, sig: libc::c_int| {
+        // SAFETY: a plain group `kill(2)`; a stale pgid is a harmless `ESRCH`.
+        unsafe {
+            libc::kill(-(leader as libc::pid_t), sig);
+        }
+    };
+    let signal_members = |pass: &TablePass, sig: libc::c_int| {
+        for leader in leaders {
+            for pid in pass.members(*leader) {
+                // SAFETY: plain `kill(2)` calls on pids this pass just listed; a pid gone since is
+                // a harmless `ESRCH`.
+                unsafe {
+                    libc::kill(pid as libc::pid_t, sig);
+                }
+            }
+        }
+    };
+
+    // The GROUP first, always: one syscall, instant, and it reaches the ordinary case outright.
+    for leader in leaders {
+        signal_group(*leader, libc::SIGTERM);
+    }
+    let mut pass = TablePass::take();
+    signal_members(&pass, libc::SIGTERM);
+
+    let deadline = Instant::now() + grace;
+    while Instant::now() < deadline && pass.any_left(leaders) {
+        std::thread::sleep(END_COMMAND_POLL);
+        pass = TablePass::take();
+    }
+    if pass.any_left(leaders) {
+        let deadline = Instant::now() + END_COMMAND_BOUND;
+        loop {
+            // KILL EVERY round, not once: a child forked between the pass and the signal survives a
+            // single KILL, and re-signalling each round is the whole point of looking again.
+            for leader in leaders {
+                signal_group(*leader, libc::SIGKILL);
+            }
+            signal_members(&pass, libc::SIGKILL);
+            if !pass.any_left(leaders) || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(END_COMMAND_POLL);
+            pass = TablePass::take();
+        }
+    }
+    // The command line is read ONCE per survivor, here — never in a poll.
+    let last = TablePass::take();
+    let mut left = Vec::new();
+    for leader in leaders {
+        for pid in last.members(*leader) {
+            left.push((pid, command_of(pid)));
+        }
+    }
+    left
+}
+
+/// #1064: [`kill_groups`] for one command, under the same TERM grace.
+#[cfg(unix)]
+fn end_command_with(leader: u32, grace: Duration) -> Vec<(u32, String)> {
+    kill_groups(&[leader], grace)
+}
+
+/// #1078 point 3: how long a group ended through the GUARD path may be held back so its neighbours
+/// can share the wave.
+///
+/// The press already batches ([`kill_foreground_children`]); the guard path did not, and it ends a
+/// group at a time, so N drops cost N × 2.3 s. A drop cannot know its neighbours, so a leader that
+/// arrives here is queued instead and the LAST arrival of the burst runs one [`kill_groups`] over
+/// all of them and one grace. The wait is per row's own drop, never per command's grace.
+///
+/// 20 ms: well inside the 2.3 s a press may take, and long enough to gather the siblings a turn
+/// cancellation drops in one go (they are dropped by the same loop, microseconds apart).
+#[cfg(unix)]
+const DROP_COALESCE: Duration = Duration::from_millis(20);
+
+/// #1078 point 3: the leaders queued for the next wave, and the countdown that closes it.
+#[cfg(unix)]
+fn drop_queue() -> &'static Mutex<Vec<u32>> {
+    static QUEUE: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// #1078 point 3: end ONE group through the shared wave — the guard's `Drop` and `kill_now` path.
+///
+/// The GRACE is paid once for the whole wave rather than once per command: a cancel that drops
+/// three survivors ends them side by side, which is the whole point (security's third point).
+///
+/// The DROP does not wait for the wave. Callers drop their guards one after the other in a loop, so
+/// a drop that blocked until its own wave finished would have nothing left to batch with — the
+/// second would arrive after the first returned, and three commands would cost three graces again.
+/// The gather therefore runs on its own thread: the drop enqueues and returns at once, and the
+/// runner takes everything that landed inside [`DROP_COALESCE`] and ends it in one wave.
+///
+/// A leader arriving while a wave is running is not lost: it stays queued and the runner takes the
+/// queue again after its own wave, so a long burst drains instead of dropping rows.
+#[cfg(unix)]
+fn end_group_batched(leader: u32) {
+    let first = {
+        let mut queue = drop_queue()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.push(leader);
+        queue.len() == 1
+    };
+    // Someone else is already running the wave and will see this entry on its next turn.
+    if !first {
+        return;
+    }
+    std::thread::spawn(|| loop {
+        std::thread::sleep(DROP_COALESCE);
+        let wave: Vec<u32> = std::mem::take(
+            &mut *drop_queue()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if wave.is_empty() {
+            return;
+        }
+        kill_groups(&wave, END_COMMAND_GRACE);
+    });
+}
+
+/// #1064: no process group to walk on Windows, so nothing is named as left behind.
+#[cfg(not(unix))]
+pub(crate) fn end_command(_leader: u32) -> Vec<(u32, String)> {
+    Vec::new()
+}
+
+/// #1064: the STILL RUNNING clause for a cancel result, empty when everything is gone.
+///
+/// The sentence must not claim an end the machine contradicts. Whatever survived the bounded KILL
+/// is named with its command, so "cancelled" is followed by what is in fact still there.
+fn still_running_line(left: &[(u32, String)]) -> String {
+    if left.is_empty() {
+        return String::new();
+    }
+    let mut names: Vec<String> = left
+        .iter()
+        .map(|(pid, command)| format!("{command} (pid {pid})"))
+        .collect();
+    names.sort();
+    format!(" — STILL RUNNING: {}", names.join(", "))
+}
+
 /// Register a just-spawned shell's process group as live (#396).
 ///
 /// The group id IS the shell's pid, because every spawn here calls `process_group(0)`. A shell
@@ -2006,6 +2612,9 @@ pub(crate) fn track_group(pid: u32) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(pid);
+    // #1064 security: the leader's identity, taken while the number is certainly ours. Every later
+    // session walk is only trusted while this still matches (see `owns_its_session`).
+    remember_stamp(pid);
 }
 
 /// Forget a shell's process group once it has been reaped.
@@ -2015,6 +2624,18 @@ pub(crate) fn track_group(pid: u32) {
 #[cfg(unix)]
 pub(crate) fn untrack_group_of(pid: u32) {
     live_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&pid);
+    // #1078 point 4: the stamp table was never pruned, so it grew by one entry per command ever
+    // spawned and kept a pid that a LATER command could reuse. This is the one place that already
+    // knows the group is finished (the same call removes it from the live table), so it goes here
+    // too — after this the pid carries no claim at all, which is what "untracked" has to mean.
+    //
+    // `stamp_matches` treats a MISSING stamp as "no mismatch", so pruning cannot break a walk that
+    // still needs to happen: `untrack_group_of` runs after the child is reaped, and a group dropped
+    // from the table is not walked again.
+    leader_stamps()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&pid);
@@ -2049,6 +2670,10 @@ pub(crate) fn kill_group_of(pid: u32) {
 pub(crate) struct GroupGuard {
     group: u32,
     armed: std::sync::atomic::AtomicBool,
+    /// #1064: the child was WAITED FOR, so the group may be probed and the session walk skipped when
+    /// it is empty. Only an end may set it; a cancel or a drop before the end must walk regardless,
+    /// because a `setpgid`ing `timeout` empties the group while its work lives on in the session.
+    finished: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(unix)]
@@ -2059,7 +2684,15 @@ impl GroupGuard {
         Self {
             group,
             armed: std::sync::atomic::AtomicBool::new(true),
+            finished: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// #1064: the child has been waited for — its end is a normal one, and an empty group is then
+    /// evidence of nothing left rather than of work that moved out of the group.
+    pub(crate) fn mark_finished(&self) {
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Stop owning the group without killing it — the exit path keeps the child instead.
@@ -2069,17 +2702,26 @@ impl GroupGuard {
     }
 
     /// Take the group down now, leashed or not. Idempotent with [`Drop`].
+    ///
+    /// Always the walk: a caller reaching for this has not waited for the child, so the group's own
+    /// emptiness says nothing about the session.
     pub(crate) fn kill_now(&self) {
-        kill_group(self.group);
+        end_group_batched(self.group);
     }
 }
 
 #[cfg(unix)]
 impl Drop for GroupGuard {
     fn drop(&mut self) {
-        if self.armed.load(std::sync::atomic::Ordering::Acquire) {
-            kill_group(self.group);
+        if !self.armed.load(std::sync::atomic::Ordering::Acquire) {
+            return;
         }
+        // #1078 point 3: a NORMAL end keeps the old shape — one group syscall, no walk, no wave.
+        if self.finished.load(std::sync::atomic::Ordering::Acquire) {
+            kill_group(self.group);
+            return;
+        }
+        end_group_batched(self.group);
     }
 }
 
@@ -2098,20 +2740,23 @@ impl GroupGuard {
         Self
     }
 
+    pub(crate) fn mark_finished(&self) {}
+
     pub(crate) fn disarm(&self) {}
 
     pub(crate) fn kill_now(&self) {}
 }
 
 /// #396: kill every live shell group. Called by the CLI exit path so no command a background
-/// agent started outlives Jack. Returns how many groups were signalled.
+/// agent started outlives Jack. Returns how many groups were signalled, and #1064 what each of them
+/// still had running afterwards — the caller must be able to say so rather than claim a clean end.
 #[cfg(unix)]
-pub fn kill_live_children() -> usize {
+pub fn kill_live_children() -> (usize, Vec<(u32, String)>) {
     let pids = live_groups_gated();
-    for pid in &pids {
-        kill_group(*pid);
-    }
-    pids.len()
+    // No grace on the exit path: Jack is going away, a command that wants to shut down cleanly no
+    // longer has a moment to do it in. All groups at once, one pass per round.
+    let left = kill_groups(&pids, Duration::ZERO);
+    (pids.len(), left)
 }
 
 /// #689: the live groups, snapshotted under the spawn gate — the read side of the invariant.
@@ -2245,12 +2890,13 @@ pub fn foreground_owner(_group: u32) -> Option<u32> {
     None
 }
 
-/// #435: SIGKILL every FOREGROUND shell group, returning how many were signalled.
+/// #435: SIGKILL every FOREGROUND shell group, returning how many were signalled and #1064 what
+/// each still had running afterwards.
 ///
 /// This is the keyboard's stop, not the exit path's: it is scoped to commands a caller is
 /// synchronously waiting on, so `Esc` can never silently cancel detached background work.
 #[cfg(unix)]
-pub fn kill_foreground_children() -> usize {
+pub fn kill_foreground_children() -> (usize, Vec<(u32, String)>) {
     // #689: the same gate the exit path takes — `Esc` must not miss a just-forked shell either.
     let _gate = spawn_gate()
         .lock()
@@ -2262,16 +2908,16 @@ pub fn kill_foreground_children() -> usize {
         .copied()
         .collect();
     drop(_gate);
-    for pid in &pids {
-        kill_group(*pid);
-    }
-    pids.len()
+    // All the foreground groups at once: `Esc` must stay instant however many commands are running,
+    // and the lead's request waits for this press. One TERM grace for all, not one each.
+    let left = kill_groups(&pids, END_COMMAND_GRACE);
+    (pids.len(), left)
 }
 
 /// #435: a process group cannot be addressed on Windows, so there is nothing to signal.
 #[cfg(not(unix))]
-pub fn kill_foreground_children() -> usize {
-    0
+pub fn kill_foreground_children() -> (usize, Vec<(u32, String)>) {
+    (0, Vec::new())
 }
 
 /// #431: SIGKILL ONE background shell's whole process group, named by the group id its
@@ -2279,7 +2925,7 @@ pub fn kill_foreground_children() -> usize {
 /// every other job keeps running. Best-effort — an already-reaped group is not an error.
 #[cfg(unix)]
 pub fn stop_shell_group(group: u32) {
-    kill_group(group);
+    let _ = end_command(group);
 }
 
 /// #431: background jobs are refused where a process group cannot be addressed (Windows), so there
@@ -2443,7 +3089,9 @@ fn adopt_running(
         // in-call drain was bounded. Taking the group down is what lets both drains reach their
         // end, and the work the call was waiting on is over, so this is the one kill.
         std::thread::sleep(PIPE_DRAIN_GRACE);
-        kill_group(group);
+        // #1064 point 3: `finished` — the child was just WAITED FOR, so this is a normal end and one
+        // group syscall is enough. A straggler left under `timeout … &` after a normal end stays put.
+        kill_command(group, true);
         for sink in sinks {
             let _ = sink.join();
         }
@@ -3410,6 +4058,12 @@ fn run(
     // time, so the schedule keeps its serial shape (a look is only ever taken after the previous
     // answer came back).
     let mut pending: Option<InFlight> = None;
+    // #1064: what the command still had running after the cancel's bounded KILL, so the result can
+    // name it instead of saying everything stopped. Only the cancel path fills it, and only on
+    // unix (there is no group to walk on Windows) — but the sentence reads it on both, so it is
+    // declared unconditionally.
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut stop_report: Vec<(u32, String)> = Vec::new();
     // #1037: the bytes already collected, kept HERE rather than only after the loop, because a
     // promotion hands the log what the model has been shown (see the `detached` branch below) and
     // because that is the same buffer the final result is built from — so nothing is read twice.
@@ -3463,10 +4117,8 @@ fn run(
                         }
                         let _ = child.kill();
                         #[cfg(unix)]
-                        kill_group(group);
+                        end_command(group);
                         let _ = child.wait();
-                        #[cfg(unix)]
-                        wait_for_group_exit(group);
                         observed = Some(note);
                         break None;
                     }
@@ -3480,11 +4132,8 @@ fn run(
             Ok(None) => {
                 if cancelled.as_ref().is_some_and(|poll| poll()) {
                     let _ = child.kill();
-                    #[cfg(unix)]
-                    kill_group(group);
+                    stop_report = end_command(group);
                     let _ = child.wait();
-                    #[cfg(unix)]
-                    wait_for_group_exit(group);
                     stopped_by_caller = true;
                     break None;
                 }
@@ -3614,9 +4263,8 @@ fn run(
                     }
                     let _ = child.kill();
                     #[cfg(unix)]
-                    kill_group(group);
+                    let _left = end_command(group);
                     let _ = child.wait();
-                    // #446: the direct child is reaped, but a descendant the group kill reached can
                     // still be running for a moment. A timed-out call must not return before it
                     // finishes exiting either.
                     #[cfg(unix)]
@@ -3807,12 +4455,7 @@ fn run(
         // A descendant still holds a pipe: take the group down, then collect what the buffers
         // already carry (the shell's own output stays intact — only the orphan is killed).
         #[cfg(unix)]
-        kill_group(group);
-        // #446: `kill` only QUEUES the signal. Wait for the group to finish exiting (a zombie is
-        // fine — its descriptors are already closed) so the call never returns while a descendant
-        // it killed is still running.
-        #[cfg(unix)]
-        wait_for_group_exit(group);
+        let _left = end_command(group);
         let after = Instant::now() + PIPE_DRAIN_AFTER_KILL;
         // Bytes only. The flags were already decided before the kill, and this drain's own are
         // useless for it: its pipe is already closed and it always reaches EOF.
@@ -3892,8 +4535,12 @@ fn run(
     if stopped_by_caller {
         // The cancelled turn ends `Aborted` and this result is discarded; the sentence exists so
         // the outcome is honest if anything ever renders it.
+        //
+        // #1064: and it is only "cancelled" if the command is GONE. Something that survived the
+        // bounded KILL is named as STILL RUNNING with its command, rather than left implied.
+        let still = still_running_line(&stop_report);
         return Outcome::error(with_cut(format!(
-            "Bash: command cancelled by the user\n{stdout}{stderr}"
+            "Bash: command cancelled by the user{still}\n{stdout}{stderr}"
         )));
     }
     // BEFORE the timeout branch: an adopted call may also have outlived the wall clock by the few
@@ -4954,6 +5601,386 @@ mod tests {
             scratch_tmpdir: None,
             shim_path: None,
         }
+    }
+
+    /// #1064: a prefix that moves the command it starts into its OWN process group, as GNU
+    /// `timeout` does, so the rows measure the shape this fix is about on every unix.
+    ///
+    /// macOS ships no `timeout`; `perl` there gives the same shape in one line (`setpgrp(0,0)` makes
+    /// a new group whose id is the child's own pid, then `exec` replaces perl with the command).
+    #[cfg(unix)]
+    fn own_group_prefix() -> &'static str {
+        #[cfg(target_os = "linux")]
+        {
+            "timeout 600"
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            "perl -e 'setpgrp(0,0); exec @ARGV'"
+        }
+    }
+
+    /// #1064: wait up to `grace` for the session to be empty; the survivors when it is not.
+    ///
+    /// `kill(2)` only QUEUES the signal, so a call that returned at the kill can be observed with
+    /// the command still running for a moment. The grace is what the report is measured against.
+    #[cfg(unix)]
+    fn survivors_after(sid: u32, grace: Duration) -> Vec<u32> {
+        let deadline = Instant::now() + grace;
+        loop {
+            let left = session_members(sid);
+            if left.is_empty() || Instant::now() >= deadline {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// #1064: SIGKILL whatever is still in `sid`, so a row never leaks its own process.
+    #[cfg(unix)]
+    fn reap_session(sid: u32) {
+        for pid in session_members(sid) {
+            // SAFETY: a plain `kill(2)`; a pid that vanished in between is a harmless `ESRCH`.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// #1064: a context whose call is cancelled as soon as `flag` is set, flipped after `after_ms`.
+    #[cfg(unix)]
+    fn cancel_after(after_ms: u64) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, ToolContext) {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::clone(&flag);
+        let ctx = ToolContext {
+            cancelled: Some(std::sync::Arc::new(move || {
+                seen.load(std::sync::atomic::Ordering::SeqCst)
+            })),
+            ..ctx()
+        };
+        let flip = std::sync::Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(after_ms));
+            flip.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        (flag, ctx)
+    }
+
+    /// #1064: wait for a command to write its session id, and return it.
+    ///
+    /// The rows used `exists()` and then `read_to_string`, which is a TOCTOU — the file can be gone
+    /// (or still empty) between the two, and the row then fails on a race rather than on its subject.
+    /// The CI run hit exactly that. One helper reads, parses and retries until it has a number, so
+    /// the wait and the read are the same step.
+    #[cfg(unix)]
+    fn wait_for_sid(sidfile: &std::path::Path) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(sidfile) {
+                if let Ok(sid) = text.trim().parse::<u32>() {
+                    return sid;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the command never wrote a session id to {}",
+                sidfile.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// #1064 row 1: a cancelled Bash call ends a command started through `timeout`.
+    ///
+    /// GNU `timeout` calls `setpgid(0, 0)` unless `--foreground`, so it and everything it starts are
+    /// in their OWN process group inside the command's session. The kill signalled the group it
+    /// started, which is the shell's, so the `sleep` under `timeout` was untouched and outlived the
+    /// call — measured at 60 s+ in the field, with the lead told "nothing is running".
+    ///
+    /// The command writes its own session id first, so the assertion is on the session, which is the
+    /// ground truth for "the whole command". It reaps whatever survives, by pid.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_call_ends_a_command_started_through_timeout() {
+        let dir = std::env::temp_dir().join(format!("jack-1064-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the row's dir");
+        let sidfile = dir.join("sid");
+        let _ = std::fs::remove_file(&sidfile);
+        let (_flag, ctx) = cancel_after(700);
+        let command = format!(
+            "echo $$ > {}; {} sleep 8633; echo x",
+            sidfile.display(),
+            own_group_prefix()
+        );
+
+        let out = Bash::new().call(json!({ "command": command }), &ctx).await;
+        assert!(
+            matches!(&out, Outcome::Error { message, .. } if message.contains("cancelled")),
+            "the call reports the cancellation: {out:?}"
+        );
+
+        let sid = wait_for_sid(&sidfile);
+
+        if !session_members(sid).is_empty() {
+            // Still running: let the grace elapse before judging, as the report would.
+        }
+        let left = survivors_after(sid, Duration::from_secs(3));
+        assert!(
+            left.is_empty(),
+            "the cancel must end the whole command, not only its group — still running: {:?}",
+            left.iter()
+                .map(
+                    |pid| std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                        .unwrap_or_default()
+                        .replace('\0', " ")
+                )
+                .collect::<Vec<_>>()
+        );
+        reap_session(sid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1064 row 2: the tool's OWN timeout ends the whole command too.
+    ///
+    /// The same `timeout` shape, with no operator key: the call stops at its own bound and must
+    /// leave nothing behind either. A caller that reads only the direct child's pipes to EOF is
+    /// released by the `sleep` under `timeout` still holding them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_tools_own_timeout_ends_a_command_started_through_timeout() {
+        let dir = std::env::temp_dir().join(format!("jack-1064-own-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the row's dir");
+        let sidfile = dir.join("sid");
+        let _ = std::fs::remove_file(&sidfile);
+        let command = format!(
+            "echo $$ > {}; {} sleep 8634; echo x",
+            sidfile.display(),
+            own_group_prefix()
+        );
+
+        let out = Bash::new()
+            .call(json!({ "command": command, "timeout": 800 }), &ctx())
+            .await;
+        assert!(
+            matches!(&out, Outcome::Error { message, .. } if message.contains("timed out")),
+            "the call reports its own timeout: {out:?}"
+        );
+
+        let sid = wait_for_sid(&sidfile);
+        let left = survivors_after(sid, Duration::from_secs(3));
+        assert!(
+            left.is_empty(),
+            "a timed-out call must leave nothing of the command running: {left:?}"
+        );
+        reap_session(sid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1064 row 3: stopping a background job ends the whole command as well.
+    ///
+    /// `TaskStop` addresses the job's group, so a `timeout` inside it survives exactly as it does
+    /// under a cancel. The group id is the shell's pid, which the command writes out.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stopping_a_background_job_ends_the_whole_command() {
+        let dir = std::env::temp_dir().join(format!("jack-1064-bg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the row's dir");
+        let sidfile = dir.join("sid");
+        let _ = std::fs::remove_file(&sidfile);
+        let (sinks, ctx) = recording_shells("timeoutbg");
+        std::fs::create_dir_all(&sinks.dir).expect("job dir");
+        let command = format!(
+            "echo $$ > {}; {} sleep 8635; echo x",
+            sidfile.display(),
+            own_group_prefix()
+        );
+
+        let started = Bash::new()
+            .call(
+                json!({ "command": command, "run_in_background": true }),
+                &ctx,
+            )
+            .await;
+        assert!(
+            !matches!(started, Outcome::Error { .. }),
+            "the job must start: {started:?}"
+        );
+        // A background call RETURNS at the spawn, so the shell may not have run its first line yet:
+        // `wait_for_sid` waits by reading, not by asking whether the file exists.
+        let sid = wait_for_sid(&sidfile);
+
+        stop_shell_group(sid);
+        let left = survivors_after(sid, Duration::from_secs(3));
+        assert!(
+            left.is_empty(),
+            "stopping the job must end the whole command: {left:?}"
+        );
+        reap_session(sid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1064 DANGER row: a child in JACK'S OWN session must not take Jack with it.
+    ///
+    /// A child started with `process_group(0)` ALONE (`monitor_relay.rs`'s tests do this) is in a
+    /// new group but still in the session Jack lives in. "End its session" without a check would
+    /// signal Jack, the operator's terminal and every other helper in it. `owns_its_session` asks
+    /// `getsid`, and the walk falls back to the descendants when the answer is "Jack's".
+    ///
+    /// A SIBLING child stands in for the rest of Jack's session: it must be alive afterwards, and
+    /// so must this process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_child_in_jacks_own_session_does_not_take_jack_with_it() {
+        use std::os::unix::process::CommandExt as _;
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .process_group(0)
+                .spawn()
+                .expect("spawn a child in Jack's session")
+        };
+        let mut victim = spawn();
+        let mut sibling = spawn();
+        let pid = victim.id();
+        let dir =
+            std::env::temp_dir().join(format!("jack-1064-own-session-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the row's dir");
+        let mine = session_of(std::process::id()).expect("Jack's own session id");
+        assert_eq!(
+            session_of(pid),
+            Some(mine),
+            "the premise: this child sits in Jack's OWN session, so its sid is not its pid"
+        );
+
+        stop_shell_group(pid);
+
+        // The victim is gone...
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let gone = loop {
+            if matches!(victim.try_wait(), Ok(Some(_))) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(gone, "the child itself was still ended");
+
+        // ...while Jack and the sibling live on.
+        assert_eq!(
+            session_of(std::process::id()),
+            Some(mine),
+            "this process is still here, in its own session"
+        );
+        assert!(
+            matches!(sibling.try_wait(), Ok(None)),
+            "the sibling in Jack's session was left alone"
+        );
+        let _ = sibling.kill();
+        let _ = sibling.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1064 point 4: something the bounded KILL could not reach is NAMED, not glossed over.
+    ///
+    /// The sentence must not claim an end the machine contradicts. The line is built from what the
+    /// walk actually found, so an empty list stays silent and a survivor is named with its command
+    /// and pid.
+    #[test]
+    fn a_survivor_is_named_as_still_running_and_a_clean_end_is_not() {
+        assert_eq!(
+            still_running_line(&[]),
+            "",
+            "nothing left: no clause at all, so the sentence stays a plain cancel"
+        );
+
+        let line = still_running_line(&[(4242, "python3 t.py".to_string())]);
+        assert!(
+            line.contains("STILL RUNNING")
+                && line.contains("python3 t.py")
+                && line.contains("4242"),
+            "the survivor is named by command and pid: {line}"
+        );
+    }
+
+    /// #1064 point 3: a process that made its OWN session is left alone, as today.
+    ///
+    /// `setsid` is how a daemon detaches; it is no longer in the command's session, so the walk
+    /// cannot reach it and must not pretend it did. The shell and its `sleep` ARE ended — the row
+    /// pins both halves together, so a repair that also claimed the daemon would be caught.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_that_made_its_own_session_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("jack-1064-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the row's dir");
+        let daemonfile = dir.join("daemon");
+        let _ = std::fs::remove_file(&daemonfile);
+        let (_flag, ctx) = cancel_after(700);
+        // The daemon drops into its own session, so the session kill cannot reach it.
+        let command = format!(
+            "setsid sleep 8641 & echo $! > {}; sleep 30",
+            daemonfile.display()
+        );
+
+        let out = Bash::new().call(json!({ "command": command }), &ctx).await;
+        let message = match &out {
+            Outcome::Error { message, .. } => message.clone(),
+            other => panic!("expected a cancel result, got {other:?}"),
+        };
+        let daemon: u32 = std::fs::read_to_string(&daemonfile)
+            .expect("the command records the daemon's pid")
+            .trim()
+            .parse()
+            .expect("a pid");
+
+        assert!(
+            !message.contains("STILL RUNNING"),
+            "the command itself was ended cleanly, so nothing is claimed left: {message}"
+        );
+
+        // SAFETY: a signal-0 probe on a pid this row started.
+        let alive = unsafe { libc::kill(daemon as libc::pid_t, 0) } == 0;
+        assert!(alive, "the detached daemon (pid {daemon}) was left running");
+
+        // SAFETY: reap our own daemon, by pid.
+        unsafe { libc::kill(daemon as libc::pid_t, libc::SIGKILL) };
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1064 point 4: a command that keeps FORKING is still gone afterwards.
+    ///
+    /// The KILL used to go out once and the loop only watched, so a child forked between the list
+    /// and the signal survived the round and was never signalled again. This shell forks a `sleep`
+    /// every 10 ms: whatever the last list did not cover is caught by the next round's signal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_that_keeps_forking_is_still_ended() {
+        let dir = std::env::temp_dir().join(format!("jack-1064-fork-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the row's dir");
+        let sidfile = dir.join("sid");
+        let _ = std::fs::remove_file(&sidfile);
+        let (_flag, ctx) = cancel_after(700);
+        let command = format!(
+            "echo $$ > {}; {} sh -c 'while :; do sleep 100 & sleep 0.01; done'; echo x",
+            sidfile.display(),
+            own_group_prefix()
+        );
+
+        let out = Bash::new().call(json!({ "command": command }), &ctx).await;
+        assert!(
+            matches!(&out, Outcome::Error { message, .. } if message.contains("cancelled")),
+            "the call reports the cancellation: {out:?}"
+        );
+        let sid = wait_for_sid(&sidfile);
+
+        let left = survivors_after(sid, Duration::from_secs(3));
+        assert!(
+            left.is_empty(),
+            "nothing of the forking command may outlive the cancel: {left:?}"
+        );
+        reap_session(sid);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #856: the whole writer set, on the default `$HOME/.jack`, while `JACK_CONFIG_DIR` points
@@ -6704,6 +7731,234 @@ mod tests {
         // Still armed, so this Drop kills a group that is already gone: ESRCH is not an error.
         drop(owner);
         let _ = child.wait();
+    }
+
+    /// #1064 point 1: a DROPPED call walks even though its group reads EMPTY.
+    ///
+    /// `timeout` (or a job-control shell) moves the work out of the group into a group of its own
+    /// inside the same session. Once the shell is gone and reaped the command's own group reads
+    /// EMPTY — `kill(-pgid, 0)` answers ESRCH — while the work lives on in the session. So the
+    /// group's emptiness is exactly the wrong question for a call that was never waited for, and
+    /// the guard has to walk the session regardless. Only an END may skip the walk (see
+    /// [`GroupGuard::mark_finished`]).
+    ///
+    /// The shape produced here is the one reproduced by the operator:
+    /// `setsid bash -c 'timeout 600 sleep 8655 & exec sleep 8656'`, group killed, shell reaped.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_call_walks_the_session_after_its_group_went_empty() {
+        let mut cmd = std::process::Command::new("bash");
+        cmd.arg("-c").arg(format!(
+            "{} sleep 8655 & exec sleep 8656",
+            own_group_prefix()
+        ));
+        apply_own_session(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn a shell that leaves its group");
+        let session = child.id();
+
+        // Wait for the moved-out work to exist, or the row would measure nothing.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session_members(session).len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "the moved-out sleep never appeared in session {session}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Exactly what a cancel does first: the GROUP. Then the leader is gone AND reaped, which is
+        // what empties the group while `sleep 8655` runs on in the session.
+        // SAFETY: a plain kill on a group this test started; a stale pgid is a harmless ESRCH.
+        unsafe {
+            libc::kill(-(session as libc::pid_t), libc::SIGKILL);
+        }
+        let _ = child.wait();
+        assert!(
+            !session_members(session).is_empty(),
+            "the moved-out sleep must still be in the session with the group gone"
+        );
+
+        // Dropped, never waited for: must walk. A probe-only guard returns here and leaks it.
+        let owner = GroupGuard::new(session);
+        drop(owner);
+
+        let left = survivors_after(session, Duration::from_secs(3));
+        assert!(
+            left.is_empty(),
+            "the drop must end the session's work, not trust the empty group — still running: {left:?}"
+        );
+        reap_session(session);
+    }
+
+    /// #1064 security 1: a SWEEP of stubborn commands costs one grace, not one each.
+    ///
+    /// Each of these ignores TERM, so every one of them uses up the grace AND the bound. Ended one
+    /// after the other that is three times (0.3 s + 2 s) ≈ 7 s — a ctrl+D that takes 7 s, an Esc that
+    /// is no longer instant, and the lead's request waiting for all of it. All at once: TERM to all,
+    /// ONE grace, KILL to all, ONE bound.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sweep_of_stubborn_commands_ends_under_one_grace_and_bound() {
+        use std::os::unix::process::CommandExt;
+
+        // A shell that IGNORES TERM and keeps a child alive, so each command really does use up the
+        // grace AND the bound instead of dying on the TERM.
+        let mut spawned = Vec::new();
+        for _ in 0..3 {
+            let mut cmd = std::process::Command::new("bash");
+            cmd.arg("-c")
+                .arg("trap '' TERM; while :; do sleep 0.1; done");
+            cmd.process_group(0);
+            let child = cmd.spawn().expect("spawn a command that ignores TERM");
+            spawned.push(child);
+        }
+        let leaders: Vec<u32> = spawned.iter().map(std::process::Child::id).collect();
+        // Let the traps be in place, or the row would measure commands that die on the TERM.
+        std::thread::sleep(Duration::from_millis(300));
+
+        let began = Instant::now();
+        let left = kill_groups(&leaders, END_COMMAND_GRACE);
+        let took = began.elapsed();
+
+        assert!(left.is_empty(), "nothing may be left: {left:?}");
+        assert!(
+            took < Duration::from_secs(3),
+            "a sweep must cost one grace and one bound, not one of each per command — took {took:?}"
+        );
+        for mut child in spawned {
+            let _ = child.wait();
+        }
+    }
+
+    /// #1078 point 3: the GUARD path must batch too — three stubborn drops, one grace.
+    ///
+    /// `Esc` and the press have [`kill_groups`]; the guard's `Drop` and `kill_now` did not, and each
+    /// ended its own group at 0.3 s grace + 2 s bound = 2.3 s, one after the other. A cancel that
+    /// drops three survivors therefore took ~7 s, and the lead's request waits for that press.
+    ///
+    /// Each command here ignores TERM, so it really does use up grace AND bound. The guards are
+    /// dropped in a plain loop, exactly as a caller drops them, and the whole burst must finish well
+    /// inside one command's own worst case plus the 20 ms gather.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropped_guards_end_a_burst_under_three_seconds() {
+        let mut spawned = Vec::new();
+        for _ in 0..3 {
+            let mut cmd = std::process::Command::new("bash");
+            cmd.arg("-c")
+                .arg("trap '' TERM; while :; do sleep 0.1; done");
+            apply_own_session(&mut cmd);
+            let child = cmd.spawn().expect("spawn a command that ignores TERM");
+            spawned.push(child);
+        }
+        let leaders: Vec<u32> = spawned.iter().map(std::process::Child::id).collect();
+        // Let the traps be in place, or the row would measure commands that die on the TERM.
+        std::thread::sleep(Duration::from_millis(300));
+
+        let began = Instant::now();
+        // Dropped one after the other with no waiting between, which is what a cancel does.
+        for leader in &leaders {
+            drop(GroupGuard::new(*leader));
+        }
+        // The drops return at once now; wait for the wave itself (each survivor must really be gone).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while leaders.iter().any(|leader| still_alive(*leader)) {
+            assert!(
+                Instant::now() < deadline,
+                "the burst was not ended inside 3 s — left: {:?}",
+                leaders
+                    .iter()
+                    .filter(|leader| still_alive(**leader))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let took = began.elapsed();
+        assert!(
+            took < Duration::from_secs(3),
+            "three drops must share one grace and one bound — took {took:?}"
+        );
+        for mut child in spawned {
+            let _ = child.wait();
+        }
+    }
+
+    /// #1078 point 4: the stamp table must be EMPTY for a group once it is untracked.
+    ///
+    /// `leader_stamps` was written at every spawn and never pruned, so it grew by one entry per
+    /// command ever started. Worse than the memory: a recycled pid could be compared against a dead
+    /// command's stamp, and the entry outlived the group it described. `untrack_group_of` is the one
+    /// place that already knows the group is finished (it removes it from the live table), so the
+    /// stamp goes there too — "untracked" has to mean nothing about the pid is retained.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn untracking_a_group_empties_its_stamp() {
+        let mut child = std::process::Command::new("bash");
+        child.arg("-c").arg("exec sleep 8639");
+        apply_own_session(&mut child);
+        let mut spawned = child.spawn().expect("spawn a shell to stamp");
+        let pid = spawned.id();
+        std::thread::sleep(Duration::from_millis(150));
+
+        // Planted the way the spawn does it, so this row does not depend on the spawn path's table.
+        plant_stamp(pid, start_stamp(pid).expect("the shell is alive"));
+        assert!(
+            leader_stamps()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&pid),
+            "the stamp is there before the group is untracked"
+        );
+
+        untrack_group_of(pid);
+        assert!(
+            !leader_stamps()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&pid),
+            "untracking must leave no stamp behind for the pid"
+        );
+
+        kill_group(pid);
+        let _ = spawned.wait();
+    }
+
+    /// #1064 security 2: a REUSED pid must not get a stranger's session signalled.
+    ///
+    /// `owns_its_session` only ever knew "the sid of this number is the number". A recycled number
+    /// belongs to somebody else, possibly a session leader of its own — and then the walk signals
+    /// that stranger's whole session. The start stamp taken at the spawn tells them apart; a stamp
+    /// that does not match falls back to the group alone, which is as harmless as before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_pid_does_not_get_a_stranger_session_signalled() {
+        let mut stranger = std::process::Command::new("bash");
+        stranger.arg("-c").arg("exec sleep 8632");
+        apply_own_session(&mut stranger);
+        let mut stranger_child = stranger.spawn().expect("spawn the stranger");
+        let stranger_pid = stranger_child.id();
+        std::thread::sleep(Duration::from_millis(200));
+
+        // With the stamp of what THIS process started, the session is claimed — the stamp does not
+        // turn the walk off.
+        plant_stamp(
+            stranger_pid,
+            start_stamp(stranger_pid).expect("the stranger is alive"),
+        );
+        assert!(
+            owns_its_session(stranger_pid),
+            "a matching stamp must still claim the stranger's session"
+        );
+
+        // The same number, but the process behind it is a different one: the stamp cannot match.
+        plant_stamp(stranger_pid, u64::MAX);
+        assert!(
+            !owns_its_session(stranger_pid),
+            "a number whose stamp does not match must not claim a session"
+        );
+
+        reap_session(stranger_pid);
+        let _ = stranger_child.wait();
     }
 
     #[tokio::test]

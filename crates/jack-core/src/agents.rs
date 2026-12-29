@@ -5629,6 +5629,11 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
 pub struct AgentToolRunner<S: SubagentSpawner> {
     spawner: S,
     inner: Option<Box<dyn ToolRunner>>,
+    /// #1078: the stop cell its agent asks — handed over by the agent before it is installed, so
+    /// this runner's gate and the agent's own loop read ONE cell. `None` means the process-wide
+    /// cell (the product default), and a runner driven without an agent keeps its own fresh one
+    /// under `cfg(test)`, exactly as [`Agent`] does for its own field.
+    hold: Option<Arc<jack_graph::workers::PoolHold>>,
 }
 
 impl<S: SubagentSpawner> AgentToolRunner<S> {
@@ -5637,6 +5642,7 @@ impl<S: SubagentSpawner> AgentToolRunner<S> {
         Self {
             spawner,
             inner: Some(inner),
+            hold: test_own_cell(),
         }
     }
 
@@ -5645,12 +5651,45 @@ impl<S: SubagentSpawner> AgentToolRunner<S> {
         Self {
             spawner,
             inner: None,
+            hold: test_own_cell(),
         }
+    }
+
+    /// #1078: the cell this runner's stop gate asks — its own when one was handed over, else the
+    /// process-wide cell the operator's key presses. Same rule, same reasons, as `Agent::hold`.
+    fn hold(&self) -> &jack_graph::workers::PoolHold {
+        match &self.hold {
+            Some(own) => own,
+            None => jack_graph::workers::process_hold(),
+        }
+    }
+
+    /// #1078: ask the process-wide cell instead of an own one — for a row that presses the operator
+    /// key itself. Mirrors `Agent::on_the_process_hold`, which such a row also calls.
+    #[cfg(test)]
+    #[must_use]
+    pub fn on_the_process_hold(mut self) -> Self {
+        self.hold = None;
+        self
+    }
+}
+
+/// #953's default, for this runner's own cell: fresh under `cfg(test)` so no row hears a neighbour,
+/// the process cell in the product. `None` is that process cell.
+fn test_own_cell() -> Option<Arc<jack_graph::workers::PoolHold>> {
+    if cfg!(test) {
+        Some(Arc::new(jack_graph::workers::PoolHold::new()))
+    } else {
+        None
     }
 }
 
 #[async_trait]
 impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
+    fn set_hold_cell(&mut self, hold: Option<Arc<jack_graph::workers::PoolHold>>) {
+        self.hold = hold;
+    }
+
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput {
         if tool == AGENT_TOOL_NAME {
             // **#942 (2)**: while the operator's stop holds, the lead starts no helper either.
@@ -5672,8 +5711,10 @@ impl<S: SubagentSpawner + 'static> ToolRunner for AgentToolRunner<S> {
             // Same one #932 state as the pool gate: a stop in force, and not yet liftable because no
             // newer operator message has been read. Reading one releases it, and so does the plan act
             // (which lifts `stopped_at` outright, making this arm vanish).
-            if jack_graph::workers::answer_verdict(false) != jack_graph::workers::StopVerdict::Free
-            {
+            // #1078: asked of the cell this runner was handed — the one its agent asks. A free
+            // process-cell read let a neighbour row's press refuse this row's spawn, and let a row
+            // holding its own cell spawn straight through its own stop.
+            if self.hold().answer_verdict(false) != jack_graph::workers::StopVerdict::Free {
                 jack_provider::debug::log("gate942: agent refused, stop in force");
                 return ToolOutput {
                     harness_authored: false,

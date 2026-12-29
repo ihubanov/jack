@@ -75,7 +75,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::claims::{
     retry_state_for, ClaimError, Claims, Failure, Lease, DEFAULT_HEARTBEAT_MS, DEFAULT_LEASE_MS,
@@ -508,6 +508,17 @@ pub struct PoolHold {
     /// that moment, read from the registry BEFORE the first cancel, so the sentence can state them
     /// instead of the model guessing.
     stop_facts: std::sync::Mutex<Option<StopFacts>>,
+    /// #1064: the press counter. Bumped the instant a press starts, BEFORE any kill, so a request
+    /// assembling 30–400 ms later can name the press it has to wait for. Without it the request read
+    /// whatever the slot held — nothing on the first press (the bare sentence over a command that had
+    /// been running), the PREVIOUS press's facts on the second — because `set_stop_facts` ran only
+    /// after the whole kill.
+    facts_seq: AtomicU64,
+    /// #1064: the last press whose facts are COMPLETE. A request waits until this reaches the press
+    /// it saw, bounded by what the kill can take at most.
+    facts_done: AtomicU64,
+    /// #1064: wakes the waiting request when a press completes. Paired with `stop_facts`'s lock.
+    facts_cond: std::sync::Condvar,
 }
 
 /// #1044: one run the key ended — closed here at the press and only THEN worked, which is exactly
@@ -547,12 +558,25 @@ pub struct StopFacts {
     /// was already ending or had just finished, which DID run. The first draft said `NEVER STARTED,
     /// no command of theirs ran` over those, which is false for both.
     pub not_started: Vec<String>,
+    /// #1064 point 2: processes the key could not end, named by command and pid.
+    ///
+    /// The kill is bounded, so a command can survive it — a child in uninterruptible sleep, one
+    /// forked after the last round, a `setsid`ing daemon. The walk used to throw that list away, so
+    /// the lead was told "nothing is running" over a process still on the machine.
+    pub still_running: Vec<StillRunning>,
+}
+
+/// #1064 point 2: one process the key could not end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StillRunning {
+    pub command: String,
+    pub pid: u32,
 }
 
 impl StopFacts {
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.ended.is_empty() && self.not_started.is_empty()
+        self.ended.is_empty() && self.not_started.is_empty() && self.still_running.is_empty()
     }
 }
 
@@ -576,7 +600,17 @@ impl PoolHold {
 
     /// ctrl+k: stop every pool, and record where in the operator's stream the stop landed.
     /// `at_seq` is the sequence of the most recent operator prompt (see [`Self::stopped_at`]).
-    pub fn stop(&self, at_seq: u64) {
+    ///
+    /// Returns the PRESS NUMBER: from here on a request can wait for this press's facts
+    /// ([`Self::wait_for_facts`]) instead of reading a slot the kill has not filled yet.
+    pub fn stop(&self, at_seq: u64) -> u64 {
+        // #1064: numbered FIRST, before any cancel or kill. The request is assembled 30–400 ms
+        // later, inside the kill's grace and its walks, and used to find the slot still holding the
+        // PREVIOUS press's facts (or nothing at all on the first press) because publication happened
+        // only once the kill was over: the fast requests went out with the wrong material and the
+        // sentences said `never started` / `Nothing ran` over commands that had been running for
+        // seconds.
+        let press = self.facts_seq.fetch_add(1, Ordering::SeqCst) + 1;
         // #942 review M2: the second press ADDS, it clears nothing. `ended` is written a task later
         // in the reactor (`stop_running_agents`), not here, so a clear at this point would wipe the
         // first press's ids — or the ones it was about to note — and un-lodge runs the operator
@@ -589,6 +623,7 @@ impl PoolHold {
         // #942: and end the answer this key lands in. Bumped LAST, after the mark and the set are
         // in place, so a loop that reads the new number and stops can never see a half-made stop.
         self.answer_stop.fetch_add(1, Ordering::SeqCst);
+        press
     }
 
     /// #942: the answer-stop counter, read at the start of a round. Hand this value back to
@@ -596,6 +631,77 @@ impl PoolHold {
     #[must_use]
     pub fn answer_stop_generation(&self) -> u64 {
         self.answer_stop.load(Ordering::SeqCst)
+    }
+
+    /// #1064: the press is COMPLETE — the kill has landed and `still_running` is known. Publishes the
+    /// rest and wakes any request waiting on `press`.
+    ///
+    /// `still_running` REPLACES rather than merges (it is a state, see [`Self::set_stop_facts`]), and
+    /// it is written here rather than at the press because only the kill can answer it. The rows are
+    /// published at the press instead (see [`Self::stop`] and `set_stop_facts`), so a request built
+    /// during the kill already carries them.
+    pub fn finish_stop_facts(&self, press: u64, facts: StopFacts) {
+        self.set_stop_facts(facts);
+        self.facts_done.fetch_max(press, Ordering::SeqCst);
+        // The lock is taken only so the wait cannot miss the notification between its check and its
+        // sleep: `Condvar` releases it atomically.
+        let _held = self.stop_facts.lock();
+        self.facts_cond.notify_all();
+    }
+
+    /// #1064: the press counter as it stands, for the cell THIS hold is.
+    ///
+    /// A request asks the cell its agent holds, not the process-wide one: as soon as an agent carries
+    /// its own hold, a wait on the process cell is a wait on a different press, and a row that presses
+    /// its own cell would have the request waiting out the process cell's stale pending number.
+    #[must_use]
+    pub fn press_generation(&self) -> u64 {
+        self.facts_seq.load(Ordering::SeqCst)
+    }
+
+    /// #1064: whether the facts of `press` are still incomplete, WITHOUT blocking, on this cell.
+    #[must_use]
+    pub fn facts_pending(&self, press: u64) -> bool {
+        self.facts_done.load(Ordering::SeqCst) < press
+    }
+
+    /// #1064: wait, bounded, until the facts of press `press` are complete. `true` when they are.
+    ///
+    /// The bound is what a kill can take at most — its TERM grace and its KILL bound, taken for the
+    /// groups ended side by side rather than one after the other, so several commands do not add up.
+    /// On expiry the caller must speak the honest sentence: what is known, and that Jack is still
+    /// ending the rest. It must NOT say nothing is running, which is exactly what an unwaited request
+    /// used to say.
+    ///
+    /// This BLOCKS, so it must not be called from the thread that runs the kill. The kill is spawned
+    /// onto the runtime (see `stop_running_agents`), which is what keeps the reactor free.
+    #[must_use]
+    pub fn wait_for_facts(&self, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        // The press this call waits on is fixed at ENTRY: it is the newest one the request saw.
+        // Re-reading it inside the loop made the wait chase every press that started later, and a
+        // press whose kill never reports (in the tests, one that presses without a kill) then held
+        // every request until the bound and turned a settled sentence into the still-ending one.
+        let want = self.facts_seq.load(Ordering::SeqCst);
+        let Ok(mut held) = self.stop_facts.lock() else {
+            return false;
+        };
+        loop {
+            if self.facts_done.load(Ordering::SeqCst) >= want {
+                return true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            let Ok((next, timeout)) = self.facts_cond.wait_timeout(held, left) else {
+                return false;
+            };
+            held = next;
+            if timeout.timed_out() && self.facts_done.load(Ordering::SeqCst) < want {
+                return false;
+            }
+        }
     }
 
     /// #1044: record what the press ended. Written by `stop_running_agents` from the snapshot it took
@@ -620,6 +726,11 @@ impl PoolHold {
                 slot.not_started.push(title);
             }
         }
+        // #1064 point 2: a process still on the machine after the bounded kill. NOT merged like the
+        // rows: `ended` and `not_started` are history, but this is a STATE. The second press usually
+        // does end the survivor, so a merge would leave the lead and the screen line claiming
+        // STILL RUNNING about a process the second key killed. The newest press answers.
+        slot.still_running = facts.still_running;
         // The licence to say "nothing was running" is NOT merged: it is answered by this press's own
         // counters, and the slot only stays entitled to it while nothing at all is held on record.
         // A later press that found nothing over an earlier press's ended rows must not claim it —
@@ -881,6 +992,9 @@ static PROCESS_HOLD: PoolHold = PoolHold {
     turn_told: AtomicBool::new(false),
     turn_reply_was_text: AtomicBool::new(false),
     stop_facts: std::sync::Mutex::new(None),
+    facts_seq: AtomicU64::new(0),
+    facts_done: AtomicU64::new(0),
+    facts_cond: std::sync::Condvar::new(),
 };
 
 /// The process hold, for a caller arming a pool with it.
@@ -969,13 +1083,42 @@ pub fn clear_session_dir() {
 
 /// #932: the ctrl+k half — stop every pool in this process. `at_seq` is the `seq` of the most
 /// recent operator prompt, recorded so a later one can lift the stop. Idempotent.
-pub fn stop_pool(at_seq: u64) {
-    PROCESS_HOLD.stop(at_seq);
+///
+/// Returns the PRESS NUMBER, which the caller quotes back to [`finish_stop_facts`] once its kill has
+/// landed. A request assembling in between waits on that number (see [`wait_for_stop_facts`]) rather
+/// than reading an empty or stale slot.
+#[must_use]
+pub fn stop_pool(at_seq: u64) -> u64 {
+    PROCESS_HOLD.stop(at_seq)
 }
 
 /// #1044: record what the press ended, on the process cell the request path reads.
 pub fn set_stop_facts(facts: StopFacts) {
     PROCESS_HOLD.set_stop_facts(facts);
+}
+
+/// #1064: the press is COMPLETE — publish the rest and wake the waiting request.
+pub fn finish_stop_facts(press: u64, facts: StopFacts) {
+    PROCESS_HOLD.finish_stop_facts(press, facts);
+}
+
+/// #1064: the press counter as it stands. A request reads this BEFORE shaping anything, so it waits
+/// only for a press that started before it and never for one that has not happened yet.
+#[must_use]
+pub fn press_generation() -> u64 {
+    PROCESS_HOLD.facts_seq.load(Ordering::SeqCst)
+}
+
+/// #1064: wait, bounded, for the facts of the NEWEST press. See [`PoolHold::wait_for_facts`].
+#[must_use]
+pub fn wait_for_stop_facts(bound: Duration) -> bool {
+    PROCESS_HOLD.wait_for_facts(bound)
+}
+
+/// #1064: whether the facts of `press` are still incomplete, WITHOUT blocking.
+#[must_use]
+pub fn stop_facts_pending(press: u64) -> bool {
+    PROCESS_HOLD.facts_done.load(Ordering::SeqCst) < press
 }
 
 /// #942: the answer-stop counter as an answer's round started. Read it once per round, then ask
@@ -2017,6 +2160,57 @@ mod tests {
         assert!(
             !hold.claim_turn_sentence(),
             "a second press inside the same stop is the same sentence"
+        );
+    }
+
+    /// #1064 point 2: `still_running` is a STATE; the rows are history.
+    ///
+    /// The second key usually does end the survivor. A merge kept the first press's pid, so the lead
+    /// and the screen line went on saying STILL RUNNING about a process the second press had killed.
+    /// `ended` is history and must keep BOTH presses' rows.
+    #[test]
+    fn a_second_press_replaces_still_running_and_keeps_the_rows() {
+        let hold = PoolHold::new();
+        hold.stop(1);
+        hold.set_stop_facts(StopFacts {
+            ended: vec![EndedRun {
+                title: "helper-a".into(),
+                command: Some("sleep 7".into()),
+                secs: 0,
+                ending: false,
+            }],
+            found_nothing: false,
+            not_started: Vec::new(),
+            still_running: vec![StillRunning {
+                command: "sleep 7".into(),
+                pid: 7,
+            }],
+        });
+
+        hold.stop(2);
+        hold.set_stop_facts(StopFacts {
+            ended: vec![EndedRun {
+                title: "helper-b".into(),
+                command: Some("sleep 8".into()),
+                secs: 0,
+                ending: false,
+            }],
+            found_nothing: false,
+            not_started: Vec::new(),
+            still_running: Vec::new(),
+        });
+
+        let facts = hold.stop_facts().expect("a press is recorded");
+        assert!(
+            facts.still_running.is_empty(),
+            "the newest press is the state and it found nothing left: {:?}",
+            facts.still_running
+        );
+        assert_eq!(
+            facts.ended.len(),
+            2,
+            "the rows are history and keep both presses: {:?}",
+            facts.ended
         );
     }
 
