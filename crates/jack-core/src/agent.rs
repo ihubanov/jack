@@ -30688,6 +30688,19 @@ mod tests {
 
     /// An agent whose done-check is armed over `criteria`, with a scripted reply that claims done
     /// while citing nothing — so every criterion it does not drop is a refusal.
+    /// #1078 point 5: a row that is not ABOUT the empty-reply ladder must not pay it.
+    ///
+    /// When a stub script runs dry the core receives a stop-reason-less transport empty and rides
+    /// [`EMPTY_REPLY_RETRY_WAITS_MS`] — 5 + 15 + 30 + 60 s — before the turn can end. Rows sat the
+    /// whole 110 s out for a fact that has nothing to do with the schedule, and it is paid PER ROW:
+    /// timed alone, each one spends the full ladder at zero CPU, blocked in `futex_wait`, and the
+    /// five hardest summed 551 s. A row that DOES judge the schedule goes through
+    /// `retry_sleep_default` and is untouched by this.
+    fn no_ladder(mut agent: Agent) -> Agent {
+        agent.retry_sleep = |_| {};
+        agent
+    }
+
     fn stop_check_agent(
         reply: &str,
         criteria: Vec<crate::verify::DerivedCriterion>,
@@ -30711,27 +30724,29 @@ mod tests {
             },
         );
         (
-            Agent::new(
-                Box::new(handle.clone()),
-                AgentConfig {
-                    model: "stub-model".into(),
-                    verify: crate::verify::VerificationSettings {
-                        gate: true,
-                        done_check: true,
-                        ..crate::verify::VerificationSettings::default()
+            no_ladder(
+                Agent::new(
+                    Box::new(handle.clone()),
+                    AgentConfig {
+                        model: "stub-model".into(),
+                        verify: crate::verify::VerificationSettings {
+                            gate: true,
+                            done_check: true,
+                            ..crate::verify::VerificationSettings::default()
+                        },
+                        // The refusal count is the assertion, so a turn cap would mask it.
+                        max_turns: None,
+                        ..Default::default()
                     },
-                    // The refusal count is the assertion, so a turn cap would mask it.
-                    max_turns: None,
-                    ..Default::default()
-                },
-            )
-            .with_graph_journal(Some(journal))
-            .with_graph_workers(execute, claims_dir)
-            .with_criteria_deriver(Some(
-                Arc::new(FixedDeriver(criteria)) as Arc<dyn crate::verify::CriteriaDeriver>
-            ))
-            // Its callers press the process-wide key and hold `pool_hold_cell()` meanwhile.
-            .on_the_process_hold(),
+                )
+                .with_graph_journal(Some(journal))
+                .with_graph_workers(execute, claims_dir)
+                .with_criteria_deriver(Some(
+                    Arc::new(FixedDeriver(criteria)) as Arc<dyn crate::verify::CriteriaDeriver>
+                ))
+                // Its callers press the process-wide key and hold `pool_hold_cell()` meanwhile.
+                .on_the_process_hold(),
+            ),
             handle,
         )
     }
@@ -32539,29 +32554,31 @@ mod tests {
             stub = stub.with_script(empty_round());
         }
         let provider = SharedStub::new(stub);
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                verify: crate::verify::VerificationSettings {
-                    // The gate AND the done-check: the surface rule only runs under `done_check`,
-                    // and `gate` is what makes the refusal a steer the model must answer.
-                    gate: true,
-                    done_check: true,
-                    ..crate::verify::VerificationSettings::default()
+        let agent = no_ladder(
+            Agent::new(
+                Box::new(provider.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    verify: crate::verify::VerificationSettings {
+                        // The gate AND the done-check: the surface rule only runs under `done_check`,
+                        // and `gate` is what makes the refusal a steer the model must answer.
+                        gate: true,
+                        done_check: true,
+                        ..crate::verify::VerificationSettings::default()
+                    },
+                    dispatch: DispatchSettings {
+                        headless: true,
+                        ..DispatchSettings::default()
+                    },
+                    // The refusal budget is the bound under test; a turn cap would mask it.
+                    max_turns: None,
+                    ..Default::default()
                 },
-                dispatch: DispatchSettings {
-                    headless: true,
-                    ..DispatchSettings::default()
-                },
-                // The refusal budget is the bound under test; a turn cap would mask it.
-                max_turns: None,
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![budget_tool("Bash")],
-            Box::new(AnyCountingRunner(Arc::new(AtomicUsize::new(0)))),
+            )
+            .with_tools(
+                vec![budget_tool("Bash")],
+                Box::new(AnyCountingRunner(Arc::new(AtomicUsize::new(0)))),
+            ),
         );
         let notices = NoticeObserver(std::sync::Mutex::new(Vec::new()));
 
@@ -32725,30 +32742,32 @@ mod tests {
                     .with_script(end_turn_script(reply));
             }
             let provider = SharedStub::new(stub);
-            let agent = Agent::new(
-                Box::new(provider.clone()),
-                AgentConfig {
-                    model: "stub-model".into(),
-                    verify: crate::verify::VerificationSettings {
-                        // `done_check` arms the derivation and `gate` makes a refusal a steer; the
-                        // switch under test is `waiting_end`, the interactive waiver of that steer.
-                        gate: true,
-                        done_check: true,
-                        waiting_end: true,
-                        ..crate::verify::VerificationSettings::default()
+            let agent = no_ladder(
+                Agent::new(
+                    Box::new(provider.clone()),
+                    AgentConfig {
+                        model: "stub-model".into(),
+                        verify: crate::verify::VerificationSettings {
+                            // `done_check` arms the derivation and `gate` makes a refusal a steer; the
+                            // switch under test is `waiting_end`, the interactive waiver of that steer.
+                            gate: true,
+                            done_check: true,
+                            waiting_end: true,
+                            ..crate::verify::VerificationSettings::default()
+                        },
+                        // The refusal budget is the bound here, so a turn cap would mask it.
+                        max_turns: None,
+                        ..Default::default()
                     },
-                    // The refusal budget is the bound here, so a turn cap would mask it.
-                    max_turns: None,
-                    ..Default::default()
-                },
-            )
-            .with_tools(
-                vec![read_file_tool()],
-                Box::new(StubToolRunner::returning("line 1")),
-            )
-            .with_criteria_deriver(Some(
-                Arc::new(ProcedureDeriver) as Arc<dyn crate::verify::CriteriaDeriver>
-            ));
+                )
+                .with_tools(
+                    vec![read_file_tool()],
+                    Box::new(StubToolRunner::returning("line 1")),
+                )
+                .with_criteria_deriver(Some(
+                    Arc::new(ProcedureDeriver) as Arc<dyn crate::verify::CriteriaDeriver>
+                )),
+            );
 
             let result = agent
                 .run(vec![Message {
@@ -36112,21 +36131,23 @@ mod tests {
         }]);
         let provider = SharedStub::new(provider);
 
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                max_turns: Some(ROUNDS as u32 + 1),
-                session_id: Some("sess-962-absent".into()),
-                context_window: Some(WINDOW),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool()],
-            Box::new(StubToolRunner::returning(big)),
-        )
-        .with_dynmem(Box::new(Hit));
+        let agent = no_ladder(
+            Agent::new(
+                Box::new(provider.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    max_turns: Some(ROUNDS as u32 + 1),
+                    session_id: Some("sess-962-absent".into()),
+                    context_window: Some(WINDOW),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![read_file_tool()],
+                Box::new(StubToolRunner::returning(big)),
+            )
+            .with_dynmem(Box::new(Hit)),
+        );
 
         agent.run(history.clone()).await.expect("the turn runs");
 
@@ -49536,18 +49557,20 @@ mod tests {
                 .with_script(empty_turn())
                 .with_script(empty_turn()),
         );
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool()],
-            Box::new(StubToolRunner::returning("line 1")),
-        )
-        .with_queued_prompts(queue.clone());
+        let agent = no_ladder(
+            Agent::new(
+                Box::new(provider.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![read_file_tool()],
+                Box::new(StubToolRunner::returning("line 1")),
+            )
+            .with_queued_prompts(queue.clone()),
+        );
 
         let observer = RecordingObserver::new();
         let result = agent
@@ -50634,21 +50657,23 @@ mod tests {
         }
         let provider = SharedStub::new(provider);
 
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                max_turns: Some(ROUNDS + 1),
-                session_id: Some("sess-220".into()),
-                context_window: Some(WINDOW),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool()],
-            Box::new(StubToolRunner::returning(big)),
-        )
-        .with_dynmem(Box::new(FixedRecall("the recalled memory text")));
+        let agent = no_ladder(
+            Agent::new(
+                Box::new(provider.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    max_turns: Some(ROUNDS + 1),
+                    session_id: Some("sess-220".into()),
+                    context_window: Some(WINDOW),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![read_file_tool()],
+                Box::new(StubToolRunner::returning(big)),
+            )
+            .with_dynmem(Box::new(FixedRecall("the recalled memory text"))),
+        );
 
         // One `run` per user turn; the transcript is carried forward, so the fold sees a growing
         // history with completed turns behind the live one.
@@ -50896,31 +50921,33 @@ mod tests {
         }
         let provider = SharedStub::new(provider);
 
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                max_turns: Some(2),
-                // #857: the spill is `<config-home>/tool-output/fold-<sess>-<idx>.txt`, and that
-                // directory is SHARED by every process with this HOME, not per-process. A fixed
-                // session id therefore gave two concurrent suites the same filenames, and the
-                // second writer truncates while the first is asserting — the read then found 0
-                // bytes for a 96k payload (`left: 0, right: 96000`, 3/18 under load, 0/50 alone).
-                // A process-unique session keeps this test's filenames its own without touching
-                // the process environment (which the fold itself reads).
-                session_id: Some(format!("sess-515-{}", std::process::id())),
-                context_window: Some(WINDOW),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool()],
-            Box::new(StubToolRunner::returning(huge.clone())),
-        )
-        // The whole-payload length below is asserted exactly, so the nudge (ON since #824) must not
-        // lengthen the stored result — a note here would be a fixture-dependent byte count.
-        .with_poll_nudge(no_nudge())
-        .with_dynmem(Box::new(FixedRecall));
+        let agent = no_ladder(
+            Agent::new(
+                Box::new(provider.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    max_turns: Some(2),
+                    // #857: the spill is `<config-home>/tool-output/fold-<sess>-<idx>.txt`, and that
+                    // directory is SHARED by every process with this HOME, not per-process. A fixed
+                    // session id therefore gave two concurrent suites the same filenames, and the
+                    // second writer truncates while the first is asserting — the read then found 0
+                    // bytes for a 96k payload (`left: 0, right: 96000`, 3/18 under load, 0/50 alone).
+                    // A process-unique session keeps this test's filenames its own without touching
+                    // the process environment (which the fold itself reads).
+                    session_id: Some(format!("sess-515-{}", std::process::id())),
+                    context_window: Some(WINDOW),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![read_file_tool()],
+                Box::new(StubToolRunner::returning(huge.clone())),
+            )
+            // The whole-payload length below is asserted exactly, so the nudge (ON since #824) must
+            // not lengthen the stored result — a note here would be a fixture-dependent byte count.
+            .with_poll_nudge(no_nudge())
+            .with_dynmem(Box::new(FixedRecall)),
+        );
 
         let mut history = vec![Message {
             role: Role::User,
@@ -56785,20 +56812,22 @@ mod tests {
             &["read_file"],
             "<available-deferred-tools>\n- web_search (args: q) — Search the web.\n</available-deferred-tools>",
         );
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool(), web_search_tool()],
-            Box::new(RecordingRunner {
-                calls: Arc::new(Mutex::new(Vec::new())),
-            }),
-        )
-        .with_tool_selector(selector.clone());
+        let agent = no_ladder(
+            Agent::new(
+                Box::new(provider.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![read_file_tool(), web_search_tool()],
+                Box::new(RecordingRunner {
+                    calls: Arc::new(Mutex::new(Vec::new())),
+                }),
+            )
+            .with_tool_selector(selector.clone()),
+        );
 
         let _ = agent
             .run(vec![Message {
@@ -56844,21 +56873,23 @@ mod tests {
         let run_with = |selector: Arc<ScriptedSelector>| {
             let provider = provider.clone();
             async move {
-                let agent = Agent::new(
-                    Box::new(provider.clone()),
-                    AgentConfig {
-                        model: "stub-model".into(),
-                        system: Some("BASE-PROMPT".into()),
-                        ..Default::default()
-                    },
-                )
-                .with_tools(
-                    vec![read_file_tool(), web_search_tool()],
-                    Box::new(RecordingRunner {
-                        calls: Arc::new(Mutex::new(Vec::new())),
-                    }),
-                )
-                .with_tool_selector(selector);
+                let agent = no_ladder(
+                    Agent::new(
+                        Box::new(provider.clone()),
+                        AgentConfig {
+                            model: "stub-model".into(),
+                            system: Some("BASE-PROMPT".into()),
+                            ..Default::default()
+                        },
+                    )
+                    .with_tools(
+                        vec![read_file_tool(), web_search_tool()],
+                        Box::new(RecordingRunner {
+                            calls: Arc::new(Mutex::new(Vec::new())),
+                        }),
+                    )
+                    .with_tool_selector(selector),
+                );
                 let _ = agent
                     .run(vec![Message {
                         role: Role::User,
@@ -57764,7 +57795,7 @@ mod tests {
                 stop_reason: StopReason::EndTurn,
             },
         ]));
-        let agent = Agent::new(
+        let agent = no_ladder(Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
                 model: "stub-model".into(),
@@ -57772,7 +57803,7 @@ mod tests {
                 response_language: None,
                 ..Default::default()
             },
-        );
+        ));
 
         // Digits and punctuation only: no script signal, so nothing to state. "ok" would be
         // two Latin letters and therefore real evidence — `language_pin`'s own no-signal test
@@ -57807,7 +57838,7 @@ mod tests {
                 stop_reason: StopReason::EndTurn,
             },
         ]));
-        let agent = Agent::new(
+        let agent = no_ladder(Agent::new(
             Box::new(provider.clone()),
             AgentConfig {
                 model: "stub-model".into(),
@@ -57815,7 +57846,7 @@ mod tests {
                 response_language: None,
                 ..Default::default()
             },
-        );
+        ));
 
         let _ = agent
             .run(vec![Message {
@@ -57923,20 +57954,22 @@ mod tests {
         );
         let calls = Arc::new(Mutex::new(Vec::new()));
         let selector = ScriptedSelector::new(&["read_file"], "");
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(
-            vec![read_file_tool(), web_search_tool()],
-            Box::new(RecordingRunner {
-                calls: calls.clone(),
-            }),
-        )
-        .with_tool_selector(selector);
+        let agent = no_ladder(
+            Agent::new(
+                Box::new(provider.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(
+                vec![read_file_tool(), web_search_tool()],
+                Box::new(RecordingRunner {
+                    calls: calls.clone(),
+                }),
+            )
+            .with_tool_selector(selector),
+        );
 
         let _ = agent
             .run(vec![Message {
@@ -62185,19 +62218,21 @@ mod tests {
             stub = stub.with_script(script);
         }
         let provider = SharedStub::new(stub);
-        let agent = Agent::new(
-            Box::new(provider.clone()),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(vec![bash_tool()], Box::new(RefusingRunner))
-        .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
-            nudge: false,
-            convert: true,
-        })
-        .with_wait_armer(armer);
+        let agent = no_ladder(
+            Agent::new(
+                Box::new(provider.clone()),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(vec![bash_tool()], Box::new(RefusingRunner))
+            .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+                nudge: false,
+                convert: true,
+            })
+            .with_wait_armer(armer),
+        );
         (agent, provider)
     }
 
@@ -62641,18 +62676,20 @@ mod tests {
     async fn nudge_only_run(runner: Box<dyn ToolRunner>) -> String {
         let provider =
             SharedStub::new(StubProvider::new(Quirks::VANILLA).with_script(bash_round(&[CI_LOOP])));
-        let agent = Agent::new(
-            Box::new(provider),
-            AgentConfig {
-                model: "stub-model".into(),
-                ..Default::default()
-            },
-        )
-        .with_tools(vec![bash_tool()], runner)
-        .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
-            nudge: true,
-            convert: false,
-        });
+        let agent = no_ladder(
+            Agent::new(
+                Box::new(provider),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    ..Default::default()
+                },
+            )
+            .with_tools(vec![bash_tool()], runner)
+            .with_poll_nudge(crate::poll_nudge::PollNudgeSettings {
+                nudge: true,
+                convert: false,
+            }),
+        );
         let run = agent
             .run_with(wait_task(), None)
             .await
