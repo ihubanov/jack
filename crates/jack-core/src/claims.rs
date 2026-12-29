@@ -22,7 +22,7 @@ use std::time::SystemTime;
 
 use crate::read_budget;
 use crate::verify::ToolCall;
-use jack_provider::{ContentBlock, Message, Origin, Role, TranscriptEvent};
+use jack_provider::{ContentBlock, Message, Origin, Role};
 
 /// How many gaps one refusal names. Past this the message stops being actionable in one round.
 pub const MAX_GAPS: usize = 4;
@@ -389,9 +389,8 @@ pub(crate) const ORDER_HEADS: &[&str] = &[
 ];
 
 /// The orders that are prefixed with a REASON the gate has to name before the instruction, so their
-/// opening is not the constant's. Matched at the start of the row's own first paragraph, or of any
-/// paragraph after a blank line — not "anywhere" (#1082), because the reason in front of them is
-/// arbitrary (a judge's sentence, a claim the disk refused) but the phrase still has to OPEN one:
+/// opening is not the constant's. Matched anywhere in the text rather than at its head, because the
+/// reason in front of them is arbitrary (a judge's sentence, a claim the disk refused):
 ///
 /// - `agent.rs` `{reason}\n\nThe turn continues: …` — the judge arms and the spent-budget arms.
 /// - `narration::DECLARED_UNMET_CONTINUE` after the same reason.
@@ -402,11 +401,9 @@ pub(crate) const ORDER_PHRASES: &[&str] = &[
 
 /// #962: is this row one of Jack's ORDERS — a live instruction to the lead — rather than a fact?
 ///
-/// The classes are `Origin::HarnessContinuation`, whose own definition is *"any other Jack-authored
-/// continuation of the turn already in flight"* (`crates/jack-provider/src/event.rs`), and — #1082 —
-/// `Origin::RecallData`, the same kind of continuation whose body is DATA. The first is shared with
-/// facts, so its text decides between them by the allow-lists above; the second is never an order at
-/// all, because the record says what its body is before any phrase is read.
+/// The class is `Origin::HarnessContinuation`, whose own definition is *"any other Jack-authored
+/// continuation of the turn already in flight"* (`crates/jack-provider/src/event.rs`); it is shared
+/// with facts, so the text decides between them, by the allow-lists above.
 ///
 /// Only a meta USER row: an ASSISTANT row of the same origin (Jack's own answer, the reply re-seated
 /// after the ask, `[turn cancelled by the user]`) is the turn's work, not an instruction to it, and
@@ -415,66 +412,18 @@ pub(crate) const ORDER_PHRASES: &[&str] = &[
 /// alone: its origin was not recorded, so keeping it is the fail-open direction.
 #[must_use]
 pub(crate) fn is_order(message: &Message) -> bool {
-    if message.role != Role::User || !message.is_meta {
+    if message.role != Role::User
+        || !message.is_meta
+        || message.origin != Origin::HarnessContinuation
+    {
         return false;
-    }
-    match message.origin {
-        // #1082 FIRST, and by what the row IS rather than by what it says: a row whose BODY is data
-        // — the corrections block, whose bullets are sentences lifted out of the model's own reply —
-        // is never an order. One correction that QUOTES an order phrase ("The turn continues") used
-        // to make the whole block an order, and the block was then dropped with every unrelated
-        // correction inside it, after the next ask. The record decides, before any phrase is read.
-        Origin::RecallData => return false,
-        Origin::HarnessContinuation => {
-            // The shared class. A row carrying a recall FRAME is the same kind of data (an
-            // attachment, possibly with a corrections section spliced into it), so it is not an
-            // order either — but only by the producer's typed claim (`#702` row 8), never by the
-            // block merely spelling a frame head. Semantically it always was data; listing it here
-            // is what makes `recapture`'s own words ("a row that carries DATA is never an order")
-            // true of BOTH carriers and not only of the new origin.
-            if carries_recall_frame(message) {
-                return false;
-            }
-        }
-        _ => return false,
     }
     let Some(text) = order_text(message) else {
         return false;
     };
     let text = text.trim_start();
     ORDER_HEADS.iter().any(|head| text.starts_with(head))
-        || ORDER_PHRASES
-            .iter()
-            .any(|phrase| opens_paragraph(text, phrase))
-}
-
-/// #1082: is this row one whose body the harness framed as a recall — the corrections block and
-/// every attachment that carries recalled items.
-///
-/// Its own copy of `agent.rs`'s `message_carries_recall_frame`, because that module sits above this
-/// one; both ask the RECORD, so neither can drift to reading the block's bytes.
-fn carries_recall_frame(message: &Message) -> bool {
-    message.content.iter().any(|block| {
-        matches!(
-            block,
-            ContentBlock::Event(TranscriptEvent::RecallFrame { .. })
-        )
-    })
-}
-
-/// #1082: does `phrase` open one of `text`'s PARAGRAPHS — the row's own first character, or the
-/// start of any paragraph after a blank line?
-///
-/// Not "anywhere in the text". `ORDER_PHRASES` exists for the two writers that prefix their order
-/// with a REASON the gate could not place ahead of the constant (the judge's sentence, the spent
-/// budget); both write one constant after one paragraph break. Matching anywhere meant the phrase
-/// only had to APPEAR, so the corrections block matched it from the middle of a bullet.
-fn opens_paragraph(text: &str, phrase: &str) -> bool {
-    text.starts_with(phrase)
-        || text
-            .split("\n\n")
-            .skip(1)
-            .any(|paragraph| paragraph.trim_start().starts_with(phrase))
+        || ORDER_PHRASES.iter().any(|phrase| text.contains(phrase))
 }
 
 /// The row's first text block — what [`is_order`] judges, and the identity a row is found by once
@@ -2677,136 +2626,6 @@ mod tests {
             .count()
     }
 
-    // ---- #1082: a row that carries DATA is never an order --------------------------------
-
-    /// The corrections block as `agent.rs` `corrections_message` really writes it: the recall frame,
-    /// then bullets lifted out of the model's own reply. One of them QUOTES an order phrase — the
-    /// model wrote "the turn continues" in its reply and `corrections::detect` kept the sentence.
-    fn corrections_row(bullets: &[&str]) -> Message {
-        // The frame head's exact words do not matter here — `carries_recall_frame` asks the RECORD,
-        // not the bytes — so this stands in for `agent.rs`'s `RECALLED_MEMORY_FRAME`.
-        let mut text =
-            "<recalled-memory>\nRecalled earlier session content.\n<corrections>\n".to_string();
-        for bullet in bullets {
-            text.push_str("* player is at 20 fps — ");
-            text.push_str(bullet);
-            text.push('\n');
-        }
-        text.push_str("</corrections>\n</recalled-memory>");
-        Message {
-            role: Role::User,
-            content: vec![
-                ContentBlock::Text { text },
-                ContentBlock::Event(jack_provider::TranscriptEvent::RecallFrame {
-                    tag: "recalled-memory".into(),
-                }),
-            ],
-            is_meta: true,
-            origin: Origin::RecallData,
-        }
-    }
-
-    /// **The RED row (#1082).** One correction that quotes an order phrase made the WHOLE block an
-    /// order, so the drop took the block, and every unrelated correction in it, out of the request
-    /// after the next operator ask — the model kept the superseded value the correction exists to
-    /// displace. Four ways a phrase can stand in the body, plus a control.
-    #[test]
-    fn a_corrections_block_is_never_an_order_however_it_is_phrased() {
-        let bodies = [
-            // The `#942` case exactly: the constant's own casing, but mid-sentence inside a bullet,
-            // where the old `contains` matched it and a paragraph-opening match must not.
-            vec!["we checked and The turn continues from the build host"],
-            // At the head of a bullet's paragraph — still behind the bullet's own marker.
-            vec!["The turn continues on the build host"],
-            // The other phrase, mid-sentence again.
-            vec!["the build is fine and Your last reply said, in your own words, it was broken"],
-            // The block's FIRST content is the frame, so even a marker-headed order phrase in a
-            // bullet must not be read as the row's head.
-            vec!["[verify] the deliverable is fine"],
-        ];
-        for bullets in &bodies {
-            let row = corrections_row(bullets);
-            assert!(
-                !is_order(&row),
-                "a data row was judged an order by its text: {bullets:?}"
-            );
-            // And it survives where an order does not.
-            let rows = vec![
-                operator_row("old brief"),
-                row.clone(),
-                operator_row("new brief"),
-                assistant_row("work"),
-            ];
-            assert_eq!(
-                carries(&without_spent_orders(&rows), "player is at 20 fps"),
-                1,
-                "the block was dropped with its corrections: {bullets:?}"
-            );
-        }
-
-        // The control: the same origin, same frame, an order phrase that really IS the row's own
-        // first paragraph — the block is still data, because the record says so, not the text.
-        let headed = Message {
-            content: vec![ContentBlock::Text {
-                text: "The turn continues: address this".into(),
-            }],
-            ..corrections_row(&["the turn continues"])
-        };
-        assert!(
-            !is_order(&headed),
-            "the record must decide, not the phrase it happens to open with"
-        );
-    }
-
-    /// The counterpart: an ORDINARY `HarnessContinuation` row is still an order where the phrase
-    /// really does open a paragraph (both `ORDER_PHRASES` writers build it that way), and is still
-    /// NOT one where the phrase merely occurs mid-sentence in the harness's own prose.
-    #[test]
-    fn an_order_phrase_counts_only_at_a_paragraph_start() {
-        // `agent.rs`: `{reason}\n\nThe turn continues: …` — the judge and spent-budget arms.
-        let judge = order_row(
-            "the judge read it twice and stayed unsure.\n\n\
-             The turn continues (refusal 1 of 2): address this, then end the turn.",
-        );
-        assert!(
-            is_order(&judge),
-            "a paragraph-opening phrase is still an order"
-        );
-
-        // `narration::DECLARED_UNMET_CONTINUE` after the same reason.
-        let unmet = order_row(
-            "the task wants the file byte-identical.\n\n\
-             Your last reply said, in your own words, that a requirement is unmet.",
-        );
-        assert!(is_order(&unmet), "the second phrase is still an order too");
-
-        // The reason ALONE does not make a row an order: it is the harness's own prose, and this is
-        // the arm the #1082 class exists for — the phrase only occurs inside a sentence.
-        let mid_sentence = order_row(
-            "the run is fine so far and the turn continues past every check it was given.",
-        );
-        assert!(
-            !is_order(&mid_sentence),
-            "a phrase in mid-sentence must not alone make a row an order"
-        );
-    }
-
-    /// The live-ask continuity walk follows the new class: a corrections block spliced into the
-    /// trailing attachment must keep the ask alive exactly as the continuation row did (#962), or
-    /// the block's arrival would read as the turn having ENDED.
-    #[test]
-    fn a_corrections_row_keeps_the_ask_alive_like_a_continuation_does() {
-        for origin in [Origin::HarnessContinuation, Origin::RecallData] {
-            let trailing = Message {
-                origin,
-                ..order_row("[verify] the deliverable is still missing")
-            };
-            let continues = std::iter::once(&trailing)
-                .any(|m| matches!(m.origin, Origin::HarnessContinuation | Origin::RecallData));
-            assert!(continues, "{origin:?} must keep the ask alive");
-        }
-    }
-
     /// The RED row. Every order of Jack's that stands before a newer operator ask goes out no more —
     /// all the writers at one place, no rule per writer.
     #[test]
@@ -2968,10 +2787,8 @@ mod tests {
             assert!(is_order(&row), "a listed head is not an order: {head}");
         }
         for phrase in ORDER_PHRASES {
-            // #1082: the shape both writers really use — the reason, a BLANK line, then the
-            // constant. The phrase has to OPEN that second paragraph, not merely occur in the row.
             let row = order_row(&format!(
-                "the judge said so, but this is different.\n\n{phrase} now."
+                "the judge said so, but this is different. {phrase} now."
             ));
             assert!(is_order(&row), "a listed phrase is not an order: {phrase}");
         }

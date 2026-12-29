@@ -119,6 +119,15 @@ pub struct Facts {
     /// block that builds a tool set — so the LEAD lost every background route in its own guidance.
     /// A helper genuinely has none, so it is `false` there.
     pub dispatched: bool,
+    /// **#1088** — whether the tool set behind this prompt holds `Monitor`. Read only when
+    /// [`Facts::dispatched`] is `false`: the helper paragraph names `Monitor` on that answer alone,
+    /// and every read-only type (`Explore`, `Plan`, `verification`, …) has it removed by its
+    /// allowlist, so without this the helper was sent to a tool it does not hold.
+    ///
+    /// Filled by the caller from the allowlist it just resolved (`subagents::build`). `false` is
+    /// both the read-only answer and the safe default: a paragraph that omits a tool always
+    /// describes something the helper can do, one that names a missing tool can send it nowhere.
+    pub monitor_tool: bool,
 }
 
 /// One memory / persistent-instruction file (**P-12**), injected verbatim under a path marker.
@@ -841,10 +850,11 @@ fn output_efficiency(_: &Facts) -> String {
 ///
 /// It replaces the lead's text from `**Pick the watcher by what the` to `are stopping.` and names
 /// none of `WatchOutput` or `run_in_background`, because a helper has neither (its `WatchOutput` is
-/// the unwired registration and its `Bash` has no such parameter). `Monitor` stays, because it
-/// really does work here: the child factory hands the child the session's own sink, so an armed
-/// script wakes it exactly as it wakes the lead. The route out otherwise is a bounded wait.
-const WATCHER_FOREGROUND: &str = "**Keep the wait bounded, or say you are stopping.** There is no \
+/// the unwired registration and its `Bash` has no such parameter). `Monitor` stays, because the
+/// child factory wires it: the child gets the session's own sink, so an armed script wakes it
+/// exactly as it wakes the lead. **#1088**: that is only true for the types whose allowlist keeps
+/// `Monitor` — a read-only helper gets [`WATCHER_FOREGROUND_NO_MONITOR`] instead.
+pub(crate) const WATCHER_FOREGROUND: &str = "**Keep the wait bounded, or say you are stopping.** There is no \
 background dispatcher here — a `run_in_background` shell is not offered and nothing reports a job \
 you leave behind — so a job that outlives the call is gone from view. Either arm a `Monitor` around \
 it, which does wake you, or keep watching with a bounded FOREGROUND wait: put the longest `timeout` \
@@ -859,10 +869,29 @@ promising a wake-up.";
 /// in place of the watcher paragraph. The swap is textual because the spec text is pinned verbatim
 /// by the tests below, so the lead's bytes must not change.
 ///
+/// **#1088** — the watcher paragraph on its own, for a prompt that has no `# Operating discipline`
+/// section at all: a spawned helper, whose system text is its definition's prompt plus the trailer.
+///
+/// Before this, `Facts::dispatched = false` was set on every child, but nothing rendered the
+/// discipline on that path, so the swap was dead text for exactly the agents it was written for —
+/// the helper got neither the lead's paragraph nor the replacement. `monitor_tool` picks the
+/// spelling: `true` may name `Monitor` (the factory wires it), `false` must not.
+#[must_use]
+pub fn watcher_guidance(monitor_tool: bool) -> String {
+    if monitor_tool {
+        WATCHER_FOREGROUND.to_string()
+    } else {
+        WATCHER_FOREGROUND_NO_MONITOR.to_string()
+    }
+}
+
 /// The answer comes from [`Facts::dispatched`], carried by the caller that built the prompt — not
 /// from a process-wide cell. `_` used to ignore the facts here, and the cell read "no dispatcher"
 /// at this point for the LEAD too (this renders at assembly, while the cell was only ever set
 /// inside the tool-set build), so every lead was handed the helper's foreground guidance.
+///
+/// **#1088**: which helper paragraph is chosen is then the TOOLS' answer, not `dispatched`'s alone
+/// — see [`Facts::monitor_tool`] and [`watcher_guidance`].
 fn operating_discipline(facts: &Facts) -> String {
     if facts.dispatched {
         return SPEC_OPERATING_DISCIPLINE.to_string();
@@ -873,8 +902,27 @@ fn operating_discipline(facts: &Facts) -> String {
     let tail = rest
         .split_once("are stopping.")
         .expect("the watcher paragraph has its end");
-    format!("{before}{WATCHER_FOREGROUND}{}", tail.1)
+    let paragraph = if facts.monitor_tool {
+        WATCHER_FOREGROUND
+    } else {
+        WATCHER_FOREGROUND_NO_MONITOR
+    };
+    format!("{before}{paragraph}{}", tail.1)
 }
+
+/// **#1088** — the same paragraph for a helper whose allowlist has no `Monitor`. The `#1024` text
+/// above names `Monitor` on the strength of the child factory wiring it, but every read-only type
+/// — `Explore` (what auto-dispatch picks most), `Plan`, `verification`, `incident-debug`,
+/// `jack-guide` — removes it again in the allowlist, so the helper is sent to a tool it does not
+/// hold and falls back to re-running or gives up. The bounded wait is the only route left, so it is
+/// the only route named.
+pub(crate) const WATCHER_FOREGROUND_NO_MONITOR: &str =
+    "**Keep the wait bounded, or say you are stopping.** \
+There is no background dispatcher here — a `run_in_background` shell is not offered and nothing \
+reports a job you leave behind — so a job that outlives the call is gone from view. Keep watching \
+with a bounded FOREGROUND wait: put the longest `timeout` that fits on the command, the maximum if \
+the job truly needs it, and read the output when it returns. When even the maximum would not cover \
+it, say so and name who must resume it rather than promising a wake-up.";
 
 /// §2.9 `# Session-specific guidance`. Dynamic (assembled from the applicable bullets); the standard
 /// profile's set is the fence verbatim, so it reads no per-session fact here.

@@ -417,6 +417,8 @@ pub(crate) fn build_facts(cfg: &SessionConfig) -> Facts {
         // #1024: a session's own runner wires a dispatcher (`with_background`), so every background
         // sentence in its guidance is true for it.
         dispatched: true,
+        // #1088: and the lead's set carries `Monitor`, so the paragraph it renders may name it.
+        monitor_tool: true,
         cwd: cfg.cwd.display().to_string(),
         is_git: is_git(&cfg.cwd),
         is_worktree: is_worktree(&cfg.cwd),

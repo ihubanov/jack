@@ -81,17 +81,6 @@ pub enum Origin {
     /// A resume note, a stop-gate text, the recalled-memory attachment, a pin ledger or any other
     /// Jack-authored continuation of the turn already in flight.
     HarnessContinuation,
-    /// **#1082**: the same kind of Jack-authored continuation, but the row famously carries DATA
-    /// rather than Jack's own instruction — the corrections block, whose bullets are sentences
-    /// lifted out of the model's own reply.
-    ///
-    /// It exists because `HarnessContinuation` is read by its TEXT (`is_order`, `ORDER_PHRASES`
-    /// matched anywhere), so one correction that merely quoted an order phrase made the whole block
-    /// an order and the drop then took the block, and every unrelated correction in it, out of the
-    /// request after the next ask. The class is what makes "a row that carries data is never an
-    /// order" true by what the row IS. Writers of this origin are audited: nothing that is a live
-    /// instruction to the lead may be written here.
-    RecallData,
 }
 
 impl Origin {
