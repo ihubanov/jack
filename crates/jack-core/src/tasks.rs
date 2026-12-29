@@ -1350,6 +1350,16 @@ impl TaskRegistry {
         self.cancels.lock_ok().get(id).cloned()
     }
 
+    /// #1044: drop the cancellation token for `id`, so a later [`Self::cancel`] on it is refused.
+    ///
+    /// Models the moment a run is already ENDING: its row is still live in the snapshot a press
+    /// took, but the token is gone, so `cancel` answers `false`. The press has to name that run as
+    /// ENDED — it was live a moment ago — and not as one that never began.
+    #[doc(hidden)]
+    pub fn forget_cancel(&self, id: &str) {
+        self.cancels.lock_ok().remove(id);
+    }
+
     /// Everything registered, in spawn order.
     #[must_use]
     pub fn snapshot(&self) -> Vec<TaskEntry> {

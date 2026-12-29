@@ -63,6 +63,13 @@ pub fn session_registered() {
     });
 }
 
+/// #1044: start a test from an EMPTY wait set. This registry is process-global, so a row left by
+/// one test would be named by the next press.
+#[doc(hidden)]
+pub fn reset_for_test() {
+    with(|slot| *slot = Some(Vec::new()));
+}
+
 /// A wait has begun. `kind` is the row's prefix (`watch`, `monitor`, `agent`); `id` keys it so the
 /// matching [`settled`] removes exactly this one. `group` is the wait's process group where it has
 /// one, so [`sweep`] can reap the entry by liveness as well as by its terminal transition.
@@ -90,6 +97,68 @@ pub fn settled(id: &str) {
             waits.retain(|w| w.id != id);
         }
     });
+}
+
+/// #1044 point 1: one held wait as the press reads it, where the sentence needs what it was.
+pub struct HeldWait {
+    /// The wait's own id, so the press can note it as ended before it kills it.
+    pub id: String,
+    /// The row's prefix — `watch`, `monitor` or `agent`.
+    pub kind: &'static str,
+    /// What was armed: a watch's description, a background shell's description.
+    pub what: String,
+    /// Whole seconds it had been held when the press read it.
+    pub secs: u64,
+    /// The wait's process group, where it has one. A press matches a live foreground command to the
+    /// wait it belongs to through the group of that command's PARENT (see
+    /// [`crate::bash::foreground_owner`]), so a helper's own command is folded into the helper's row
+    /// instead of standing beside it as a second one.
+    pub group: Option<u32>,
+}
+
+/// #1044 point 1: every held wait, with what it is.
+///
+/// The registry does not hold these: a lead's own foreground command and a helper's are process
+/// groups here, and a monitor is armed here too. A press that only read the registry filled no fact
+/// for them and then said "nothing was running" over a command that was running. Read before the
+/// kill, like every other liveness read — a wait's own terminal transition clears it.
+#[must_use]
+pub fn held() -> Vec<HeldWait> {
+    let now = epoch_secs();
+    with(|slot| {
+        slot.as_ref()
+            .map(|waits| {
+                waits
+                    .iter()
+                    .map(|wait| HeldWait {
+                        id: wait.id.clone(),
+                        kind: wait.kind,
+                        what: wait.what.clone(),
+                        secs: now.saturating_sub(wait.since),
+                        group: wait.group,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// #1044 point 3: the ids of EVERY held wait, with or without a process group.
+///
+/// [`killable_ids`] answers "what will the kill actually end", which is the right question for
+/// noting and killing but the wrong one for COUNTING: a watch is armed at its registry push and only
+/// forks its command a moment later, so there is a window in which it is live and has no group yet.
+/// A key landing in that window said `nothing is running` over a command that was just starting.
+///
+/// Read before the press's cancel, like every other liveness read — a wait's own terminal transition
+/// clears it.
+#[must_use]
+pub fn live_ids() -> Vec<String> {
+    with(|slot| {
+        slot.as_ref()
+            .map(|waits| waits.iter().map(|w| w.id.clone()).collect())
+            .unwrap_or_default()
+    })
 }
 
 /// #942 v2 point 5: the ids of held waits that HAVE a process group — the ones [`kill_live_children`]

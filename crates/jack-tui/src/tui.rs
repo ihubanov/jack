@@ -889,6 +889,18 @@ struct AgentRow {
 }
 
 impl AgentRow {
+    /// #1044: the operator ENDED this run rather than it finishing — the mark `cancelled` and the
+    /// grey tick key on it.
+    ///
+    /// A cancelled child reports `ok` (the stop is the operator's, the partial findings are real),
+    /// so `finished` alone cannot tell it from a child that answered, and the row said `done` beside
+    /// a green tick on a 601-second job killed at 25. #120 fixed the subtask row for the same reason
+    /// and left this line; the marker it rides (`SUBTASK_CANCELLED_DETAIL` in `fail_detail`) is
+    /// exactly what both rows read, so the two can no longer disagree.
+    fn was_cancelled(&self) -> bool {
+        self.fail_detail.as_deref() == Some(crate::SUBTASK_CANCELLED_DETAIL)
+    }
+
     /// Seconds drawn in the tree: the run's real duration once it finished, its age while live.
     fn elapsed_secs(&self) -> f64 {
         let end = self.finished_at.unwrap_or_else(Instant::now);
@@ -8842,6 +8854,11 @@ impl<B: Backend> TuiUi<B> {
             // verdict the renderer is not entitled to give.
             None if agent.settled => "wrapping up",
             None => "running",
+            // #1044: a job the operator ENDED reports `ok` — the stop is theirs and the partial
+            // findings are real — and carries the cancelled marker in `fail_detail`. Without this
+            // arm it read `done`, beside a green tick, on a 601-second command killed at 25. The
+            // same repair #120 made for the subtask row, on the line that was left.
+            Some(true) if agent.was_cancelled() => "cancelled",
             Some(true) => "done",
             Some(false) => agent.fail_detail.as_deref().unwrap_or("failed"),
         };
@@ -9049,6 +9066,14 @@ impl<B: Backend> TuiUi<B> {
                             agent.tools
                         ),
                         plain,
+                    ),
+                    Some(true) if agent.was_cancelled() => (
+                        format!(
+                            "\u{25cc} {:.0}s \u{b7} {} tools",
+                            agent.elapsed_secs(),
+                            agent.tools
+                        ),
+                        dim,
                     ),
                     Some(true) => (
                         format!(
@@ -18229,6 +18254,64 @@ mod tests {
         assert!(
             text.contains("1 cancelled, 1 done") || text.contains("1 done, 1 cancelled"),
             "the footer says one row was cancelled and one answered: \n{text}"
+        );
+    }
+
+    /// #1044 point 2: the agent LINE takes the same cancelled mark the subtask row took in #120.
+    ///
+    /// The installed build drew `⇢ agent:general-purpose "Run python3 sleep 601 …" · Bash … ✔ 25s ·
+    /// 11 tools` — a 601-second job the key ended after 25 — because the row keyed its mark on `ok`
+    /// alone, and a key-ended child reports `ok`. The control here is the whole point: a child that
+    /// FINISHED before the key carries no marker and keeps its green tick.
+    #[tokio::test]
+    async fn a_key_ended_agent_row_loses_its_green_tick_and_a_finished_one_keeps_it() {
+        let ui = TuiUi::new(TestBackend::new(200, 24));
+        ui.emit(UiEvent::TurnStarted { turn: 1 }).await;
+        for (id, label) in [
+            ("spawn-1", "run the 601 second job"),
+            ("spawn-2", "read the config"),
+        ] {
+            ui.emit(UiEvent::AgentStarted {
+                agent_id: id.into(),
+                kind: "general-purpose".into(),
+                label: label.into(),
+            })
+            .await;
+        }
+
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-1".into(),
+            ok: true,
+            detail: Some(crate::SUBTASK_CANCELLED_DETAIL.into()),
+        })
+        .await;
+        ui.emit(UiEvent::AgentFinished {
+            agent_id: "spawn-2".into(),
+            ok: true,
+            detail: None,
+        })
+        .await;
+
+        let text = frame(&ui);
+        let row = |needle: &str| {
+            text.lines()
+                .find(|line| line.contains(needle))
+                .map(str::to_string)
+                .unwrap_or_else(|| panic!("no agent row for {needle}: \n{text}"))
+        };
+        let ended = row("run the 601 second job");
+        assert!(
+            !ended.contains('\u{2714}'),
+            "a job the key ended must not wear the green tick: {ended}"
+        );
+        assert!(
+            ended.contains('\u{25cc}'),
+            "it wears the cancelled mark #120 gave the subtask row: {ended}"
+        );
+        let finished = row("read the config");
+        assert!(
+            finished.contains('\u{2714}'),
+            "a child that finished before the key keeps its tick: {finished}"
         );
     }
 

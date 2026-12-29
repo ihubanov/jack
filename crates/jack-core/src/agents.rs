@@ -4526,6 +4526,21 @@ pub struct BackgroundJob {
 /// report. Names what happened rather than leaving an empty failure.
 pub const SUBAGENT_INTERRUPTED_DETAIL: &str = "interrupted before it reported";
 
+/// #1044: the detail a child's row carries when the OPERATOR ended it, rather than the child
+/// finishing.
+///
+/// The row takes its verdict from `ok` and its reason from `detail`, and a key-ended child reports
+/// `ok` — the stop is the operator's and the partial findings are real. So `detail` is the only
+/// channel that can say a run did not finish, and without it a 601-second job killed at 25 drew the
+/// green tick where a `─── 25s` row belonged. #120 fixed exactly this for the subtask row.
+///
+/// The VALUE is `jack_tui::SUBTASK_CANCELLED_DETAIL`'s, on purpose: `jack-core` cannot name that
+/// constant without taking `jack-tui` (and ratatui with it) as a dependency, and the tree keys both
+/// rows on this one string. Copying it is what makes the two rows unable to disagree; the text is
+/// never drawn (both rows render the word `cancelled`), so it reads `Esc` for a key stop without a
+/// false claim on screen.
+pub const ENDED_BY_KEY_DETAIL: &str = "stopped by Esc";
+
 /// #501: closes a sub-agent's tree row when the executor holding it goes away.
 ///
 /// [`crate::tasks::TaskExitGuard`] (#462) closes the *registry* entry at a dropped future's true
@@ -5170,12 +5185,35 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             Ok(result) => final_report(result),
             Err(err) => subagent_error(err),
         };
+        // #371: the child ended because its token fired, not because it finished its work. The
+        // entry closes `Cancelled`, and a child that produced no text says so instead of folding
+        // an empty report — the same wording the background dispatcher uses at its join.
+        let cancelled = match &cancel {
+            Some(token) => token.is_cancelled(),
+            None => false,
+        };
+        // #942 review: was it the OPERATOR's ctrl+k that ended this child, rather than a finished
+        // work, a spent budget, or Esc? `stopped_run_held` is exactly that question — the key notes
+        // every run it cancels, and the hold is spent only when the report has been delivered, so it
+        // is still held while this report is being built. A report that says "cancelled" reads as a
+        // failure the lead should retry; the operator ended it on purpose, so it must say so.
+        let stopped_by_key = cancelled && jack_graph::workers::stopped_run_held(&agent_id);
         if let Some(observer) = &self.observer {
             // #295 U3, one layer out: on a failed run `last_message` IS the `subagent_error`
             // text, so hand it on instead of the bare bool. A successful run passes `None` —
             // its `last_message` is the child's report, which is not a failure reason and must
             // not be stored as one.
-            let detail = run.is_err().then_some(last_message.as_str());
+            //
+            // #1044 point 2: except a run the KEY ended. It reports `ok` — the stop is the
+            // operator's and the partial findings are real — so `ok` alone cannot tell it from a
+            // child that answered, and its row wore the green tick on a 601-second job killed at
+            // 25. The marker is `detail` because that field is free exactly here; the tree already
+            // takes it for the subtask row (#120).
+            let detail = if stopped_by_key {
+                Some(ENDED_BY_KEY_DETAIL)
+            } else {
+                run.is_err().then_some(last_message.as_str())
+            };
             observer.subagent_finished(&agent_id, run.is_ok(), detail);
         }
         // #501: the join just closed the tree row itself, so the witness must not close it again.
@@ -5190,19 +5228,6 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
                 &last_message,
             );
         }
-        // #371: the child ended because its token fired, not because it finished its work. The
-        // entry closes `Cancelled`, and a child that produced no text says so instead of folding
-        // an empty report — the same wording the background dispatcher uses at its join.
-        let cancelled = match &cancel {
-            Some(token) => token.is_cancelled(),
-            None => false,
-        };
-        // #942 review: was it the OPERATOR's ctrl+k that ended this child, rather than a finished
-        // work, a spent budget, or Esc? `stopped_run_held` is exactly that question — the key notes
-        // every run it cancels, and the hold is spent only when the report has been delivered, so it
-        // is still held while this report is being built. A report that says "cancelled" reads as a
-        // failure the lead should retry; the operator ended it on purpose, so it must say so.
-        let stopped_by_key = cancelled && jack_graph::workers::stopped_run_held(&agent_id);
         match run {
             Ok(result) => {
                 // #723 (a): a child that spent its read budget and never wrote anything produced no
@@ -9139,6 +9164,105 @@ mod tests {
             tasks.snapshot()[0].status,
             crate::TaskStatus::Completed,
             "control: a finished child closes Completed"
+        );
+    }
+
+    /// #1044 point 2: a child the OPERATOR ended reports `ok` **with the cancelled marker**.
+    ///
+    /// The row a helper draws takes its verdict from `ok` and its reason from `detail`, and the join
+    /// passed `detail` only on error. A key-ended child therefore reached the tree as a plain
+    /// success and was drawn with the green tick — the reported `✔ 0s · 0 tools` on a job ended at
+    /// once, and `✔ 25s · 11 tools` on a 601-second command killed after 25. The marker is what
+    /// `SUBTASK_CANCELLED_DETAIL` is for the subtask row (#120); here it names who ended the run.
+    ///
+    /// The negative arm is the whole distinction: the SAME scripted success with no key note passes
+    /// no detail, so the fix cannot pass by marking every child.
+    #[tokio::test]
+    async fn a_key_ended_child_reports_the_cancelled_marker_and_a_finished_one_does_not() {
+        // --- ended by the key ------------------------------------------------
+        let tasks = crate::TaskRegistry::shared();
+        let entered = crate::tasks::CancelToken::new();
+        let log = std::sync::Arc::new(TreeLog::default());
+        let factory = {
+            let entered = entered.clone();
+            move |_spec: &SubagentSpec| {
+                Agent::new(
+                    Box::new(
+                        StubProvider::new(Quirks::VANILLA)
+                            .with_script(write_call_turn())
+                            .with_script(text_turn("done")),
+                    ),
+                    crate::AgentConfig::default(),
+                )
+                .with_tools(
+                    Vec::new(),
+                    Box::new(BlockingWrite {
+                        entered: entered.clone(),
+                        // Never released: only the cancel ends the child, as ctrl+k does.
+                        release: None,
+                        wrote: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    }),
+                )
+            }
+        };
+        let spawner = SubagentRunner::new(factory)
+            .with_task_registry(tasks.clone())
+            .with_observer(std::sync::Arc::clone(&log) as std::sync::Arc<dyn TurnObserver>);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "run the 601 second job",
+            "prompt": "start it and wait",
+        }))
+        .unwrap();
+        let key = async {
+            entered.cancelled().await;
+            let id = tasks.snapshot()[0].id.clone();
+            // The key notes every run it ends, BEFORE the cancel — `stop_running_agents`' own order.
+            jack_graph::workers::note_stopped_run(&id);
+            assert!(
+                tasks.cancel(&id),
+                "the registered child must be cancellable"
+            );
+        };
+        let _ = tokio::join!(spawner.spawn(spec), key);
+
+        let rows = log.rows();
+        assert!(
+            rows.iter().any(|row| row
+                == &format!(
+                    "finish:{}:true:{ENDED_BY_KEY_DETAIL}",
+                    tasks.snapshot()[0].id
+                )),
+            "an ended child is `ok` AND carries the cancelled marker: {rows:?}"
+        );
+        jack_graph::workers::forget_stopped_run(&tasks.snapshot()[0].id);
+
+        // --- finished before the key, no note --------------------------------
+        let tasks = crate::TaskRegistry::shared();
+        let log = std::sync::Arc::new(TreeLog::default());
+        let factory = move |_spec: &SubagentSpec| {
+            Agent::new(
+                Box::new(
+                    StubProvider::new(Quirks::VANILLA)
+                        .with_script(text_turn("the bug is on line 7")),
+                ),
+                crate::AgentConfig::default(),
+            )
+        };
+        let spawner = SubagentRunner::new(factory)
+            .with_task_registry(tasks.clone())
+            .with_observer(std::sync::Arc::clone(&log) as std::sync::Arc<dyn TurnObserver>);
+        let spec = SubagentSpec::from_input(&serde_json::json!({
+            "description": "find the bug",
+            "prompt": "find the bug",
+        }))
+        .unwrap();
+        let _ = spawner.spawn(spec).await;
+
+        let rows = log.rows();
+        assert!(
+            rows.iter()
+                .any(|row| row == &format!("finish:{}:true", tasks.snapshot()[0].id)),
+            "a child that finished before the key keeps no marker, so its tick stays: {rows:?}"
         );
     }
 

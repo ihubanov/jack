@@ -8202,7 +8202,7 @@ pub async fn run_interactive(
                             // ones too, because that is what a user pressing it mid-turn means.
                             // The turn itself keeps running.
                             Some(InputEvent::StopAgents) => {
-                                stop_running_agents(&*ui, &tasks, &monitor_relay).await;
+                                stop_running_agents(&*ui, &tasks, &monitor_relay, graph_journal.as_ref()).await;
                             }
                             // #617: the background panel's stop key, pressed while a turn runs. The
                             // panel is reachable mid-turn, so the request has to be honoured here
@@ -8805,7 +8805,7 @@ pub async fn run_interactive(
             // #371: Ctrl-K at the idle composer stops every live child — background children the
             // turn's interrupt keys never reach, and any foreground child left over.
             InputEvent::StopAgents => {
-                stop_running_agents(&*ui, &tasks, &monitor_relay).await;
+                stop_running_agents(&*ui, &tasks, &monitor_relay, graph_journal.as_ref()).await;
             }
             // #617: the background panel's stop key. It names ONE row rather than the whole
             // session, which is what the panel was missing — see `stop_background_row`.
@@ -9460,6 +9460,7 @@ async fn stop_running_agents(
     ui: &dyn Ui,
     tasks: &jack_core::TaskRegistry,
     monitors: &crate::monitor_relay::MonitorRelay,
+    journal: Option<&jack_graph::Journal>,
 ) {
     // #942 review (1), THE ORDER: read liveness FIRST and put the MECHANISM in force before anything
     // is cancelled or killed. Cancelling first left a window: the cancelled helper's report wakes the
@@ -9469,22 +9470,69 @@ async fn stop_running_agents(
     // the mark is only honest when something was live.
     let snapshot = tasks.snapshot();
     let live_monitor_ids = monitors.live_ids();
-    #[cfg(unix)]
-    let live_killable = jack_tools::active_waits::killable_ids();
-    #[cfg(not(unix))]
-    let live_killable: Vec<String> = Vec::new();
+    // #1044 point 1: the FOREGROUND commands, read here with the rest of the liveness and before
+    // the mark. The lead's own `Bash` call is in no registry row and arms no wait, so a key over it
+    // alone read as `anything_live == false` — the pool was not stopped and the press counted as one
+    // that found nothing. The same vector is what fills its row in the facts below.
+    let live_foreground = jack_tools::live_foreground();
+    // #1044 point 3: EVERY held wait counts here, not only the killable (group-carrying) ones. A
+    // watch is armed at its registry push and forks a moment later, so in that window it is live,
+    // unkillable, and — counted by `killable_ids` — invisible, which is exactly the press that said
+    // `nothing is running` over a command just starting.
+    let live_waits = jack_tools::active_waits::live_ids();
     let anything_live = snapshot.iter().any(|entry| entry.status.is_live())
         || !live_monitor_ids.is_empty()
-        || !live_killable.is_empty();
+        || !live_waits.is_empty()
+        || !live_foreground.is_empty();
     if anything_live {
         jack_graph::workers::stop_pool(jack_core::queued_seq_now());
     }
     let mut stopped = 0usize;
+    // #1044: the facts of this moment, taken BEFORE the first cancel — the only window in which a
+    // row is still `Running` with its command and its clock on record. The lead is given these on
+    // the next request because the pool works rows, not calls of the lead: it never saw the run, so
+    // "report from what you already know" was answered, twice and word for word, `nothing ran`
+    // about two commands that had been running for ten seconds.
+    //
+    // FOUR sources, because the key ends four things and only one of them is a registry row: the
+    // helpers and background shells in the snapshot, the held waits (`active_waits` — a watch, a
+    // monitor's group, and the LEAD'S OWN foreground command, which fills no row at all), and the
+    // live monitors. A first draft read the registry alone, so a key over the lead's own `Bash` call
+    // filled nothing and the sentence said `no helper and no command began` over a running command.
+    let mut facts = jack_graph::workers::StopFacts::default();
     for entry in &snapshot {
         // #789: a watch is stopped by `stop_all` below, which also clears its registry row. Taking
         // it here as well would cancel it twice and count it in both figures, so the notice would
         // claim more than was running.
-        if entry.status.is_live() && !entry.is_monitor() && tasks.cancel(&entry.id) {
+        if !entry.status.is_live() || entry.is_monitor() {
+            continue;
+        }
+        // #1044: read the description and clock BEFORE the cancel, so they describe the run that was
+        // ended rather than the row after it. A shell's command is its brief (`shell_jobs` registers
+        // it there); every other entry is a child, whose activity during a call is `Bash <command>`,
+        // which is how a helper's own foreground command gets into its ONE row rather than a second.
+        let title = flatten_one_line(
+            &entry
+                .description
+                .clone()
+                .unwrap_or_else(|| entry.label().to_string()),
+        );
+        let command = if is_background_shell(entry) {
+            Some(flatten_one_line(&entry.brief))
+        } else {
+            running_command(&entry.activity).map(|command| flatten_one_line(&command))
+        };
+        let secs = entry
+            .started_at
+            .map(|started| started.elapsed().as_secs())
+            .unwrap_or(0);
+        if tasks.cancel(&entry.id) {
+            facts.ended.push(jack_graph::workers::EndedRun {
+                title,
+                command,
+                secs,
+                ending: false,
+            });
             // #942 point 5: a pool subtask stopped here owes a report too, and it must be folded
             // rather than open a turn. The mark is taken HERE, before the count: an exit event can
             // land while the press is still walking the snapshot, and a report that arrives unmarked
@@ -9495,7 +9543,95 @@ async fn stop_running_agents(
             jack_graph::workers::note_stopped_run(&entry.id);
             jack_provider::debug::log(&format!("89-note-stopped: id={} src=press", entry.id));
             stopped += 1;
+        } else {
+            // #1044 point 2: a refused cancel is a run that was ALREADY ENDING or had just
+            // finished, not one that never began — so it is named as ended, marked `ending`. The
+            // first draft put it under `NEVER STARTED, no command of theirs ran`, which is false
+            // for a row that was live a moment ago.
+            facts.ended.push(jack_graph::workers::EndedRun {
+                title,
+                command,
+                secs,
+                ending: true,
+            });
         }
+    }
+    // The held waits. A FOREGROUND command arms no wait of its own — only a background shell
+    // (`agent`), a monitor (`monitor`) and a watch (`watch`) do — so the lead's OWN `Bash` call is
+    // found in `live_foreground` instead, and it is the case that used to record nothing at all: a
+    // key over it filled an empty fact set and the sentence said `no helper and no command began`
+    // over a command that was running. A child's wait is already its row above and a monitor's is
+    // covered by `live_list` with its script, so both are skipped rather than named twice.
+    #[cfg(unix)]
+    let held = jack_tools::active_waits::held();
+    #[cfg(not(unix))]
+    let held: Vec<jack_tools::active_waits::HeldWait> = Vec::new();
+    // A HELPER's own foreground command is a group in that same table, and the helper already owns a
+    // row above, carrying the command its activity named — so the group is the SAME run and must not
+    // appear a second time beside it, nor be lost by skipping the helper. Matching the two by command
+    // TEXT went wrong whenever the activity and the table disagreed, so the pairing is by PROCESS:
+    // the shell's parent is the helper, and its parent's group is the helper's own wait group.
+    let owned: Vec<u32> = held
+        .iter()
+        .filter(|wait| wait.kind == "agent")
+        .filter_map(|wait| wait.group)
+        .collect();
+    for (group, command, secs) in &live_foreground {
+        // The helper's own run: its row above is the one entry, and it already carries the command.
+        if jack_tools::foreground_owner(*group).is_some_and(|owner| owned.contains(&owner)) {
+            continue;
+        }
+        let flat = flatten_one_line(command);
+        facts.ended.push(jack_graph::workers::EndedRun {
+            title: flat.clone(),
+            command: Some(flat),
+            secs: *secs,
+            ending: false,
+        });
+    }
+    #[cfg(unix)]
+    for wait in &held {
+        if wait.kind == "agent" || wait.kind == "monitor" {
+            continue;
+        }
+        facts.ended.push(jack_graph::workers::EndedRun {
+            title: flatten_one_line(&wait.what),
+            command: None,
+            secs: wait.secs,
+            ending: false,
+        });
+    }
+    for watch in monitors.live_list() {
+        facts.ended.push(jack_graph::workers::EndedRun {
+            title: flatten_one_line(&watch.description),
+            command: Some(flatten_one_line(&watch.command)),
+            secs: watch.age_secs,
+            ending: false,
+        });
+    }
+    // #1044 point 2: what the stop kept from STARTING is a `TodoWrite` row with no worker on it —
+    // `Open` in the graph journal, which is where an unstarted row lives. A refused cancel is NOT
+    // this: that run was live a moment ago and is named as `ending` above.
+    if let Some(graph) = journal.and_then(|journal| journal.replay().ok()) {
+        facts.not_started = graph
+            .nodes()
+            .filter(|node| matches!(node.kind, jack_graph::NodeKind::Subtask))
+            .filter(|node| {
+                matches!(
+                    graph.state(&node.id),
+                    None | Some(jack_graph::NodeState::Open)
+                )
+            })
+            .map(|node| {
+                node.fields
+                    .get("summary")
+                    .or_else(|| node.fields.get("content"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&node.id)
+                    .to_string()
+            })
+            .map(|title| flatten_one_line(&title))
+            .collect();
     }
     // #471: a live monitor is a live child too, and neither `tasks.cancel` nor the registry sees
     // it (a monitor is not a `TaskRegistry` entry — see `monitor_relay`). Since #617 it IS a row
@@ -9538,6 +9674,21 @@ async fn stop_running_agents(
     // right — so the mark is taken HERE and not at the keystroke. A live `run_in_background` command
     // counts as stopped (`killed`), which is the case that must still silence the lead.
     let anything_stopped = stopped > 0 || killed > 0 || monitors_stopped > 0;
+    // #1044 point 1, the sentence's ONE licence to say nothing was running: all three counters zero
+    // AND nothing was live in the snapshot. The counters are the ones that actually ended things —
+    // `killed` covers a foreground command, which fills no registry row and no wait — so a gate
+    // built from `ended` alone said `no helper and no command began` over a command the key had just
+    // SIGKILLed. `facts.ended` is checked too, so a run that was noted and then finished on its own
+    // between the snapshot and here still counts as having been there.
+    facts.found_nothing = stopped == 0
+        && killed == 0
+        && monitors_stopped == 0
+        && !anything_live
+        && facts.ended.is_empty();
+    // Set HERE and not before the kills: `found_nothing` is part of the same fact set, and it is the
+    // one field only the counters above can answer. Nothing reads the facts between the two points —
+    // `set_stop_facts` is what publishes them.
+    jack_graph::workers::set_stop_facts(facts);
     // #942 review 2, ONE `stop_pool` and it is the one at the top. A second press here used to make
     // the human STOP again, which is no harm, but it also bumped the generation and set `admitted`
     // back to 0 — and it does so AFTER the first cancel, by which time the lead's answer to the key
@@ -9593,6 +9744,39 @@ async fn stop_running_agents(
 /// already saved and restored with the entry, so a resumed session keeps the distinction.
 fn is_background_shell(entry: &jack_core::tasks::TaskEntry) -> bool {
     entry.agent_type.as_deref() == Some(crate::shell_jobs::SHELL_AGENT_TYPE)
+}
+
+/// #1044 point 1: the command a live child is running, when it is running one.
+///
+/// The registry records an in-flight call as `<tool> <target>` (`tasks::tool_call`), and that is the
+/// only place a HELPER'S OWN foreground command exists: the child's `Bash` shell is a different
+/// process group from the helper's, so the foreground table cannot attribute the command to it, and
+/// the helper's brief is prose that does not name it. Taking it from here is what puts the command on
+/// the helper's ONE row — the live case the operator named (`Job 1` / `python3 -c …sleep(601)`)
+/// rather than a second row or none.
+///
+/// Deliberately narrow: only `Bash` carries a command, and an `Edit`'s path or a `Grep`'s pattern is
+/// not one.
+fn running_command(activity: &str) -> Option<String> {
+    let rest = activity.strip_prefix("Bash ")?;
+    (!rest.trim().is_empty()).then(|| rest.to_string())
+}
+
+/// #1044: a title or command collapsed to ONE line, bounded, for the stop sentence.
+///
+/// The sentence is a single line of the request's stop notice, so a heredoc's newlines must not turn
+/// one fact into six rows, and a long command body must not push the notice to half a page. The cut
+/// is marked `…` so a truncated command is visibly truncated rather than silently shortened.
+fn flatten_one_line(text: &str) -> String {
+    const CAP: usize = 120;
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > CAP {
+        let mut cut: String = flat.chars().take(CAP).collect();
+        cut.push('…');
+        cut
+    } else {
+        flat
+    }
 }
 
 /// The `kind` a live registry entry is stamped with on its activity row (#772).
@@ -14618,5 +14802,224 @@ mod tests {
             approved.load(Ordering::SeqCst),
             "the built-in RequestRestart's approval was not accepted"
         );
+    }
+
+    // ---- #1044 point 1: what the press actually records ----------------------
+    //
+    // These drive `stop_running_agents` itself, not `set_stop_facts` by hand: the subject is what
+    // the KEY fills from the liveness it can see, and the two false claims were about which
+    // sources it read and which bucket a row landed in.
+
+    /// The facts/waits/foreground tables are process-global, so the rows below take turns.
+    static STOP_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn stop_serial() -> std::sync::MutexGuard<'static, ()> {
+        STOP_SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Run one empty-registry press and hand back the facts it published.
+    ///
+    /// The press's own cleanup runs first, because the pool stop and the wait set are global and
+    /// would otherwise leak into the next row.
+    async fn press(
+        tasks: &jack_core::TaskRegistry,
+        journal: Option<&jack_graph::Journal>,
+    ) -> jack_graph::workers::StopFacts {
+        let ui = RecordingUi::default();
+        let monitors = crate::monitor_relay::MonitorRelay::new(
+            &std::env::temp_dir().join("jack-1044-scratch"),
+            "1044",
+            jack_core::NotificationChannel::new(),
+            None,
+        );
+        stop_running_agents(&ui, tasks, &monitors, journal).await;
+        let facts = jack_graph::workers::process_hold()
+            .stop_facts()
+            .expect("the press publishes what it ended");
+        jack_graph::workers::resume_pool();
+        jack_tools::active_waits::reset_for_test();
+        facts
+    }
+
+    /// A live child with a one-line summary and an in-flight `Bash` call.
+    fn a_task(id: &str, what: &str, activity: &str) -> jack_core::tasks::TaskEntry {
+        jack_core::tasks::TaskEntry {
+            id: id.to_string(),
+            brief: what.to_string(),
+            description: Some(what.to_string()),
+            agent_type: Some("general-purpose".to_string()),
+            background: true,
+            status: jack_core::tasks::TaskStatus::Running,
+            started_at: Some(std::time::Instant::now() - std::time::Duration::from_secs(601)),
+            last_activity_at: None,
+            activity: activity.to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+        }
+    }
+
+    /// A journal holding a goal, `rows` subtasks, and the FIRST one already running.
+    fn worked_and_unstarted_journal(name: &str) -> (jack_graph::Journal, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-1044-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("the scratch dir can be made");
+        let journal = jack_graph::Journal::new(dir.join("graph.jsonl"));
+        let node =
+            |id: &str, kind: jack_graph::NodeKind, summary: &str| jack_graph::GraphEvent::Node {
+                id: id.to_string(),
+                kind,
+                ts: 1,
+                fields: serde_json::json!({ "summary": summary }),
+            };
+        journal
+            .append(&node("goal", jack_graph::NodeKind::Goal, "the goal"))
+            .expect("goal");
+        journal
+            .append(&node("s1", jack_graph::NodeKind::Subtask, "step one"))
+            .expect("s1");
+        journal
+            .append(&node("s2", jack_graph::NodeKind::Subtask, "step two"))
+            .expect("s2");
+        // The first row is being worked, so it is not an open row; the second has not begun.
+        journal
+            .append(&jack_graph::GraphEvent::State {
+                id: "s1".to_string(),
+                state: jack_graph::NodeState::Running,
+                ts: 2,
+            })
+            .expect("s1 running");
+        (journal, dir)
+    }
+
+    /// A press over ONLY the lead's own foreground command names it.
+    ///
+    /// It fills no registry row and arms no wait, so the press used to record nothing at all and
+    /// the sentence told the lead `no helper and no command began` over a command it had just
+    /// killed. Group 999_999 has no `/proc` entry, so it cannot be attributed to a helper.
+    #[tokio::test]
+    async fn a_key_over_the_leads_own_foreground_command_names_it() {
+        let _serial = stop_serial();
+        jack_tools::active_waits::reset_for_test();
+        jack_tools::track_foreground(999_999, "sleep 300");
+
+        let facts = press(&jack_core::TaskRegistry::new(), None).await;
+        jack_tools::forget_foreground(999_999);
+
+        assert!(!facts.found_nothing, "a command was running: {facts:?}");
+        assert!(
+            facts
+                .ended
+                .iter()
+                .any(|run| run.command.as_deref() == Some("sleep 300")),
+            "the lead's own command is named: {facts:?}"
+        );
+    }
+
+    /// A press over ONLY a watch names it by its description.
+    ///
+    /// A watch is armed before it forks, so it is the live case with no group: the kill ends
+    /// nothing and only the wait set can name it.
+    #[tokio::test]
+    async fn a_key_over_a_watch_only_names_the_watch() {
+        let _serial = stop_serial();
+        jack_tools::active_waits::reset_for_test();
+        jack_tools::active_waits::armed("watch", "watch-1", "the deploy log".to_string(), None);
+
+        let facts = press(&jack_core::TaskRegistry::new(), None).await;
+
+        assert!(!facts.found_nothing, "a watch was live: {facts:?}");
+        assert!(
+            facts.ended.iter().any(|run| run.title == "the deploy log"),
+            "the watch is named by its description: {facts:?}"
+        );
+    }
+
+    /// One row worked by a helper, one never begun: the first ENDED with its command, the second
+    /// NEVER STARTED.
+    ///
+    /// The helper's command comes from its activity — its own shell is a different group, so the
+    /// foreground table cannot attribute it — and it must be ONE entry, not two and not none.
+    #[tokio::test]
+    async fn a_worked_row_is_ended_with_its_command_and_an_unstarted_row_never_started() {
+        let _serial = stop_serial();
+        jack_tools::active_waits::reset_for_test();
+        let (journal, dir) = worked_and_unstarted_journal("worked");
+        let tasks = jack_core::TaskRegistry::new();
+        tasks.register_as(
+            "child-1",
+            a_task(
+                "child-1",
+                "Job 1",
+                "Bash python3 -c 'import time; time.sleep(601)'",
+            ),
+        );
+
+        let facts = press(&tasks, Some(&journal)).await;
+
+        let helper: Vec<_> = facts
+            .ended
+            .iter()
+            .filter(|run| run.title == "Job 1")
+            .collect();
+        assert_eq!(helper.len(), 1, "the helper is ONE row: {facts:?}");
+        assert_eq!(
+            helper[0].command.as_deref(),
+            Some("python3 -c 'import time; time.sleep(601)'"),
+            "its running command belongs on that row: {facts:?}"
+        );
+        assert!(!facts.not_started.contains(&"step one".to_string()));
+        assert!(
+            facts.not_started.contains(&"step two".to_string()),
+            "only the unstarted row is never-started: {facts:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A refused cancel is a run that was ALREADY ENDING: `ended`, never `not_started`.
+    ///
+    /// `NEVER STARTED, no command of theirs ran` is false for it — it was live a press ago.
+    #[tokio::test]
+    async fn a_refused_cancel_is_named_as_ending_and_not_as_never_started() {
+        let _serial = stop_serial();
+        jack_tools::active_waits::reset_for_test();
+        let (journal, dir) = worked_and_unstarted_journal("refused");
+        let tasks = jack_core::TaskRegistry::new();
+        let id = tasks.register_as("child-1", a_task("child-1", "Job 1", "Read crates/x.rs"));
+        // The token is gone, so `cancel` answers `false` — the run is on its way out.
+        tasks.forget_cancel(&id);
+
+        let facts = press(&tasks, Some(&journal)).await;
+
+        let row = facts
+            .ended
+            .iter()
+            .find(|run| run.title == "Job 1")
+            .unwrap_or_else(|| panic!("a refused cancel is ENDED: {facts:?}"));
+        assert!(row.ending, "and marked as already finishing: {facts:?}");
+        assert!(
+            !facts.not_started.contains(&"step one".to_string()),
+            "a refused cancel is not a row that never began: {facts:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The one licence to say nothing was running: no counter and nothing live.
+    #[tokio::test]
+    async fn an_empty_press_found_nothing() {
+        let _serial = stop_serial();
+        jack_tools::active_waits::reset_for_test();
+
+        let facts = press(&jack_core::TaskRegistry::new(), None).await;
+
+        assert!(facts.found_nothing, "nothing was live: {facts:?}");
+        assert!(facts.ended.is_empty());
     }
 }

@@ -499,6 +499,61 @@ pub struct PoolHold {
     /// done check or an open-row steer sent the lead back and it went on working under a key that was
     /// meant to end it. Cleared at every send, set when the reply is parsed.
     turn_reply_was_text: AtomicBool,
+    /// #1044: what the key actually ended, and what it kept from starting, as it stood at the PRESS.
+    ///
+    /// The pool works rows, not calls of the lead: a claimed row's command runs with no tool call the
+    /// lead made, and its result is exactly what the key cancels. So the lead was asked to report
+    /// "from what you already know" about work it never saw, and answered — twice, word for word —
+    /// "nothing ran", while two commands had been running for ten seconds. These are the facts of
+    /// that moment, read from the registry BEFORE the first cancel, so the sentence can state them
+    /// instead of the model guessing.
+    stop_facts: std::sync::Mutex<Option<StopFacts>>,
+}
+
+/// #1044: one run the key ended — closed here at the press and only THEN worked, which is exactly
+/// what makes it reportable: taken from the snapshot, the row is still `Running` with its command.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EndedRun {
+    /// The row's title, already flattened to one line.
+    pub title: String,
+    /// The command it had running — a background shell's brief, a monitor's script. A child's brief
+    /// is prose and is not repeated here.
+    pub command: Option<String>,
+    /// Whole seconds it had been running when the key landed.
+    pub secs: u64,
+    /// The run was already ending on its own when the key landed, so its cancel was refused. It is
+    /// still a run the key found — it is named, and it is NOT a row that never started.
+    pub ending: bool,
+}
+
+/// #1044: the moment of the press as a value — what the key ended.
+///
+/// `None` is "the key has not been pressed". Kept apart from an empty value because the two
+/// sentences (name the runs / say nothing ran) must not be confused, and a lead told nothing ran
+/// must not be guessing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StopFacts {
+    pub ended: Vec<EndedRun>,
+    /// Every source the press reads — helpers, background shells, monitors, held waits, the lead's
+    /// own foreground command — was empty, and the press neither cancelled nor killed nor stopped
+    /// anything. ONLY then may the sentence say nothing was running: a key that ended the lead's own
+    /// foreground command fills no registry row, and a first draft read that absence as "nothing
+    /// ran" over a command that was running.
+    pub found_nothing: bool,
+    /// Titles of open rows the stop kept from STARTING — read from the graph journal, where a row is
+    /// `Open` (or unstarted) until a worker claims it.
+    ///
+    /// Deliberately not "the entries whose `cancel()` was refused": a refused cancel is a run that
+    /// was already ending or had just finished, which DID run. The first draft said `NEVER STARTED,
+    /// no command of theirs ran` over those, which is false for both.
+    pub not_started: Vec<String>,
+}
+
+impl StopFacts {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ended.is_empty() && self.not_started.is_empty()
+    }
 }
 
 /// #942: what the operator's stop allows of the request about to go out.
@@ -541,6 +596,43 @@ impl PoolHold {
     #[must_use]
     pub fn answer_stop_generation(&self) -> u64 {
         self.answer_stop.load(Ordering::SeqCst)
+    }
+
+    /// #1044: record what the press ended. Written by `stop_running_agents` from the snapshot it took
+    /// before the first cancel — never by the model.
+    ///
+    /// It ADDS rather than replaces, by the same rule as `ended` (review M2): the second press of a
+    /// stopped session usually finds nothing live, so a replace would wipe the first press's true
+    /// facts and leave a lead told "nothing ran" about runs the first press ended. A row already
+    /// recorded is not recorded twice.
+    pub fn set_stop_facts(&self, facts: StopFacts) {
+        let Ok(mut held) = self.stop_facts.lock() else {
+            return;
+        };
+        let slot = held.get_or_insert_with(StopFacts::default);
+        for run in facts.ended {
+            if !slot.ended.iter().any(|had| had.title == run.title) {
+                slot.ended.push(run);
+            }
+        }
+        for title in facts.not_started {
+            if !slot.not_started.contains(&title) {
+                slot.not_started.push(title);
+            }
+        }
+        // The licence to say "nothing was running" is NOT merged: it is answered by this press's own
+        // counters, and the slot only stays entitled to it while nothing at all is held on record.
+        // A later press that found nothing over an earlier press's ended rows must not claim it —
+        // the sentence would then say nothing ran and list what did.
+        slot.found_nothing = facts.found_nothing && slot.ended.is_empty();
+    }
+
+    /// #1044: the facts of the press, `None` when no key has been pressed in this stop. Cloned
+    /// THROUGH the guard: the sentence is built on the request path, which must not pin the lock.
+    /// `None` and an empty value stay distinct — the second is a press that found nothing running.
+    #[must_use]
+    pub fn stop_facts(&self) -> Option<StopFacts> {
+        self.stop_facts.lock().ok().and_then(|held| held.clone())
     }
 
     /// #942 review (6): a turn is starting. Each turn counts its own two requests, so a turn opened
@@ -687,10 +779,21 @@ impl PoolHold {
         if let Ok(mut ended) = self.ended.lock() {
             ended.clear();
         }
+        // #1044: the facts belong to the press, so they go with the stop. Left behind they would let
+        // a later stop stand on a stale list, and the sentence is the whole reason they exist.
+        if let Ok(mut facts) = self.stop_facts.lock() {
+            *facts = None;
+        }
         self.stopped_at.store(0, Ordering::SeqCst);
         // #942: the stop is over, so its count goes too — the next press and the next request
         // after a later key must start from zero rather than inherit this stop's allowance.
         self.admitted.store(0, Ordering::SeqCst);
+        // #1058: and so does the "already told" flag. The lift can happen INSIDE the turn the press
+        // opened — the operator's message is folded into it, the lead's `TodoWrite` lifts the stop,
+        // the turn works on — so `begin_turn` never runs between the two presses. Left standing,
+        // `claim_turn_sentence` answered `false` for the second key and the lead heard nothing of
+        // it. Without a lift the flag stays set, so a double tap is still one sentence per turn.
+        self.turn_told.store(false, Ordering::SeqCst);
     }
 
     /// #932: mirror the LEAD's read watermark. Written from the two places the lead reads an
@@ -777,6 +880,7 @@ static PROCESS_HOLD: PoolHold = PoolHold {
     admitted: AtomicU64::new(0),
     turn_told: AtomicBool::new(false),
     turn_reply_was_text: AtomicBool::new(false),
+    stop_facts: std::sync::Mutex::new(None),
 };
 
 /// The process hold, for a caller arming a pool with it.
@@ -867,6 +971,11 @@ pub fn clear_session_dir() {
 /// recent operator prompt, recorded so a later one can lift the stop. Idempotent.
 pub fn stop_pool(at_seq: u64) {
     PROCESS_HOLD.stop(at_seq);
+}
+
+/// #1044: record what the press ended, on the process cell the request path reads.
+pub fn set_stop_facts(facts: StopFacts) {
+    PROCESS_HOLD.set_stop_facts(facts);
 }
 
 /// #942: the answer-stop counter as an answer's round started. Read it once per round, then ask
@@ -1869,6 +1978,46 @@ mod tests {
         assert!(hold.is_stopped() && hold.stopped_at() == 7);
         hold.forget_stopped_run("todo-3");
         assert!(hold.is_stopped(), "forgetting an id does not lift the stop");
+    }
+
+    /// #1058: a LIFT inside one turn must give the sentence back to the next press.
+    ///
+    /// The operator's message is folded into the turn the first key opened, the lead's `TodoWrite`
+    /// lifts the stop, the turn works on, and the operator keys again — still in the same turn, so
+    /// `begin_turn` does not run between the two presses. `resume` clears the facts and the count
+    /// but left `turn_told` standing, so the second key's sentence was claimed-then-dropped and the
+    /// lead was never told what the second key ended.
+    #[test]
+    fn a_press_after_a_lift_is_told_again() {
+        let hold = PoolHold::new();
+        hold.stop(1);
+        assert!(hold.claim_turn_sentence(), "the first press is told");
+
+        // The operator speaks, the plan act lifts the stop; the turn runs on with no new begin_turn.
+        hold.note_read(2);
+        hold.resume();
+
+        hold.stop(3);
+        assert!(
+            hold.claim_turn_sentence(),
+            "the second press is a different stop and must be told"
+        );
+    }
+
+    /// The other half of #1058: with NO lift in between, two presses stay ONE sentence per turn.
+    ///
+    /// That is the #942 review (6) rule and it must not be lost to the fix above — the second key of
+    /// a genuinely double tap adds to the same stop, and the lead is told once, not twice.
+    #[test]
+    fn a_second_press_without_a_lift_stays_untold() {
+        let hold = PoolHold::new();
+        hold.stop(1);
+        assert!(hold.claim_turn_sentence(), "the first press is told");
+        hold.stop(2);
+        assert!(
+            !hold.claim_turn_sentence(),
+            "a second press inside the same stop is the same sentence"
+        );
     }
 
     #[test]
