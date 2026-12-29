@@ -96,6 +96,13 @@ const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(250);
 /// drain's first milliseconds and its capture is whole, and `seq 1 200000; sleep 100 &` does the
 /// same with a holder left behind. Only arrivals in this last stretch count.
 const DRAIN_LATE_TAIL: Duration = Duration::from_millis(100);
+/// #1038 follow-up: the most one pipe may hold the pair's turn. Half of what is left is NOT enough
+/// on its own: with 250 ms left that is 125 ms, and a chunk of the OTHER pipe that is already queued
+/// waits all of it — so stderr read in the second or third turn (t = 125, 187 ms) is stamped as
+/// arriving in the window's TAIL again, which is exactly the false note the pair drain exists to
+/// remove. At 5 ms both pipes are looked at every 10 ms however much time is left, and 125 ms of
+/// window still gives each pipe twelve looks.
+const DRAIN_PAIR_SLICE: Duration = Duration::from_millis(5);
 /// #1037: how many further chunks one arriving chunk may pull from an already-queued burst before
 /// the loop looks at the clock again. A burst of 8 KiB reads is finished by this; a producer that
 /// never pauses is not chased past it.
@@ -2346,95 +2353,189 @@ fn pipe_still_printing(ended: bool, cut: bool, late: bool) -> bool {
 /// one, and never past `deadline`. The first element of the answer is `true` when the pipe ENDED
 /// (its drain thread dropped the sender); `false` means the time ran out with the pipe still open.
 ///
-/// The chunks are not dropped on the way out — the older drain of a single burst did lose the call's
-/// own output on a loud command. Each chunk is followed by everything already queued, so the bytes
-/// are gathered as fast as they arrive and the result stays whole.
-/// It is also BOUNDED: leaving at `deadline` is not enough on its own, because a producer as fast
-/// as we are would keep an inner `while let Ok` going and the call would never leave at all — the
-/// `some-server & echo started` case, where the shell is over, a grandchild holds the pipe and
-/// prints without pause. So the burst behind each chunk is capped, and once the deadline is reached
-/// only what is queued at that moment is taken, under a cap of its own.
-/// Left with the pipe still open, the caller takes the group down as it does for any descendant
-/// still holding it. The second element says the final BOUND is what stopped us, so the caller can
-/// say so in the result rather than let a cut capture read as if the command had ended there. The
-/// third says the last chunk came in the window's TAIL ([`DRAIN_LATE_TAIL`]) — see
-/// [`capture_is_partial`] for why early bytes are not enough.
+/// See [`Drain`] for what the three elements mean and how the bounds work.
 fn roll_up(
     rx: Option<&mpsc::Receiver<Vec<u8>>>,
     into: &mut Vec<u8>,
     deadline: Instant,
 ) -> (bool, bool, bool) {
-    let Some(rx) = rx else {
-        // Taken by a #916 handover: the call reads the capture file instead, and this drain is the
-        // reaper's. It counts as ended so nothing is signalled.
-        return (true, false, false);
-    };
-    // When the last chunk landed, measured HERE where the chunks are seen, so the caller never has
-    // to sample a counter at a moment of its own choosing.
-    let mut last_chunk_at: Option<Instant> = None;
+    let mut drain = Drain::new(rx, into);
+    while !drain.ended && !deadline.saturating_duration_since(Instant::now()).is_zero() {
+        drain.step(deadline);
+    }
+    drain.sweep(deadline);
+    drain.verdict()
+}
+
+/// #1038 follow-up: both pipes in ONE window, alternating a short wait each. Draining them one after
+/// the other gave the FIRST the whole window: `out` is drained first, so `err`'s loop began with the
+/// deadline already passed, left at once, and its final sweep took *early* stderr bytes — which made
+/// `cut` and `late` true and raised the note over a whole capture on `echo x >&2; sleep 100 &`.
+/// Alternating gives each pipe its own time on the clock, so stderr that is really still printing is
+/// seen in the tail and early stderr is not evidence.
+fn roll_up_pair(
+    out_rx: Option<&mpsc::Receiver<Vec<u8>>>,
+    out_into: &mut Vec<u8>,
+    err_rx: Option<&mpsc::Receiver<Vec<u8>>>,
+    err_into: &mut Vec<u8>,
+    deadline: Instant,
+) -> ((bool, bool, bool), (bool, bool, bool)) {
+    let (mut out, mut err) = (Drain::new(out_rx, out_into), Drain::new(err_rx, err_into));
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        // A short fixed slice, not a share of what is left: see [`DRAIN_PAIR_SLICE`]. Neither pipe
+        // may hold the turn for long, or a chunk of the other pipe already waiting is stamped late.
+        let slice = left.min(DRAIN_PAIR_SLICE);
+        if slice.is_zero() {
             break;
         }
-        match rx.recv_timeout(left) {
-            Ok(chunk) => {
-                into.extend_from_slice(&chunk);
-                last_chunk_at = Some(Instant::now());
+        for drain in [&mut out, &mut err] {
+            if !drain.ended {
+                drain.step_with(slice);
             }
-            // A dropped sender is the drain thread ENDING, the same as EOF — only a timeout
-            // means the pipe is still open.
-            Err(mpsc::RecvTimeoutError::Disconnected) => return (true, false, false),
-            Err(mpsc::RecvTimeoutError::Timeout) => break,
         }
-        // What waits behind the chunk, but only so much of it: a stream that never pauses must not
-        // hold this loop past its deadline.
+        if out.ended && err.ended {
+            break;
+        }
+    }
+    out.sweep(deadline);
+    err.sweep(deadline);
+    (out.verdict(), err.verdict())
+}
+
+/// #1037: one pipe being drained, and what the drain has learned about it. The chunks are not
+/// dropped on the way out — the older drain of a single burst did lose the call's own output on a
+/// loud command. Each chunk is followed by everything already queued, so the bytes are gathered as
+/// fast as they arrive and the result stays whole.
+///
+/// It is also BOUNDED: leaving at the deadline is not enough on its own, because a producer as fast
+/// as we are would keep an inner `while let Ok` going and the call would never leave at all — the
+/// `some-server & echo started` case, where the shell is over, a grandchild holds the pipe and
+/// prints without pause. So the burst behind each chunk is capped, and once the deadline is reached
+/// only what is queued at that moment is taken, under a cap of its own.
+///
+/// Left with the pipe still open, the caller takes the group down as it does for any descendant
+/// still holding it. `cut` says the final BOUND is what stopped us, so the caller can say so in the
+/// result rather than let a cut capture read as if the command had ended there. `late` says the last
+/// chunk came in the window's TAIL ([`DRAIN_LATE_TAIL`]) — see [`pipe_still_printing`] for why early
+/// bytes are not enough.
+struct Drain<'a> {
+    rx: Option<&'a mpsc::Receiver<Vec<u8>>>,
+    into: &'a mut Vec<u8>,
+    /// The drain thread dropped the sender: the pipe is at EOF and nothing more can come.
+    ended: bool,
+    cut: bool,
+    late: bool,
+    /// When the last chunk landed, measured HERE where the chunks are seen, so the caller never has
+    /// to sample a counter at a moment of its own choosing.
+    last_chunk_at: Option<Instant>,
+}
+
+impl<'a> Drain<'a> {
+    fn new(rx: Option<&'a mpsc::Receiver<Vec<u8>>>, into: &'a mut Vec<u8>) -> Self {
+        // A `None` receiver was taken by a #916 handover: the call reads the capture file instead,
+        // and this drain is the reaper's. It counts as ended so nothing is signalled.
+        let ended = rx.is_none();
+        Self {
+            rx,
+            into,
+            ended,
+            cut: false,
+            late: false,
+            last_chunk_at: None,
+        }
+    }
+
+    /// Take one chunk, then as much of the burst behind it as the cap allows.
+    fn step(&mut self, deadline: Instant) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        self.step_with(left);
+    }
+
+    /// The same, waiting at most `wait` — the pair drain hands over before that so it can alternate.
+    fn step_with(&mut self, wait: Duration) {
+        let Some(rx) = self.rx else { return };
+        match rx.recv_timeout(wait) {
+            Ok(chunk) => {
+                self.into.extend_from_slice(&chunk);
+                self.last_chunk_at = Some(Instant::now());
+            }
+            // A dropped sender is the drain thread ENDING, the same as EOF — only a timeout means
+            // the pipe is still open.
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.ended = true;
+                return;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => return,
+        }
         for _ in 0..DRAIN_BURST_CHUNKS {
             match rx.try_recv() {
                 Ok(more) => {
-                    into.extend_from_slice(&more);
-                    last_chunk_at = Some(Instant::now());
+                    self.into.extend_from_slice(&more);
+                    self.last_chunk_at = Some(Instant::now());
                 }
-                Err(mpsc::TryRecvError::Disconnected) => return (true, false, false),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ended = true;
+                    return;
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
             }
         }
     }
-    // The deadline is here (or was when we arrived). Take what is queued at THIS moment, once and
-    // under a cap, then leave: enough to finish the burst in hand, never enough to chase a producer
-    // that is as fast as we are. The cap is relative to what this call already holds, so a large
-    // capture gathered inside the phase is not mistaken for a full one.
-    let cap = into.len() + DRAIN_MAX_BYTES;
-    let mut late = false;
-    let mut took_at_bound = false;
-    let mut capped = false;
-    for _ in 0..DRAIN_FINAL_CHUNKS {
-        if into.len() >= cap {
-            capped = true;
-            break;
+
+    /// The deadline is here (or was when we arrived). Take what is queued at THIS moment, once and
+    /// under a cap, then leave: enough to finish the burst in hand, never enough to chase a producer
+    /// that is as fast as we are. The cap is relative to what this call already holds, so a large
+    /// capture gathered inside the phase is not mistaken for a full one.
+    fn sweep(&mut self, deadline: Instant) {
+        let Some(rx) = self.rx else { return };
+        if self.ended {
+            return;
         }
-        match rx.try_recv() {
-            Ok(more) => {
-                into.extend_from_slice(&more);
-                late = true;
-                took_at_bound = true;
+        let cap = self.into.len() + DRAIN_MAX_BYTES;
+        let mut took_at_bound = false;
+        let mut capped = false;
+        for _ in 0..DRAIN_FINAL_CHUNKS {
+            if self.into.len() >= cap {
+                capped = true;
+                break;
             }
-            Err(mpsc::TryRecvError::Disconnected) => return (true, false, false),
-            Err(mpsc::TryRecvError::Empty) => break,
+            match rx.try_recv() {
+                Ok(more) => {
+                    self.into.extend_from_slice(&more);
+                    self.late = true;
+                    took_at_bound = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.ended = true;
+                    return;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+            }
+        }
+        // #1038: `cut` must mean THE BOUND TRUNCATED SOMETHING, not merely "we reached the deadline"
+        // — reaching it is true for a quiet holder and for a printer alike, which made the flag
+        // useless as evidence. It is set only if the sweep had to stop at its cap or took bytes off a
+        // queue that was still filling; a pipe that was quiet throughout leaves it false.
+        self.cut = capped || took_at_bound;
+        // Taken in the final sweep is late by construction; a chunk from the timed phase counts only
+        // if it came in the window's tail. That is the difference the note turns on: early bytes are
+        // an ordinary command's last output, late bytes are a printer that is still going.
+        if let Some(at) = self.last_chunk_at {
+            self.late |= deadline.saturating_duration_since(at) <= DRAIN_LATE_TAIL;
         }
     }
-    // #1038: `cut` must mean THE BOUND TRUNCATED SOMETHING, not merely "we reached the deadline" —
-    // reaching it is true for a quiet holder and for a printer alike, which made the flag useless as
-    // evidence. It is set only if the sweep had to stop at its cap or took bytes off a queue that was
-    // still filling; a pipe that was quiet throughout leaves it false.
-    let cut = capped || took_at_bound;
-    // Taken in the final sweep is late by construction; a chunk from the timed phase counts only if
-    // it came in the window's tail. That is the difference the note turns on: early bytes are an
-    // ordinary command's last output, late bytes are a printer that is still going.
-    if let Some(at) = last_chunk_at {
-        late |= deadline.saturating_duration_since(at) <= DRAIN_LATE_TAIL;
+
+    fn verdict(&self) -> (bool, bool, bool) {
+        (
+            self.ended,
+            self.cut && !self.ended,
+            self.late && !self.ended,
+        )
     }
-    (false, cut, late)
 }
 
 /// #431: start a command as a detached job and return at once, with the job's id and output path.
@@ -3529,8 +3630,17 @@ fn run(
     // holder and a printer alike and so decided nothing; the pure row passed on hand-fed inputs
     // while both live holder rows failed.
     let drain_deadline = Instant::now() + PIPE_DRAIN_GRACE;
-    let (out_ended, out_cut, out_late) = roll_up(out_rx.as_ref(), &mut out_bytes, drain_deadline);
-    let (err_ended, err_cut, err_late) = roll_up(err_rx.as_ref(), &mut err_bytes, drain_deadline);
+    // #1038 follow-up: ONE window for BOTH pipes, alternating. Draining `out` to its end first spent
+    // the whole window on it, so `err`'s loop began with the deadline already gone, left at once and
+    // took *early* stderr in its final sweep — `cut` and `late` true, the note false, on
+    // `echo x >&2; sleep 100 &`, which main answers as just `x`.
+    let ((out_ended, out_cut, out_late), (err_ended, err_cut, err_late)) = roll_up_pair(
+        out_rx.as_ref(),
+        &mut out_bytes,
+        err_rx.as_ref(),
+        &mut err_bytes,
+        drain_deadline,
+    );
     // #1038: DECIDED HERE, before the kill, on the pipes as they stand. The kill closes both pipes,
     // so the drain after it always reaches EOF and everything it sweeps up would look like arrival
     // at a bound — the residue of a quiet holder included. Evidence gathered after a kill therefore
@@ -5711,6 +5821,65 @@ mod tests {
         }
     }
 
+    /// #1038 follow-up: the two drains share ONE window, and `out` is drained first and may use all
+    /// of it. `roll_up` for `err` then starts with the deadline already passed, so its phase loop
+    /// breaks at once and its final sweep takes EARLY stderr bytes — `cut` and `late` both true, the
+    /// note false. It fires on a stderr writer that finished before the shell did.
+    ///
+    /// Both shapes main answers byte for byte. Repeated, because which side wins the race for the
+    /// window is timing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_early_stderr_grandchild_is_not_a_cut_capture() {
+        for i in 0..50 {
+            let out = Bash::new()
+                .call(json!({ "command": "echo x >&2; sleep 100 &" }), &ctx())
+                .await;
+            match out {
+                Outcome::Ok { content, .. } => {
+                    // A neighbour row that touches a watched file puts a `note:` in front (#929).
+                    assert_eq!(
+                        without_notes(&content),
+                        "x\n",
+                        "run {i}: byte for byte what main returns"
+                    )
+                }
+                other => panic!("run {i}: expected Ok, got {other:?}"),
+            }
+        }
+    }
+
+    /// #1038 follow-up: the same with stderr LOUD, so the final sweep also hits its cap. The whole
+    /// stderr capture must still arrive and no note brought with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_loud_stderr_then_quiet_holder_is_not_a_cut_capture() {
+        let wanted: u64 = (1..=200_000u64)
+            .map(|n| n.to_string().len() as u64 + 1)
+            .sum();
+        for i in 0..50 {
+            let out = Bash::new()
+                .call(
+                    json!({ "command": "seq 1 200000 >&2; sleep 100 &" }),
+                    &ctx(),
+                )
+                .await;
+            let text = match out {
+                Outcome::Ok { content, .. } => content,
+                other => panic!("run {i}: expected Ok, got {other:?}"),
+            };
+            assert!(
+                !text.contains("still printing when the call stopped"),
+                "run {i}: nothing was printing at the end"
+            );
+            assert!(
+                captured_bytes(&text) == Some(wanted),
+                "run {i}: every byte is captured, wanted {wanted}, got {:?}",
+                captured_bytes(&text)
+            );
+        }
+    }
+
     /// #1038: and the quiet HOLDER — a loud burst, a shell that then exits 0, and a `sleep` that
     /// keeps both pipes open saying nothing. The last bytes arrive in the drain's first
     /// milliseconds and the pipe never ends, so "arrived at some point in the window" is still true
@@ -5753,7 +5922,12 @@ mod tests {
             .await;
         match out {
             Outcome::Ok { content, .. } => {
-                assert_eq!(content, "started\n", "byte for byte what main returns");
+                // A neighbour row that touches a watched file puts a `note:` in front (#929).
+                assert_eq!(
+                    without_notes(&content),
+                    "started\n",
+                    "byte for byte what main returns"
+                );
                 assert!(
                     !content.contains("still printing"),
                     "nothing was printing, so there is no note: {content:?}"
@@ -5773,7 +5947,8 @@ mod tests {
             .await;
         match out {
             Outcome::Error { message, .. } => assert_eq!(
-                message, "Bash: command timed out after 500ms\n",
+                without_notes(&message),
+                "Bash: command timed out after 500ms\n",
                 "byte for byte what main returns"
             ),
             other => panic!("expected a timeout error, got {other:?}"),
@@ -5902,6 +6077,49 @@ mod tests {
             "the drain took {captured} bytes past the deadline instead of what was queued"
         );
         assert!(cut, "a drain stopped by its bound must say so");
+    }
+
+    /// #1038 follow-up: a burst already QUEUED on one pipe is not made "late" by the other pipe
+    /// being looked at first — no process, two channels, so the row turns on the pairing alone.
+    ///
+    /// `out` is silent and open, which is the worst case for the slice: with a share of the time left
+    /// it absorbs 125 ms of a 250 ms window before `err` is looked at at all, and the chunks it then
+    /// hands over in the second and third turn are stamped in the window's TAIL. 300 chunks are more
+    /// than one burst (64), so the burst cap cannot hide it: the capture is read over several turns,
+    /// and the later ones land inside [`DRAIN_LATE_TAIL`].
+    #[test]
+    fn a_queued_burst_is_not_late_because_the_other_pipe_is_silent() {
+        let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (err_tx, err_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        for _ in 0..300 {
+            err_tx.send(vec![b'e'; 16]).expect("queue on err");
+        }
+        // Both senders stay alive: neither pipe is at EOF, which is what an open holder looks like.
+        let deadline = Instant::now() + PIPE_DRAIN_GRACE;
+        let (mut out_bytes, mut err_bytes) = (Vec::new(), Vec::new());
+        let ((out_ended, out_cut, out_late), (err_ended, err_cut, err_late)) = roll_up_pair(
+            Some(&out_rx),
+            &mut out_bytes,
+            Some(&err_rx),
+            &mut err_bytes,
+            deadline,
+        );
+        drop((out_tx, err_tx));
+        assert_eq!(err_bytes.len(), 300 * 16, "every queued byte must be there");
+        assert!(!err_ended, "err's sender was still open");
+        assert!(
+            !out_late,
+            "early bytes on a silent out pipe are not a printer"
+        );
+        assert!(!out_cut, "nothing was truncated on out");
+        // The note turns on these two: a whole capture must not say it was still printing.
+        assert!(
+            !err_late,
+            "the burst was queued up front, not printed in the tail"
+        );
+        assert!(!err_cut, "nothing was truncated on err");
+        assert!(!pipe_still_printing(out_ended, out_cut, out_late));
+        assert!(!pipe_still_printing(err_ended, err_cut, err_late));
     }
 
     /// #1037: an ordinary foreground command answers exactly as it did before the change — the
