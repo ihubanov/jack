@@ -15180,16 +15180,25 @@ mod tests {
             .parse()
             .expect("a port");
 
-        // Short requests: held 50 ms, released, and made again — never one continuous connection.
+        // Short requests: each connection is held LONGER than one tick plus the time a tick needs
+        // (three ticks against a one-tick tick), then dropped after a 5 ms gap — so two gaps are
+        // always further apart than two samples and two empty samples in a row cannot happen by
+        // construction. It still proves its point: no connection lasts the window, and at least four
+        // different ones are seen in it.
+        let hold = WATCH_TICK * 3;
+        let gap = Duration::from_millis(5);
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let flag = std::sync::Arc::clone(&stop);
+        let counted = std::sync::Arc::clone(&seen);
         let client = std::thread::spawn(move || {
             while !flag.load(std::sync::atomic::Ordering::Relaxed) {
                 if let Ok(held) = std::net::TcpStream::connect(("127.0.0.1", port)) {
-                    std::thread::sleep(Duration::from_millis(50));
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::thread::sleep(hold);
                     drop(held);
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(gap);
             }
         });
 
@@ -15207,12 +15216,18 @@ mod tests {
             )
         });
 
-        // Well past the idle time: bursts keep starting the quiet clock over.
+        // Well past the idle time, and long enough that at least four separate requests fall in it.
+        let window = idle * 4 + Duration::from_secs(2);
         assert!(
-            survived(&mut node, idle * 2 + Duration::from_secs(2)),
+            survived(&mut node, window),
             "a node a client keeps asking something must survive a request gap"
         );
         assert!(!watcher.is_finished(), "and its watcher keeps guarding");
+        assert!(
+            seen.load(std::sync::atomic::Ordering::Relaxed) >= 4,
+            "and it was four different connections, not one held: {}",
+            seen.load(std::sync::atomic::Ordering::Relaxed)
+        );
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = client.join();

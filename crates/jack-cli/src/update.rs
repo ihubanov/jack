@@ -2838,11 +2838,10 @@ mod tests {
         (dir, layout)
     }
 
-    /// Serialises the env-var writes these tests make (`JACK_UPDATE_URL`, `TMPDIR`,
-    /// `JACK_CONFIG_DIR`), because the process environment is global state.
+    /// #953: `JACK_UPDATE_URL`, `TMPDIR` and `JACK_CONFIG_DIR` are process-global, and the config
+    /// home is read through the same seam as the cwd, so this is the binary's SHARED lock.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+        crate::plugin_cmd::tests::process_lock()
     }
 
     /// Sets a process env var for the rest of the test, restoring the previous value on drop

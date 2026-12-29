@@ -1699,15 +1699,28 @@ pub(crate) mod tests {
         assert_names(None, "`plugin`");
     }
 
-    /// `scoped_store("project")` reads `current_dir()`, which is process-global, so a test that
-    /// moves the cwd must hold this. So must any test that READS the cwd implicitly: `install`
+    /// #953: THE lock for the process-global state this binary's unit rows share — the cwd AND the
+    /// two config-home variables (`HOME`, `JACK_CONFIG_DIR`).
+    ///
+    /// ONE lock, not one per module, because they are read through the same seam: `config_home()`
+    /// resolves from those variables and `scoped_store("project")` from the cwd, and `install`
     /// treats an argument naming an existing directory as a local install, so a bare name resolves
-    /// against whatever the cwd happens to be. Poisoning is ignored: a panicking sibling leaves the
-    /// cwd wherever it died and the next test re-sets it anyway.
-    pub(crate) fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
+    /// against whatever the cwd happens to be. A row that moved `HOME` under a lock of its own still
+    /// raced a row reading `config_home()` under another — three CI rounds went to exactly that
+    /// split, so every other module's local env lock defers to this one.
+    ///
+    /// A test that moves the cwd or a config home holds this; so does any test that READS them
+    /// implicitly. Poisoning is ignored: a panicking sibling leaves the cwd wherever it died and the
+    /// next row re-sets it anyway.
+    pub(crate) fn process_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The pre-#953 name, for the rows outside this module that only move the cwd.
+    pub(crate) fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
+        process_lock()
     }
 
     /// #282: `install --scope project` puts the pin in the PROJECT store, and enabling it there
