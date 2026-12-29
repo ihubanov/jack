@@ -18184,7 +18184,36 @@ impl Agent {
         // #431 probe: clear last request's seats and recalled identity before this one is shaped,
         // so a request whose arm stamps nothing cannot print the previous request's seats.
         self.reset_probe();
+        // #962: every order of Jack's that the newest operator ask has overrun goes out no more. ONE
+        // place for the whole class — the claim gate, the verification and open-row steers, the
+        // retry notes — because a rule per writer drifts and a text edit in the row would have to be
+        // made good again for each one.
+        //
+        // The rule has two halves and they run on two different lists. WHICH rows are spent is
+        // judged HERE, on the caller's list, because the request is not in transcript order:
+        // `reseat_live_ask` hoists the newest ask above the rows it must be judged against, so an
+        // order standing thousands of transcript lines before the ask can land positionally AFTER
+        // it (measured on the #962 fixture: the gate row is transcript line 591, 17:45:44, and the
+        // ask is line 771, 18:22:54 — yet in the built request they are rows 38 and 10). Judging
+        // "before the ask" by request position there drops nothing.
+        //
+        // WHAT goes is removed from the SHAPED request (`out`, below), not from the caller's list:
+        // taking the rows out before the fold shortened the list the fold anchors on, so every
+        // `tail_anchor` span shifted by the number of rows taken and the row at the edge fell out of
+        // the tail into no recalled span. The shaped request has the same rows, so the fold and the
+        // ledgers see a list of the length they always saw.
+        //
+        // The removal is BY COUNT, from the front, and never past the live copies: the judge hands
+        // over, per text, how many copies stand AFTER the ask in the transcript, and the removal
+        // drops `count in out - that` of them. Not "as many as were spent" — the fold has usually
+        // taken the spent copies out of `out` already, and with only the live one left a count of
+        // the spent ones would consume exactly that live row and leave the gate with no voice.
+        //
+        // The transcript keeps every row; within a turn (no newer ask) they stay and are what sends
+        // the lead back. A `tool_result` is never touched.
+        let spent = crate::claims::spent_order_texts(messages);
         let (out, folded) = self.shape_request_inner(messages, thread, cue);
+        let out = crate::claims::without_spent_orders_in(out, &spent);
         // #932 review: the stop line rides HERE, after the shaping, as its own message. One seam for
         // both ways a message reaches the lead — the fold and an idle-prompt turn — because both
         // shape their first request through this function; the fold alone would cover only the
@@ -33600,8 +33629,466 @@ mod tests {
         witness("WITNESS #337 arm-A ask=head copies=1 recalled_block=below in_flight_read=present");
     }
 
+    /// #962 / ft88 point 1 — **taking the spent orders out must not move the fold's positions.**
+    ///
+    /// `shape_request_inner` anchors the tail on the LENGTH of the list it is handed
+    /// (`virtualize.rs` `tail_anchors`: spans of history indexes plus the length when set, and "a
+    /// length below the recorded one invalidates the anchor"). The first version of the rule dropped
+    /// the rows BEFORE the fold, so from the moment of a mid-turn brief the assembler saw a list k
+    /// rows shorter, the anchor survived (1000 + 5 - 1 is not below 1000), and every span then named
+    /// a row one further on: the row at the edge fell out of the tail and into no recalled span.
+    /// This row is that defect, driven through `request_messages` over a session that really folds.
+    ///
+    /// Every request after the brief is checked three ways: (a) it is byte for byte the request a
+    /// freshly built agent assembles from the same transcript, (b) it carries exactly the transcript
+    /// rows the same sequence without any order rows carries — none missing, none twice — and (c) no
+    /// `tool_result` stands without its `tool_use`.
+    #[test]
+    fn spent_orders_do_not_move_the_folds_positions() {
+        // A recall source of this module's own: the fold needs an attachment to put where the
+        // dropped rows were (invariant 3), and the neighbouring one is not in this scope.
+        struct LocalHit;
+        impl jack_dynmem::RecallDeps for LocalHit {
+            fn embed_one(&self, _t: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _q: Option<&[f32]>,
+                _t: &str,
+                _k: usize,
+            ) -> Vec<jack_dynmem::RecalledItem> {
+                vec![jack_dynmem::RecalledItem {
+                    id: "recall:962p".into(),
+                    text: "an older recalled note".into(),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _c: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+                Vec::new()
+            }
+        }
+        let big = "read body line\n".repeat(400);
+        // #962 positions: the rows AFTER the anchor stands are tiny on purpose. The fold reuses
+        // its anchored tail only while that tail stays under the budget; with the big payload it
+        // re-folded on every request, set a fresh anchor each time, and the shift never showed.
+        let small = "read body line\n".repeat(4);
+        let hook = |i: usize| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("HK{i:04} a hook reminder"),
+            }],
+            is_meta: true,
+            origin: Origin::Harness,
+        };
+        let order = |i: usize| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                // The head is what `is_order` matches, and it matches at the START of the text —
+                // `OK{n}` in front of it made every one of these rows a NON-order, which is why the
+                // drop silently did nothing and the "still sent" assert only ever passed vacuously
+                // while the orders happened to be folded out of the tail.
+                text: format!("Before this turn is accepted: OK{i:04} close them now"),
+            }],
+            is_meta: true,
+            origin: Origin::HarnessContinuation,
+        };
+        // Stands where an order stands in the `history` list, so the no-orders baseline is the
+        // same length and folds over the same window. It is deliberately NOT an order (origin
+        // `Harness`, not `HarnessContinuation`), so it is never dropped and never judged.
+        let placeholder = |i: usize| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: format!("PH{i:04} placeholder row"),
+            }],
+            is_meta: true,
+            origin: Origin::Harness,
+        };
+        let brief = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "BK0001 the operator's newer brief".into(),
+            }],
+            is_meta: false,
+            origin: Origin::Operator,
+        };
+        let ask = |text: &str| Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+            origin: Origin::Operator,
+        };
+        // Takes both transcripts by argument: a closure holding them would keep them borrowed for
+        // its whole life, and the fixture pushes to them between calls.
+        fn push_round(history: &mut Vec<Message>, plain: &mut Vec<Message>, i: usize, big: &str) {
+            let id = format!("read-{i}");
+            let use_row = Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            };
+            let result_row = Message {
+                role: Role::User,
+                content: vec![
+                    ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: Value::String(big.into()),
+                        tool_use_result: None,
+                        is_error: false,
+                    },
+                    ContentBlock::Text {
+                        text: format!("RK{i:04}"),
+                    },
+                ],
+                is_meta: false,
+                origin: Origin::ToolRound,
+            };
+            history.push(use_row.clone());
+            history.push(result_row.clone());
+            plain.push(use_row);
+            plain.push(result_row);
+        }
+        let agent = |session: &str| {
+            let mut a = Agent::new(
+                Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    session_id: Some(session.into()),
+                    context_window: Some(16_000),
+                    ..Default::default()
+                },
+            );
+            a.recall = Some(Arc::new(LocalHit));
+            a
+        };
+        // went missing shows as a 0 and one sent twice as a 2.
+        let marks = |out: &[Message], n: usize| {
+            let mut counts = vec![0usize; n];
+            for (i, count) in counts.iter_mut().enumerate() {
+                let needle = format!("RK{i:04}");
+                *count = out
+                    .iter()
+                    .flat_map(|m| &m.content)
+                    .filter(|b| matches!(b, ContentBlock::Text { text } if text == &needle))
+                    .count();
+            }
+            counts
+        };
+        // The documented process-scoped blocks, dropped from both sides before the byte comparison.
+        let canonical = |out: &[Message]| -> Vec<String> {
+            out.iter()
+                .filter(|m| {
+                    let t = format!("{}{}", m.user_text(), text_of(m));
+                    // `read_budget::` writes the frame literally; the escaped
+                    // spelling matched nothing on the wire.
+                    !t.contains("<read-budget>") && !t.contains("[teams-ended]")
+                })
+                .map(|m| format!("{:?}", serde_json::to_value(m).unwrap()))
+                .collect()
+        };
+
+        for k in [1usize, 5] {
+            let session = format!("sess-962-positions-{k}");
+            // Two parallel transcripts: the real one with the orders, and the same one without —
+            // the baseline the request must still carry the rows of.
+            let mut history: Vec<Message> = vec![ask("the opening ask")];
+            let mut plain: Vec<Message> = vec![ask("the opening ask")];
+            for i in 0..14 {
+                push_round(&mut history, &mut plain, i, &big);
+            }
+            // k orders in front of where the anchor will stand: exactly the rows the brief
+            // overruns. They go in BEFORE the folds, so the anchor records a length that already
+            // holds them. Inserted after the folds instead, dropping them makes the list SHORTER
+            // than the recorded length, the anchor is invalidated (the safe path), every request
+            // re-folds, and the shift the case is about never shows — measured, `got == base` and
+            // `missing = 0` at every step, with the rule applied before shaping and after it alike.
+            // Small rounds push the big ones out of the tail window. The anchor is reused only
+            // while the tail it defines stays under the regrow limit; measured with the big rows
+            // still inside it, the tail priced 7592 tokens against a limit of 6000, so every
+            // request re-folded, set a fresh anchor, and no span ever had to hold its position.
+            for i in 100..124 {
+                push_round(&mut history, &mut plain, i, &small);
+            }
+            // The k orders arrive HERE, a handful of rows from the end, so they fall inside the
+            // tail window the anchor is about to record over. Measured at index 1 instead: they sat
+            // deep in the folded prefix (`ok_got = 0`), so the removal never touched a row of the
+            // request and the shift could not show at all.
+            // Where the orders stand. `plain` gets a placeholder at the same index: without it the
+            // baseline is k rows short, its fold window covers a different span, and the two lists
+            // cannot be compared index for index at all.
+            let order_from = history.len();
+            for j in 0..k {
+                history.push(order(j));
+                plain.push(placeholder(j));
+            }
+            // Fold it several times so an anchor really stands, with the orders already inside it:
+            // every span is then recorded over a list that HOLDS them, so the spans only line up
+            // while no row in front of them is taken away.
+            let hot = agent(&session);
+            let baseline = agent(&format!("{session}-plain"));
+            for _ in 0..4 {
+                let _ = hot.request_messages(&history);
+                let _ = baseline.request_messages(&plain);
+            }
+            // Then enough rows arrive to carry the kept tail over its cap (window / 4 = 4000; the
+            // anchored tail prices 3828 with this payload), so the cap trim really cuts at the far
+            // edge. Without the trim nothing is lost: the kept tail runs to the end of the list, so
+            // a shifted window only ADMITS a folded row, and a row is only lost when the trim cut
+            // the one the shift pushed past the cap. Measured without these rows: `missing = 0` and
+            // the request byte-identical on the repaired seam and on the broken one alike.
+            // Sixteen rounds priced the tail at 4293 tokens, over its 4000 cap (window / 4), so
+            // `trim_tail_to_cap` reset the request front every request and absorbed the shift. Six
+            // keep it under the cap, so the span's own front is the front that goes out and a row
+            // the shift pushes past it is really lost.
+            for i in 200..206 {
+                push_round(&mut history, &mut plain, i, &small);
+            }
+            // Two hook rows, then the operator's brief. The hooks keep the list from falling below
+            // the anchor's recorded length when the brief takes the k out, so the anchor is reused
+            // rather than invalidated — and every span then names a row one further on.
+            for step in 0..2 {
+                history.push(hook(step));
+                plain.push(hook(step));
+            }
+            // The operator's mid-turn brief alone, then three rounds.
+            let mut n = 14usize;
+            for step in 0..4 {
+                let at = format!("{session}/{step}");
+                if step == 0 {
+                    history.push(brief.clone());
+                    plain.push(brief.clone());
+                } else {
+                    push_round(&mut history, &mut plain, n, &small);
+                    n += 1;
+                }
+                let got = hot.request_messages(&history);
+                let want = fresh_over(&agent, &session, &history);
+                let base = baseline.request_messages(&plain);
+
+                assert!(
+                    got.len() < history.len(),
+                    "{at}: the fold did not engage ({} of {} rows), so nothing is under test",
+                    got.len(),
+                    history.len()
+                );
+                assert_eq!(
+                    canonical(&got),
+                    canonical(&want),
+                    "{at}: the hot request is not the one a resumed session builds"
+                );
+                // Every row the no-orders session sends is sent here too, in the same place. The
+                // k order positions are the one exception by design: `got` has nothing there, the
+                // baseline has its placeholder (`0` against `1`) — those are the rows the rule is
+                // meant to remove.
+                let gm_all = marks(&got, history.len());
+                let bm_all = marks(&base, history.len());
+                let moved: Vec<(usize, usize, usize)> = gm_all
+                    .iter()
+                    .zip(&bm_all)
+                    .enumerate()
+                    .filter(|(i, _)| !(order_from..order_from + k).contains(i))
+                    .filter(|(_, (g, b))| g != b)
+                    .map(|(i, (g, b))| (i, *g, *b))
+                    .collect();
+                assert!(
+                    moved.is_empty(),
+                    "{at}: the request does not carry the transcript rows the no-orders session \
+                     carries, in the same place — (row, got, baseline): {moved:?}"
+                );
+                // (b) is the equality above: same rows, same places. The helper's order complaint is
+                // filtered out because the #465 ask re-show legitimately appends a COPY of the ask
+                // below the tail, and a repeated text is not a row that moved.
+                let problems: Vec<String> = assert_paired_and_ordered(&got, &history, &at)
+                    .into_iter()
+                    .filter(|p| !p.contains("out of transcript order"))
+                    .collect();
+                assert!(problems.is_empty(), "{at}: {problems:#?}");
+                // THE case: a row that was going out before the brief is still going out after it.
+                // The equality above cannot see this — both builds fold the shortened list the same
+                // way — so the shift shows only as a row whose mark CHANGES, which is the `moved`
+                // assertion above; on the broken tree one row at the far edge falls out of every
+                // span and shows there.
+                // And the orders are really gone, or the row proves nothing about the drop.
+                let sent: String = got.iter().map(|m| m.user_text()).collect();
+                for j in 0..k {
+                    assert!(
+                        !sent.contains(&format!("OK{j:04}")),
+                        "{at}: the spent order OK{j:04} was still sent"
+                    );
+                }
+            }
+        }
+    }
+
+    /// **The live order survives a real fold** (ft88 second review, through `request_messages`). The
+    /// count-based rule is only right if it reads the list it is removing from: here the spent copy
+    /// of the order is folded away, so the request holds nothing but the live row — and a rule that
+    /// consumed as many copies as were SPENT took that live row out too, leaving the gate mute.
+    #[test]
+    fn a_folded_spent_order_does_not_take_the_live_one_with_it() {
+        struct Hit;
+        impl jack_dynmem::RecallDeps for Hit {
+            fn embed_one(&self, _t: &str) -> Option<Vec<f32>> {
+                None
+            }
+            fn search_transcript(
+                &self,
+                _q: Option<&[f32]>,
+                _t: &str,
+                _k: usize,
+            ) -> Vec<jack_dynmem::RecalledItem> {
+                vec![jack_dynmem::RecalledItem {
+                    id: "recall:962l".into(),
+                    text: "an older recalled note".into(),
+                    source: jack_dynmem::RecallSource::Transcript,
+                    is_prompt: false,
+                    provenance: jack_dynmem::RecallProvenance::default(),
+                    links: Vec::new(),
+                }]
+            }
+            fn recall_decisions(&self, _c: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+                Vec::new()
+            }
+        }
+        let big = "read body line\n".repeat(400);
+        let small = "read body line\n".repeat(4);
+        let order = || Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: crate::narration::UNVERIFIED_CONTINUE.into(),
+            }],
+            is_meta: true,
+            origin: Origin::HarnessContinuation,
+        };
+        let round = |i: usize, big: &str, history: &mut Vec<Message>| {
+            let id = format!("lr-{i}");
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "report.md" }),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            });
+            history.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(big.into()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+                origin: Origin::ToolRound,
+            });
+        };
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-962-live-fold".into()),
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Arc::new(Hit));
+        let opening = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "the opening ask".into(),
+            }],
+            is_meta: false,
+            origin: Origin::Operator,
+        };
+        let mut history = vec![opening];
+        for i in 0..14 {
+            round(i, &big, &mut history);
+        }
+        // The order of THIS turn, spent as soon as the brief below arrives and deep enough in the
+        // prefix that the fold takes it away.
+        history.push(order());
+        // Small rounds push the big ones — and the order with them — out of the tail window, so the
+        // order really is in the folded prefix rather than in the kept tail. Enough of them that it
+        // is out of the window for certain: with 24 the spent copy was still in the kept tail and
+        // the broken rule then passed, because it has a copy to consume from the front and leaves
+        // the live one standing.
+        for i in 100..300 {
+            round(i, &small, &mut history);
+        }
+        history.push(Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "BK the operator's newer brief".into(),
+            }],
+            is_meta: false,
+            origin: Origin::Operator,
+        });
+        // The gate firing again for the turn the brief has opened: the live copy.
+        history.push(order());
+
+        let got = agent.request_messages(&history);
+        assert!(
+            got.len() < history.len(),
+            "the fold did not engage ({} of {} rows), so nothing is under test",
+            got.len(),
+            history.len()
+        );
+        let text = crate::narration::UNVERIFIED_CONTINUE;
+        let live: Vec<usize> = got
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.user_text() == text)
+            .map(|(i, _)| i)
+            .collect();
+        // The spent copy really was folded away — otherwise this row tests nothing new.
+        assert_eq!(
+            history.iter().filter(|m| m.user_text() == text).count(),
+            2,
+            "the transcript lost a copy, so the fixture is not the one under test"
+        );
+        assert_eq!(
+            live.len(),
+            1,
+            "the request holds {} copies of the order: the spent one was not folded away (0), or \
+             the live one was dropped with it (0)",
+            live.len()
+        );
+        // NOT a position against the brief: `reseat_live_ask` hoists the newest ask to the request's
+        // tail (agent.rs:17108), so the surviving copy stands BEFORE the brief here and a `> ask_at`
+        // test fails on correct code. The live copy is instead the transcript's LAST row, and the
+        // request keeps its tail — so the survivor must sit at the request's end, where a spent copy
+        // that had escaped the fold would not.
+        assert!(
+            live[0] + 5 >= got.len(),
+            "the copy that survived stands at {} of {} rows: that is the front of the request, so \
+             the SPENT order is the one left and the live one went out",
+            live[0],
+            got.len()
+        );
+    }
+
+    /// A cold agent's request over the same transcript — the resumed arm of the comparison.
+    fn fresh_over(
+        build: &dyn Fn(&str) -> Agent,
+        session: &str,
+        history: &[Message],
+    ) -> Vec<Message> {
+        build(session).request_messages(history)
+    }
+
     /// A recall source that always returns one transcript hit, enough to make the fold engage.
     struct OneHitRecall;
+
     impl jack_dynmem::RecallDeps for OneHitRecall {
         fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
             None

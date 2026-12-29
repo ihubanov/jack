@@ -2109,7 +2109,7 @@ fn unquote(token: &str) -> String {
 
 /// The lead's reminder. Soft: it refuses nothing and names no budget to spend — it says the reading
 /// has gone on long enough and gives the lead the three ways on that the operator named.
-fn lead_nudge(reads: usize) -> Message {
+pub(crate) fn lead_nudge(reads: usize) -> Message {
     Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
@@ -2129,7 +2129,7 @@ fn lead_nudge(reads: usize) -> Message {
 
 /// The instruction itself. It counts the reads so the child can see the budget was measured, and
 /// offers the two ways out the operator named: produce, or say why not.
-fn nudge(reads: usize) -> Message {
+pub(crate) fn nudge(reads: usize) -> Message {
     Message {
         role: Role::User,
         content: vec![ContentBlock::Text {
