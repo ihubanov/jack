@@ -751,11 +751,21 @@ impl Tool for MonitorTool {
                     });
                 }
                 match child.try_wait() {
-                    Ok(Some(status)) => break MonitorExit::Exited(status.code()),
+                    Ok(Some(status)) => {
+                        // #1064: a NORMAL end. The child was waited for, so the guard's own kill
+                        // needs only the group syscall and must not walk the session.
+                        owner.mark_finished();
+                        break MonitorExit::Exited(status.code());
+                    }
                     Ok(None) if Instant::now() >= deadline => {
                         let _ = child.kill();
                         owner.kill_now();
                         let _ = child.wait();
+                        // #1064: the end is KNOWN and the walk above already ran, so a later drop
+                        // needs only the probe. A plain exit does not qualify: a backgrounded
+                        // `timeout … &` empties the group while its work lives on in the session,
+                        // so a drop before the end must still walk.
+                        owner.mark_finished();
                         break MonitorExit::TimedOut(timeout_secs);
                     }
                     Ok(None) => {}

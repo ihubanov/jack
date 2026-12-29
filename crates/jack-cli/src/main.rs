@@ -1692,7 +1692,7 @@ fn main() -> ExitCode {
     // when something was actually stopped, so a clean exit stays silent.
     #[cfg(unix)]
     {
-        let stopped = jack_tools::kill_live_children();
+        let (stopped, left) = jack_tools::kill_live_children();
         if stopped > 0 || interrupted > 0 {
             let mut line = String::new();
             if stopped > 0 {
@@ -1709,6 +1709,11 @@ fn main() -> ExitCode {
                 ));
             }
             eprintln!("jack: {line} on exit");
+        }
+        // #1064 point 2: a process the bounded kill could not end is named, so an exit does not
+        // claim a clean sweep it did not get.
+        for (pid, command) in &left {
+            eprintln!("jack: STILL RUNNING on exit: {command} (pid {pid})");
         }
     }
     #[cfg(not(unix))]

@@ -780,27 +780,57 @@ pub fn writes_outcome(writes: usize) -> serde_json::Value {
 /// on the spawn result as typed data (never scraped out of the report at the join).
 pub const CHILD_LINES_OUTCOME_KEY: &str = "child_lines";
 
+/// **#1069 (2)**: the `ToolOutput.outcome` key carrying the COMMANDS a pooled row's child ran.
+///
+/// The other half of the same typed carrier. A reply normally states a result as
+/// `` `<command>` -> `462` ``, and the command is what identifies the work; output alone answers the
+/// artifact but not the invocation, so the sentence was refused as an unbacked claim.
+pub const CHILD_COMMANDS_OUTCOME_KEY: &str = "child_commands";
+
 /// How many result lines one row may hand its lead.
 pub const MAX_CHILD_LINES: usize = 60;
 /// The cap per carried line — a claim is matched against a line, not against a whole log.
 pub const CHILD_LINE_CHARS: usize = 200;
+/// How many commands one row may hand its lead, and the cap on each (#1069 (2)).
+pub const MAX_CHILD_COMMANDS: usize = 20;
+/// A command is matched as text, so it is bounded like a line rather than kept whole.
+pub const CHILD_COMMAND_CHARS: usize = 400;
 /// **#956 (3)**: how many opening lines of one call's output are kept. The banner says what ran.
 pub const CHILD_HEAD_LINES: usize = 2;
 /// **#956 (3)**: how many closing lines of one call's output are kept — where a verdict stands.
 pub const CHILD_TAIL_LINES: usize = 10;
 
-/// The result lines a child's transcript shows, from **successful** calls that did not merely print
-/// their own text, bounded to [`MAX_CHILD_LINES`] and [`CHILD_LINE_CHARS`].
+/// What a child's transcript gives its lead: the lines it printed, and the commands it ran.
+pub struct ChildEvidence {
+    /// Result lines, from **successful** calls that did not merely print their own text.
+    pub lines: Vec<String>,
+    /// **#1069 (2)**: the command text of each **successful, non-print `Bash`** call — the child's
+    /// INPUT. A real reply very often quotes the invocation (`python3 -c '…print(6*7*11)' -> 462`)
+    /// rather than the line it produced, and on the lead's OWN calls that shape is settled by
+    /// `input`. A child's calls reach no `input` of the lead's, so with output-only evidence the
+    /// sentence was refused and the command run a second time.
+    pub commands: Vec<String>,
+}
+
+/// The result lines and the commands a child's transcript shows, from **successful** calls that did
+/// not merely print their own text, bounded to [`MAX_CHILD_LINES`]/[`CHILD_LINE_CHARS`] and
+/// [`MAX_CHILD_COMMANDS`]/[`CHILD_COMMAND_CHARS`].
 ///
 /// `echo "3 passed"` typed the line and a heredoc note spelled it, so neither is a run's output;
 /// [`crate::claims::prints_its_own_text`] is the same test the lead's own calls are held to, applied
-/// to the child's input. A failed call contributes nothing: a red line cannot settle a green claim.
+/// to the child's input. A failed call contributes nothing to EITHER half: a red line cannot settle a
+/// green claim, and a command that exited nonzero did not stand (`claims::ran`).
 #[must_use]
-pub fn printed_lines(messages: &[jack_provider::Message]) -> Vec<String> {
+pub fn printed_evidence(messages: &[jack_provider::Message]) -> ChildEvidence {
     use jack_provider::ContentBlock;
-    let mut commands: std::collections::BTreeMap<&str, String> = std::collections::BTreeMap::new();
+    let mut commands: std::collections::BTreeMap<&str, (&str, String, String)> =
+        std::collections::BTreeMap::new();
     for block in messages.iter().flat_map(|message| &message.content) {
-        if let ContentBlock::ToolUse { id, input, .. } = block {
+        if let ContentBlock::ToolUse { id, name, input } = block {
+            // The text [`crate::claims::prints_its_own_text`] grades: a command where there is one,
+            // and otherwise the path a `Read`/`Grep`/MCP slave call names. On main that path is the
+            // text, and it is what keeps a `Read`'s own lines counting as a child's output — taking
+            // the command ALONE made every non-`Bash` call fall through the print test on `""`.
             let text = input
                 .get("command")
                 .or_else(|| input.get("cmd"))
@@ -808,7 +838,16 @@ pub fn printed_lines(messages: &[jack_provider::Message]) -> Vec<String> {
                 .or_else(|| input.get("path"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            commands.insert(id.as_str(), text.to_string());
+            // And the COMMAND apart from it: only this half is carried, and only for `Bash`.
+            let command = input
+                .get("command")
+                .or_else(|| input.get("cmd"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            commands.insert(
+                id.as_str(),
+                (name.as_str(), text.to_string(), command.to_string()),
+            );
         }
     }
     // **#956 (3): the result of a run stands at the END of its output, so a head-taker keeps the
@@ -817,6 +856,7 @@ pub fn printed_lines(messages: &[jack_provider::Message]) -> Vec<String> {
     // and the CALLS are walked newest-first, so a child that ran ten commands hands over the ten
     // verdicts it ended on rather than the opening of the first one.
     let mut lines = Vec::new();
+    let mut ran: Vec<String> = Vec::new();
     let blocks: Vec<_> = messages
         .iter()
         .flat_map(|message| &message.content)
@@ -831,11 +871,17 @@ pub fn printed_lines(messages: &[jack_provider::Message]) -> Vec<String> {
         })
         .collect();
     for (tool_use_id, content) in blocks.into_iter().rev() {
-        let Some(command) = commands.get(tool_use_id.as_str()) else {
+        let Some((name, text, command)) = commands.get(tool_use_id.as_str()) else {
             continue;
         };
-        if crate::claims::prints_its_own_text(command) {
+        // The print test reads the PATH text as well, so a `Read`'s or `Grep`'s lines still count.
+        if crate::claims::prints_its_own_text(text) {
             continue;
+        }
+        // #1069 (2): the command itself, for a `Bash` call only — a `Read` has no command, and its
+        // path is already settled by the agent's own input on the lead's side.
+        if *name == "Bash" && !command.trim().is_empty() && ran.len() < MAX_CHILD_COMMANDS {
+            ran.push(command.chars().take(CHILD_COMMAND_CHARS).collect());
         }
         // A structured (non-text) result has no lines, and inventing a spelling of it here would be
         // a second renderer.
@@ -850,13 +896,20 @@ pub fn printed_lines(messages: &[jack_provider::Message]) -> Vec<String> {
         let head = kept.len().min(CHILD_HEAD_LINES);
         let tail_from = kept.len().saturating_sub(CHILD_TAIL_LINES).max(head);
         for line in kept[..head].iter().chain(&kept[tail_from..]) {
-            lines.push(line.chars().take(CHILD_LINE_CHARS).collect::<String>());
+            // Checked BEFORE the push and broken only out of this inner loop: breaking after the
+            // push let every older call add one more line, so the bound was exceeded by one per
+            // call (30 calls of 10 lines handed over 60 + 29). The OUTER loop still runs, so a row
+            // at its line cap keeps contributing commands to *their* bound.
             if lines.len() >= MAX_CHILD_LINES {
-                return lines;
+                break;
             }
+            lines.push(line.chars().take(CHILD_LINE_CHARS).collect::<String>());
         }
     }
-    lines
+    ChildEvidence {
+        lines,
+        commands: ran,
+    }
 }
 
 /// Read the carried result lines back out of a spawn result's structured outcome.
@@ -864,6 +917,22 @@ pub fn printed_lines(messages: &[jack_provider::Message]) -> Vec<String> {
 pub fn child_lines_from_outcome(outcome: Option<&serde_json::Value>) -> Vec<String> {
     outcome
         .and_then(|value| value.get(CHILD_LINES_OUTCOME_KEY))
+        .and_then(serde_json::Value::as_array)
+        .map(|lines| {
+            lines
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Read the carried commands back out of a spawn result's structured outcome (#1069 (2)).
+#[must_use]
+pub fn child_commands_from_outcome(outcome: Option<&serde_json::Value>) -> Vec<String> {
+    outcome
+        .and_then(|value| value.get(CHILD_COMMANDS_OUTCOME_KEY))
         .and_then(serde_json::Value::as_array)
         .map(|lines| {
             lines
@@ -1015,6 +1084,10 @@ pub struct SubtaskRun {
     /// Empty on the ordinary paths — only the dispatch bridge fills it, and only from a transcript
     /// it really has.
     pub child_lines: Vec<String>,
+    /// **#1069 (2)**: the commands this child really RAN — the input of its successful, non-print
+    /// `Bash` calls ([`printed_evidence`]). A reply normally reports `<cmd> -> 462`, and the command
+    /// is the half that identifies the work; without it the sentence was refused.
+    pub child_commands: Vec<String>,
 }
 
 impl SubtaskRun {
@@ -1033,6 +1106,7 @@ impl SubtaskRun {
             },
             writes: None,
             child_lines: Vec::new(),
+            child_commands: Vec::new(),
         }
     }
 
@@ -1054,6 +1128,7 @@ impl SubtaskRun {
             },
             writes: None,
             child_lines: Vec::new(),
+            child_commands: Vec::new(),
         }
     }
 
@@ -1070,6 +1145,7 @@ impl SubtaskRun {
             },
             writes: None,
             child_lines: Vec::new(),
+            child_commands: Vec::new(),
         }
     }
 
@@ -1088,6 +1164,13 @@ impl SubtaskRun {
     #[must_use]
     pub fn with_child_lines(mut self, lines: Vec<String>) -> Self {
         self.child_lines = lines;
+        self
+    }
+
+    /// Attach the commands the child's own successful calls really ran (#1069 (2)).
+    #[must_use]
+    pub fn with_child_commands(mut self, commands: Vec<String>) -> Self {
+        self.child_commands = commands;
         self
     }
 }
@@ -1701,7 +1784,7 @@ fn append_observation(
     wall_ms: u64,
     attempt: usize,
 ) {
-    append_observation_with(journal, subtask, content, &[], wall_ms, attempt);
+    append_observation_with(journal, subtask, content, &[], &[], wall_ms, attempt);
 }
 
 /// [`append_observation`] carrying the child's own result lines onto the node (#956 (1)).
@@ -1715,6 +1798,7 @@ fn append_observation_with(
     subtask: &str,
     content: &str,
     child_lines: &[String],
+    child_commands: &[String],
     wall_ms: u64,
     attempt: usize,
 ) {
@@ -1742,6 +1826,24 @@ fn append_observation_with(
             map.insert(
                 CHILD_LINES_OUTCOME_KEY.to_string(),
                 serde_json::json!(child_lines),
+            );
+        }
+    }
+    // #1069 (2): the commands behind those lines, same absent-rather-than-empty rule.
+    if !child_commands.is_empty() {
+        if let Some(map) = fields.as_object_mut() {
+            map.insert(
+                CHILD_COMMANDS_OUTCOME_KEY.to_string(),
+                serde_json::json!(child_commands),
+            );
+        }
+    }
+    // #1069 (2): and the commands it really ran, same rule — absent rather than empty.
+    if !child_commands.is_empty() {
+        if let Some(map) = fields.as_object_mut() {
+            map.insert(
+                CHILD_COMMANDS_OUTCOME_KEY.to_string(),
+                serde_json::json!(child_commands),
             );
         }
     }
@@ -2491,6 +2593,7 @@ pub(crate) fn run_graph_workers_with_cancel(
                 id,
                 &content,
                 &run.child_lines,
+                &run.child_commands,
                 wall_ms,
                 prior_attempts.saturating_add(1),
             );
@@ -2553,7 +2656,13 @@ mod tests {
             call("t4", "cargo clippy"),
             result("t4", "error: unused import", true),
         ];
-        let lines = printed_lines(&messages);
+        let evidence = printed_evidence(&messages);
+        let lines = evidence.lines;
+        assert!(
+            !evidence.commands.iter().any(|c| c.contains("echo")) && !evidence.commands.is_empty(),
+            "the commands of the real runs are carried: {:?}",
+            evidence.commands
+        );
         assert!(
             lines.iter().any(|line| line.contains("3 passed")),
             "a real run's line is kept: {lines:?}"
@@ -2570,6 +2679,126 @@ mod tests {
             !lines.iter().any(|line| line.contains("unused import")),
             "a failed call's line is red: {lines:?}"
         );
+    }
+
+    /// **#1069 control 2**: the child only ECHOED the number. `echo 462` prints `462`, but on words
+    /// the child itself chose — so the pool entry must carry nothing and the lead's quote of it stays
+    /// refused. This is the same exclusion the lead's own calls face, applied to a child.
+    #[test]
+    fn a_child_that_only_echoed_hands_nothing_over() {
+        use jack_provider::{ContentBlock, Message, Origin, Role};
+        let call = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "e1".to_string(),
+                name: "Bash".to_string(),
+                input: serde_json::json!({ "command": "echo 462" }),
+            }],
+            is_meta: false,
+            origin: Origin::Task,
+        };
+        let result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "e1".to_string(),
+                content: serde_json::json!("462"),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+            origin: Origin::ToolRound,
+        };
+        let lines = printed_evidence(&[call, result]).lines;
+        assert!(
+            !lines.iter().any(|line| line == "462"),
+            "an echoed number is the child's own text: {lines:?}"
+        );
+    }
+
+    /// **#1069 (2), the non-`Bash` control.** On main the print test reads a call's `file_path`/
+    /// `path` where there is no command, and a `Read`'s path is not a print command — so a `Read`'s
+    /// own lines DO count as the child's output. Taking the command alone made every `Read`, `Grep`
+    /// and MCP result grade against `""` and silently stop contributing.
+    #[test]
+    fn a_reads_lines_still_count_as_child_evidence() {
+        use jack_provider::{ContentBlock, Message, Origin, Role};
+        let call = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::ToolUse {
+                id: "r1".to_string(),
+                name: "Read".to_string(),
+                // No `command` at all — this is the case that regressed.
+                input: serde_json::json!({ "file_path": "/w/Cargo.toml" }),
+            }],
+            is_meta: false,
+            origin: Origin::Task,
+        };
+        let result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "r1".to_string(),
+                content: serde_json::json!("edition = \"2021\""),
+                tool_use_result: None,
+                is_error: false,
+            }],
+            is_meta: false,
+            origin: Origin::ToolRound,
+        };
+        let evidence = printed_evidence(&[call, result]);
+        assert!(
+            evidence.lines.iter().any(|line| line.contains("edition")),
+            "a Read's own lines are the child's evidence: {:?}",
+            evidence.lines
+        );
+        assert!(
+            evidence.commands.is_empty(),
+            "a Read has no command to carry: {:?}",
+            evidence.commands
+        );
+    }
+
+    /// **#1069 (2), the bound.** Thirty successful calls of ten lines each must hand over EXACTLY
+    /// [`MAX_CHILD_LINES`]. The guard was tested after the push, so each older call added one more
+    /// line before breaking and the cap was exceeded by one per call.
+    #[test]
+    fn the_line_bound_holds_exactly_across_many_calls() {
+        use jack_provider::{ContentBlock, Message, Origin, Role};
+        let mut messages = Vec::new();
+        for index in 0..30 {
+            messages.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: format!("b{index}"),
+                    name: "Bash".to_string(),
+                    input: serde_json::json!({ "command": format!("run {index}") }),
+                }],
+                is_meta: false,
+                origin: Origin::Task,
+            });
+            let body: String = (0..10)
+                .map(|line| format!("line {index}-{line}\n"))
+                .collect();
+            messages.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: format!("b{index}"),
+                    content: serde_json::json!(body),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+                origin: Origin::ToolRound,
+            });
+        }
+        let evidence = printed_evidence(&messages);
+        assert_eq!(
+            evidence.lines.len(),
+            MAX_CHILD_LINES,
+            "the cap is exact, not one per call over: {}",
+            evidence.lines.len()
+        );
+        // The commands keep their own bound and are not cut short by the line cap.
+        assert_eq!(evidence.commands.len(), MAX_CHILD_COMMANDS);
     }
 
     use serde_json::json;

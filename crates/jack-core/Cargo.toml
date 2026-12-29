@@ -53,7 +53,11 @@ uuid.workspace = true
 # its suspended run to `tokio::spawn`, so `rt` (not the macros, not a runtime type) is a real
 # dependency. Only the elapse branch of `SpawnedAgents::continue_named` calls it, and only ever
 # from inside the CLI's runtime, so the crate stays usable by a caller that never detaches.
-tokio = { version = "1", features = ["rt"] }
+# #1078: `rt-multi-thread` only names the FLAVOUR, for `Handle::runtime_flavor()`. The stop-facts
+# wait parks its thread on a `Condvar` and may hand the parked work off; that hand-off panics on a
+# `current_thread` runtime, so it is taken only when the flavour says it is there. A feature and not
+# a dependency: the binary's own runtime comes from jack-cli either way.
+tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 
 # #465: team files are shared across several Jack processes, so a read-modify-write must hold a
 # CROSS-PROCESS lock. `flock(2)` has no std wrapper at the declared 1.86 floor, and `libc` is

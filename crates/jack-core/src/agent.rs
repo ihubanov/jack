@@ -769,14 +769,53 @@ pub const STOPPED_JUST_NOW: &str = "The operator stopped everything with ctrl+k.
 /// empty `ended` alone is not evidence that nothing ran — a key over the lead's own `Bash` call
 /// emptied it and still said `no helper and no command began`. What never started is a separate
 /// matter from what the key found, and is listed as such.
-fn stopped_sentence(facts: Option<&jack_graph::workers::StopFacts>) -> String {
+fn stopped_sentence(facts: Option<&jack_graph::workers::StopFacts>, still_ending: bool) -> String {
     let Some(facts) = facts else {
         return STOPPED_JUST_NOW.to_string();
     };
-    let mut out = String::from(
-        "The operator stopped everything with ctrl+k. No subtask and no background command is \
-         running now, and none may start before the operator writes again.",
-    );
+    // #1064 point 2: this is spoken a moment AFTER the press, when its own bounded KILL has landed.
+    // An entry whose pid is already gone would otherwise be called STILL RUNNING.
+    let still: Vec<&jack_graph::workers::StillRunning> = facts
+        .still_running
+        .iter()
+        .filter(|left| jack_tools::still_alive(left.pid))
+        .collect();
+    let mut out = String::new();
+    // #1064 point 3: `still_ending` — the request was given the whole bound and the kill has still not
+    // reported. The empty survivor list is then NOT evidence of an end, so the bare "nothing is
+    // running" must not stand: the request names what is known and says the ending is under way.
+    if !still.is_empty() {
+        out.push_str(
+            "The operator stopped everything with ctrl+k. Nothing may start before the operator \
+             writes again, but the stop could NOT end all of it — these are STILL RUNNING and keep \
+             running on their own:",
+        );
+        out.push_str(&listed(
+            still
+                .iter()
+                .map(|left| format!("\"{}\" (pid {})", left.command, left.pid)),
+        ));
+        out.push_str(
+            "\nDo not call these finished, and do not wait for them either: nothing will report them \
+             after the turn ends.",
+        );
+    } else if still_ending {
+        out.push_str(
+            "The operator stopped everything with ctrl+k, and Jack is still ending these — the kill \
+             has not reported back, so this is not yet the empty machine it will be. Nothing may \
+             start before the operator writes again, and nothing started now will outlive the turn:",
+        );
+        out.push_str(&listed(facts.ended.iter().map(|run| run.title.clone())));
+        out.push_str(
+            "\nDo not call these finished and do not wait for them either: nothing will report them \
+             after the turn ends.",
+        );
+    } else {
+        out.push_str(
+            "The operator stopped everything with ctrl+k. No subtask and no background command is \
+             running now, and none may start before the operator writes again.",
+        );
+    }
     if facts.found_nothing {
         out.push_str(
             "\nNothing was running when the key landed: no helper, no background command and no \
@@ -2351,6 +2390,11 @@ impl PromptQueue {
         // #953: the QUEUE is what writes this, and a queue does not know the agent, so the mirror
         // goes to the process cell. That is the cell the operator's key presses and the one an agent
         // with no own cell asks, so the lift still lines up.
+        //
+        // #1078: still the process cell and only it — the plan act that lifts a stop is a `TodoWrite`
+        // call in `jack-tools`, which cannot see this agent, so the cell it asks is the one that must
+        // be written. The agent's own cell is written where the agent IS known (`with_hold` hands the
+        // runner the same cell), so the loop and the runner's gate never disagree.
         jack_graph::workers::process_hold().note_read(seq);
     }
 
@@ -2572,6 +2616,15 @@ pub trait ToolRunner: Send + Sync {
     /// nor interprets it. Runners that reach a permission decision must carry it into that
     /// decision (#273) so an answer can be attributed to the call that produced it.
     async fn run(&self, call_id: &str, tool: &str, input: &Value) -> ToolOutput;
+
+    /// #1078: hand the runner the stop cell its agent asks, so a gate the runner owns and the
+    /// agent's own loop read ONE cell. Stamped by the agent on every build step that moves its
+    /// cell (`with_tools`, `with_hold`, `on_the_process_hold`), so the order they are called in
+    /// cannot leave the two apart.
+    ///
+    /// Defaulted to a no-op: a runner with no stop gate of its own (every stub) has nothing to
+    /// ask, and a runner driven WITHOUT an agent keeps its own `cfg!(test)` cell.
+    fn set_hold_cell(&mut self, _hold: Option<Arc<jack_graph::workers::PoolHold>>) {}
 }
 
 /// The terminal state of a [`Agent::run`] call.
@@ -6282,6 +6335,8 @@ impl Agent {
     #[must_use]
     pub fn with_hold(mut self, hold: Arc<jack_graph::workers::PoolHold>) -> Self {
         self.hold = Some(hold);
+        // #1078: the runner's own stop gate must ask the same cell as this agent's loop.
+        self.runner.set_hold_cell(self.hold.clone());
         self
     }
 
@@ -6315,6 +6370,8 @@ impl Agent {
     #[must_use]
     pub fn on_the_process_hold(mut self) -> Self {
         self.hold = None;
+        // #1078: the runner's gate moves with the agent's — both ask the process cell or neither.
+        self.runner.set_hold_cell(None);
         self
     }
 
@@ -6958,13 +7015,19 @@ impl Agent {
                     // child lines alone (`ToolCall::haystack`).
                     for row in &done {
                         let lines = crate::done_rows::child_lines_of(&graph, row);
-                        if lines.is_empty() {
+                        // #1069 (2): and the commands the child really ran — the INPUT half. A
+                        // reply normally reports `<cmd> -> 462`, so output alone left the sentence
+                        // refused. Both halves are the child's own; the report's prose is not.
+                        let commands = crate::done_rows::child_commands_of(&graph, row);
+                        if lines.is_empty() && commands.is_empty() {
                             continue;
                         }
                         let position = used.len();
-                        used.push(
+                        self.note_evidence(
+                            &mut *used,
                             crate::verify::ToolCall::new("Agent", false, "")
                                 .with_child_lines(lines)
+                                .with_child_commands(commands)
                                 .with_effect(position, false),
                         );
                     }
@@ -7716,6 +7779,9 @@ impl Agent {
     pub fn with_tools(mut self, tools: Vec<ToolDefinition>, runner: Box<dyn ToolRunner>) -> Self {
         self.tools = Mutex::new(tools);
         self.runner = runner;
+        // #1078: a runner can be installed after `with_hold`, so the cell is stamped here too —
+        // whatever the order, the runner's stop gate asks the cell this agent asks.
+        self.runner.set_hold_cell(self.hold.clone());
         self
     }
 
@@ -11604,7 +11670,8 @@ impl Agent {
                     let refused = failure_class
                         .as_ref()
                         .is_some_and(|class| crate::reasoning::is_refusal_tag(&class.tag()));
-                    used.push(
+                    self.note_evidence(
+                        &mut used,
                         crate::verify::ToolCall::new(name.clone(), call_failed, &out.content)
                             .with_input(&input.to_string())
                             .with_effect(position, changed_state)
@@ -11612,26 +11679,19 @@ impl Agent {
                             // #956 (1): a spawn call carries the result lines its CHILD printed, so
                             // the row's real output can close the lead's goal and claim. Empty for
                             // every other tool, and only the child's own successful non-print calls
-                            // contribute (see `graph_workers::printed_lines`).
+                            // contribute (see `graph_workers::printed_evidence`).
                             .with_child_lines(crate::graph_workers::child_lines_from_outcome(
                                 out.outcome.as_ref(),
-                            )),
+                            ))
+                            // #1069 (2): and the commands it really RAN. A reply normally reports
+                            // `<cmd> -> 462`; on the lead's own calls that half is the `input`, and
+                            // a child's calls contribute none of it without this.
+                            .with_child_commands(
+                                crate::graph_workers::child_commands_from_outcome(
+                                    out.outcome.as_ref(),
+                                ),
+                            ),
                     );
-                    // #1030 (correction 1): the same call joins the session's ONE log, so the gate
-                    // does not hold this run's calls twice (`used` is not read there any more). It
-                    // lands in this run's part, past `claims_run_base`; the bound drops from the
-                    // front, so the base steps back with the drain.
-                    {
-                        let mut log = self.claims_log.lock_ok();
-                        log.extend(used.last().cloned());
-                        let mut base = self.claims_run_base.lock_ok();
-                        // (correction 1): this RUN's calls are never cut, so the bound may only
-                        // eat into the earlier part. Draining past `claims_run_base` dropped this
-                        // run's own proof and contradicted the rule the split exists for.
-                        // Byte-bounded, not count-bounded (#1030 (3)): most calls are small, so a
-                        // count both over-kept a clean session and under-kept a busy one.
-                        crate::claims::bound_earlier(&mut log, &mut base);
-                    }
                     // #886 ask 2: a shell call is the one thing that grows a scratch tree, so this is
                     // where the size is looked at. `check_session` carries its own throttle (a minute)
                     // and its own silence (small, unreadable, already said at this doubling), so the
@@ -16153,11 +16213,55 @@ impl Agent {
     /// that the operator can trust it over what the model claimed.
     fn stop_line(&self) -> String {
         let (count, _) = self.open_row_titles();
+        // #1064 point 3: the same wait as the sentence, so the operator's own line cannot say
+        // "nothing is running" over a command the key is still ending. `still_ending` means the bound
+        // passed with the press unfinished, and it then never claims an empty machine.
+        let (facts, still_ending) = self.await_stop_facts();
+        // #1064 point 2: a process the key could not end is named here, and it wins over the bare
+        // "nothing is running" — the operator reads this line, not the model's claim.
+        // #1064 point 2: this line is spoken a moment after the press, when its own bounded KILL has
+        // had time to land. A pid already gone must not be shown as still running.
+        let still: Vec<jack_graph::workers::StillRunning> = facts
+            .map(|facts| facts.still_running)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|left| jack_tools::still_alive(left.pid))
+            .collect();
+        if !still.is_empty() {
+            let named: Vec<String> = still
+                .iter()
+                .take(3)
+                .map(|left| format!("{} (pid {})", left.command, left.pid))
+                .collect();
+            let more = still.len().saturating_sub(named.len());
+            let mut shown = named.join(", ");
+            if more > 0 {
+                shown.push_str(&format!(" and {more} more"));
+            }
+            return format!(
+                "Stopped by you: {} {} still running: {shown}, {count} {} open. Write to go on.",
+                still.len(),
+                if still.len() == 1 {
+                    "command is"
+                } else {
+                    "commands are"
+                },
+                if count == 1 { "item" } else { "items" }
+            );
+        }
         let live = self.live_count_now();
         if live > 0 {
             return format!(
                 "Stopped by you: {live} {} still running, {count} {} open. Write to go on.",
                 if live == 1 { "thing" } else { "things" },
+                if count == 1 { "item" } else { "items" }
+            );
+        }
+        // #1064 point 3: the bound passed with the press still unfinished, so what is not found here
+        // is not yet the end state — the line says the ending is under way rather than "nothing".
+        if still_ending {
+            return format!(
+                "Stopped by you: a command is still being ended, {count} {} open. Write to go on.",
                 if count == 1 { "item" } else { "items" }
             );
         }
@@ -18273,6 +18377,63 @@ impl Agent {
     /// prompt is the one from BEFORE it, and a line there would invite a re-plan that cannot lift the
     /// stop yet (#932 review). So the guard is `delivered > stopped_at`, not merely "a message was
     /// ever delivered".
+    /// #1064 point 3: the facts of the newest press, waiting (bounded) until that press is COMPLETE.
+    ///
+    /// The request is assembled 30–400 ms after the key — inside the kill's TERM grace and its walks
+    /// — so reading the slot here unwaited is what sent out the bare sentence or the PREVIOUS press's
+    /// facts. The `bool` is `true` when the bound passed with the press still running; the caller
+    /// must then not call the machine empty.
+    ///
+    /// Blocking is safe HERE and that is what the brief asked to be shown: the runtime is
+    /// multi-threaded (`Builder::new_multi_thread`, `crates/jack-cli/src/main.rs`), and the kill
+    /// itself runs on the blocking pool, so the thread that waits is never the one ending commands.
+    /// #1078 point 1: `end_command_max()` is ZERO where nothing is walked (Windows): no group to
+    /// signal and no grace to give, so the press's facts are already complete when the request is
+    /// assembled. Waiting the zero out still called every finished press unfinished, because a press
+    /// that has not yet reported is "pending" for a few microseconds and the zero deadline expired
+    /// first. A zero bound therefore means "do not claim it is still ending".
+    fn await_stop_facts(&self) -> (Option<jack_graph::workers::StopFacts>, bool) {
+        self.await_stop_facts_for(jack_tools::end_command_max())
+    }
+
+    /// The same wait under an explicit bound, so a row can drive a hanging kill without sleeping out
+    /// the real 2.3 s grace+bound.
+    fn await_stop_facts_for(
+        &self,
+        bound: std::time::Duration,
+    ) -> (Option<jack_graph::workers::StopFacts>, bool) {
+        let hold = self.hold();
+        let press = hold.press_generation();
+        // #1078: the press is read from, and waited on, the cell the agent HOLDS. An agent with its
+        // own hold never presses the process cell, so waiting on the process cell waited on another
+        // press entirely — a row that pressed its own cell was reported unfinished after the full
+        // bound and every row that did not press was stuck behind a stranger's stale pending number.
+        // #1078 point 1: nothing to walk and nothing to grace — the facts are what the press already
+        // published, and a pending number here is not evidence of work left behind.
+        if bound.is_zero() {
+            return (hold.stop_facts(), false);
+        }
+        let mut still_ending = false;
+        if hold.facts_pending(press) {
+            // #1078 point 2: the wait parks the thread on a `Condvar`, so a plain wait on a runtime
+            // with ONE worker blocks the very worker that would run the kill's continuation and the
+            // bound then always passes. `block_in_place` hands the parked thread's work to a
+            // replacement, which is what makes a one-CPU runtime behave like a many-CPU one.
+            //
+            // A `current_thread` runtime cannot hand off: `block_in_place` panics there, so it is
+            // only used on the multi-threaded flavour and the flat wait stays for the rest.
+            let hand_off = tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            still_ending = if hand_off {
+                tokio::task::block_in_place(|| hold.wait_for_facts(bound))
+            } else {
+                hold.wait_for_facts(bound)
+            };
+            still_ending = !still_ending;
+        }
+        (hold.stop_facts(), still_ending)
+    }
+
     fn append_stop_line(
         &self,
         out: &mut Vec<Message>,
@@ -18306,10 +18467,14 @@ impl Agent {
             if !self.hold().claim_turn_sentence() {
                 return;
             }
+            // #1064 point 3: the sentence must carry THIS press's facts, and the press is still
+            // running its TERM grace and its walks when this request is assembled (30–400 ms after
+            // the key). Waiting is what closes that race — no delay by feeling.
+            let (facts, still_ending) = self.await_stop_facts();
             out.push(Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
-                    text: stopped_sentence(self.hold().stop_facts().as_ref()),
+                    text: stopped_sentence(facts.as_ref(), still_ending),
                 }],
                 is_meta: true,
                 origin: Origin::HarnessContinuation,
@@ -22566,6 +22731,45 @@ impl Agent {
     /// `Write` returns, the `Read N lines of` frame, a `[Read truncated: …]` note, hidden-block
     /// standins, the image note and the notes merged at the result site (`repeat_note`,
     /// `poll_nudge`) are bytes JACK wrote about the call, and none of them may taint.
+    /// **#1069**: one evidence entry into the run's `used` list — the identical pair of steps every
+    /// producer performs (stamp the position, then push), so the pool's rows and the lead's own
+    /// calls cannot drift apart.
+    ///
+    /// The caller stamps `with_effect(position, wrote)` itself, because only the caller knows
+    /// whether anything was written: `position` is the log index a derived criterion cites and the
+    /// point a later write stales, and `wrote` is what [`crate::claims::gaps_with`] cuts on.
+    fn note_evidence(
+        &self,
+        used: &mut Vec<crate::verify::ToolCall>,
+        call: crate::verify::ToolCall,
+    ) {
+        used.push(call);
+        self.log_evidence(used.last().cloned());
+    }
+
+    /// **#1030 (correction 1)**: the same call joins the session's ONE log, so the gate does not
+    /// hold this run's calls twice (`used` is not read there any more). It lands in this run's part,
+    /// past `claims_run_base`; the bound drops from the front, so the base steps back with the
+    /// drain.
+    ///
+    /// **#1069**: the pool's rows come through here too, on the same terms — same part, same bound —
+    /// because a row's child ran the command whether or not the lead typed it, and the claim check
+    /// reads the log alone. A write after the entry stales it exactly as it stales a lead call.
+    fn log_evidence(&self, call: Option<crate::verify::ToolCall>) {
+        if call.is_none() {
+            return;
+        }
+        let mut log = self.claims_log.lock_ok();
+        log.extend(call);
+        let mut base = self.claims_run_base.lock_ok();
+        // (correction 1): this RUN's calls are never cut, so the bound may only eat into the earlier
+        // part. Draining past `claims_run_base` dropped this run's own proof and contradicted the
+        // rule the split exists for. Byte-bounded, not count-bounded (#1030 (3)): most calls are
+        // small, so a count both over-kept a clean session and under-kept a busy one. The #1055
+        // entry bound holds for a pool row by the same call.
+        crate::claims::bound_earlier(&mut log, &mut base);
+    }
+
     fn note_tool_output(&self, text: &str, operator_brief: &str, model_args: &Value) {
         if text.is_empty() {
             return;
@@ -28909,10 +29113,14 @@ mod tests {
     /// per row and never a loop.
     #[tokio::test]
     async fn a_turn_does_not_end_over_a_row_nobody_started() {
-        let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
-            .iter()
-            .map(|key| (key.to_string(), std::env::var(key).ok()))
-            .collect();
+        // #1078: the lock comes FIRST, before the width is pinned. Both of this row's facts are
+        // process-wide — the `JACK_GRAPH_MAX_WORKERS` env and the stop cell — and it used to touch
+        // neither under the lock, so in the full run it raced a locked neighbour BOTH ways: its
+        // `1` worker made the neighbour's row undispatchable ("the lead's plan act ... lifts the
+        // stop" over a pool that could not run), and the neighbour's ctrl+k was still in force here
+        // at the dispatch seam, so this row steered nothing and got `[]`. Each passed alone.
+        // `pool_hold_cell` also restores the env on drop; the width is pinned to one AFTER it.
+        let _cell = pool_hold_cell();
         std::env::set_var("JACK_GRAPH", "1");
         std::env::set_var("JACK_GRAPH_MAX_WORKERS", "1");
 
@@ -28961,16 +29169,7 @@ mod tests {
             .await
             .expect("the turn completes");
 
-        for key in ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"] {
-            match saved
-                .iter()
-                .find(|(name, _)| name == key)
-                .and_then(|(_, v)| v.clone())
-            {
-                Some(value) => std::env::set_var(key, value),
-                None => std::env::remove_var(key),
-            }
-        }
+        // The env and the stop are put back by `_cell`'s own Drop, so nothing is undone by hand.
 
         // The stub's own `done` text also arrives as a `HarnessContinuation` message, so the filter
         // is on the steer's own opening, not on the origin alone.
@@ -29225,7 +29424,7 @@ mod tests {
         // It presses the process-wide key and holds `pool_hold_cell()` meanwhile (#953).
         .on_the_process_hold();
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         let run = agent
             .run(vec![Message {
                 role: Role::User,
@@ -29578,6 +29777,18 @@ mod tests {
 
     fn pool_hold_cell() -> PoolCell {
         let guard = pool_lock();
+        // #1064 point 3: a press left PENDING by an earlier row would be waited out by THIS row's
+        // request and turn its settled sentence into the still-ending one — the two rows here
+        // passed alone and failed in the full run for exactly that. Completing a stale press on
+        // entry scopes the counter to the row that presses next; a row that presses on purpose
+        // afterwards still gets its own pending number.
+        let stale = jack_graph::workers::press_generation();
+        if jack_graph::workers::stop_facts_pending(stale) {
+            jack_graph::workers::finish_stop_facts(
+                stale,
+                jack_graph::workers::StopFacts::default(),
+            );
+        }
         let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
             .iter()
             .map(|key| (key.to_string(), std::env::var(key).ok()))
@@ -29588,6 +29799,34 @@ mod tests {
             _serial: guard,
             saved,
         }
+    }
+
+    /// #1078: press the PROCESS cell and finish the press AT ONCE.
+    ///
+    /// Rows here run under the lock, but four rows of `agents.rs` read the same process cell WITHOUT
+    /// one, and they are refused at the spawn gate (`agents.rs:5654`) while any press is in force. A
+    /// bare `stop_pool` left the press PENDING with no kill behind it, and the request then waited out
+    /// the whole 2.3 s bound for facts that were never coming — long enough for those four rows to be
+    /// scheduled into the middle of it. Completing the press immediately scopes the refusal to the
+    /// microseconds it takes this row to get from the press to its request.
+    ///
+    /// The caller MUST already hold the lock (via [`pool_hold_cell`]); taking it here would deadlock.
+    /// A row that then records real facts still lands them — `finish_stop_facts` merges, and a second
+    /// completion is a no-op — and the rows that must stay PENDING (`a_hanging_kill_…`, the two race
+    /// rows) press an OWN cell and never come through here.
+    fn press_process_cell_now() -> u64 {
+        press_done()
+    }
+
+    /// Press the process cell and complete the press at once: the default facts, no kill behind it.
+    ///
+    /// #1078: a press left PENDING costs every request in the row the whole 2.3 s wait bound, and the
+    /// rows stand in line at the one lock — 31 rows over 60 s and a 399 s suite instead of ~90 s. Only
+    /// a row whose SUBJECT is the pending press leaves it open (it presses an OWN cell for that).
+    fn press_done() -> u64 {
+        let press = jack_graph::workers::stop_pool(queued_seq_now());
+        jack_graph::workers::finish_stop_facts(press, jack_graph::workers::StopFacts::default());
+        press
     }
 
     /// #932: one scratch dir holding a single READY row, and its claims dir.
@@ -29635,6 +29874,21 @@ mod tests {
                 crate::graph_workers::SubtaskRun::done("read it", 5)
             },
         )
+    }
+
+    /// #1078: an agent on a cell of its OWN, with that cell handed back.
+    ///
+    /// The press a row makes and the press its request waits on must be the SAME cell. Pressing the
+    /// process cell from a row that never completes its press left a pending number there, and every
+    /// later row's request — including four rows of `agents.rs` that only read — waited it out, which
+    /// is the outage this fixes. A row on its own cell disturbs nothing and does not need the lock.
+    fn pool_agent_on_own_cell(
+        journal: jack_graph::Journal,
+        claims_dir: &std::path::Path,
+    ) -> (Agent, std::sync::Arc<jack_graph::workers::PoolHold>) {
+        let hold = std::sync::Arc::new(jack_graph::workers::PoolHold::new());
+        let agent = pool_agent(journal, claims_dir).with_hold(hold.clone());
+        (agent, hold)
     }
 
     fn pool_agent(journal: jack_graph::Journal, claims_dir: &std::path::Path) -> Agent {
@@ -30004,6 +30258,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// **#1069, the deciding row.** A pool round's children run the two commands and print their
+    /// answers; the lead answers with both numbers. It must not be refused, and neither command may
+    /// run a second time.
+    ///
+    /// The pool starts the row's `Agent` call and never the lead, so a row's calls never reach the
+    /// lead's `used` list — and the claim gate reads the session's ONE log, not `used`. Before
+    /// #1069 a child's own printed line was therefore invisible to axis F: the reply that quoted it
+    /// was refused as an unbacked claim, and the lead re-ran a command the child had already run.
+    /// The row is RED on main through the agent, not on a helper.
+    #[tokio::test]
+    async fn a_pooled_rows_printed_line_backs_the_leads_claim() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("pooled-claim");
+        // `pool_fixture` already opens `s0`; only the SECOND row is added here, as in the row above.
+        open_row(&journal, "s1", "job 2");
+        // The rows the pool actually started, in order: a second entry for a command is a re-run.
+        let ran: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = ran.clone();
+        let execute: crate::graph_workers::GraphExecute = std::sync::Arc::new(
+            move |id: &str,
+                  _brief: &str,
+                  _writes: Option<Vec<String>>,
+                  _iso: Option<crate::agents::Isolation>| {
+                recorder.lock().expect("recorder").push(id.to_string());
+                if id == "s0" {
+                    crate::graph_workers::SubtaskRun::done("job 1 ran", 5)
+                        .with_child_commands(vec!["python3 -c 'print(6*7*11)'".into()])
+                        .with_child_lines(vec![
+                            "462".into(),
+                            // The artifact the task names, so axis A is settled by a child's own line
+                            // too and the row measures axis F alone.
+                            "wrote counts.txt".into(),
+                        ])
+                } else {
+                    crate::graph_workers::SubtaskRun::done("job 2 ran", 5)
+                        .with_child_commands(vec!["python3 -c 'print(13*17*3)'".into()])
+                        .with_child_lines(vec!["663".into()])
+                }
+            },
+        );
+        // **Run 1's own sentence**, verbatim: the COMMAND quoted, then the number, then the pass
+        // word. Four of the four refused spans in runs 1 and 17 were this shape, and not the number
+        // — so a row that quoted only `462` would prove the wrong half.
+        let reply = "Job 1: `python3 -c 'print(6*7*11)'` -> `462` (exit 0). \
+                     Job 2: `python3 -c 'print(13*17*3)'` -> `663` (exit 0).";
+        let mut stub = StubProvider::new(Quirks::VANILLA).with_script(probe_tool_round());
+        for _ in 0..20 {
+            stub = stub.with_script(end_turn_script(reply));
+        }
+        let provider = SharedStub::new(stub);
+        let agent = Agent::new(
+            Box::new(provider.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                verify: crate::verify::VerificationSettings {
+                    gate: true,
+                    done_check: true,
+                    ..crate::verify::VerificationSettings::default()
+                },
+                // A wrong refusal buys extra rounds; the count is not the assertion.
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(vec![budget_tool("Read")], Box::new(OkRunner))
+        .with_graph_journal(Some(journal))
+        .with_graph_workers(execute, &claims_dir);
+        // The goals are what a child's line is FOR: without a deriver nothing is derived, the run
+        // falls to the judge, and a no-judge fixture reports `JudgeUnreachable` instead of the
+        // refusal this row is about.
+        let derived_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let agent = agent.with_criteria_deriver(Some(Arc::new(PooledRowDeriver {
+            seen: derived_seen.clone(),
+        })
+            as Arc<dyn crate::verify::CriteriaDeriver>));
+
+        let run = agent
+            .run_with(
+                vec![user_msg(
+                    "run job 1 and job 2, write the counts to counts.txt",
+                )],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+
+        let all: String = provider
+            .requests()
+            .iter()
+            .flat_map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .map(message_text)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Read off the deriver first: on a clean pass the goal text rides no request, so the
+        // transcript cannot show whether anything was derived at all. A refusal buys another round
+        // and the deriver is asked again each time, so the count is `>=` — what matters is that
+        // BOTH goals were derived, with the numbers the children printed.
+        {
+            let derived = derived_seen.lock().expect("recorder");
+            for number in ["462", "663"] {
+                assert!(
+                    derived.iter().any(|text| text.contains(number)),
+                    "the goal for {number} was derived: {derived:?}"
+                );
+            }
+        }
+        assert_eq!(run.outcome, TurnOutcome::EndTurn, "steering: {all}");
+        // Axis F, both of its sentences: `Printed` when the line is read as a result, `Ran` when it
+        // is not. Either one means the child's output never reached the gate.
+        for sentence in [
+            "no successful call in this session printed it",
+            "no successful call ran it in this run",
+        ] {
+            assert!(
+                !all.contains(sentence),
+                "the child's own line backs the claim ({sentence}): {all}"
+            );
+        }
+        // No second run: exactly the two rows, once each. A refusal sends the lead looking for the
+        // output itself, which is the double work #953 counts. The pool runs rows in parallel, so
+        // the ORDER is not asserted — two entries for one command would be the defect either way.
+        let mut ran_rows = ran.lock().expect("recorder").clone();
+        ran_rows.sort();
+        assert_eq!(
+            ran_rows,
+            vec!["s0".to_string(), "s1".to_string()],
+            "each command ran once: {all}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #932: the key ENDS the round and nothing restarts it until the lead has READ a later
     /// operator message.
     ///
@@ -30021,7 +30411,7 @@ mod tests {
         let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
 
         // The key: the mark is the operator stream's seq at this instant.
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         let prompt = QueuedPrompt::new("stop that, do X instead");
         queue.enqueue(prompt.clone());
 
@@ -30083,7 +30473,7 @@ mod tests {
         let queue = PromptQueue::new();
         let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         let prompt = QueuedPrompt::operator("do Y instead");
         queue.enqueue(prompt.clone());
         assert!(
@@ -30119,7 +30509,7 @@ mod tests {
         let queue = PromptQueue::new();
         let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         let prompt = QueuedPrompt::team_inbox("a peer asks for a row");
         queue.enqueue(prompt.clone());
 
@@ -30161,7 +30551,7 @@ mod tests {
         let queue = PromptQueue::new();
         let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         // Operator first, peer second, so the PEER carries the newer seq.
         queue.enqueue(QueuedPrompt::operator("do Y instead"));
         queue.enqueue(QueuedPrompt::team_inbox("a peer asks for a row"));
@@ -30217,7 +30607,7 @@ mod tests {
 
         assert_ne!(child.prompt_owner(), lead.prompt_owner(), "disjoint owners");
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         let prompt = QueuedPrompt::operator("do Z instead");
         queue.enqueue(prompt.clone());
 
@@ -30386,7 +30776,11 @@ mod tests {
             &claims_dir,
         );
         let observer = NoticeObserver(std::sync::Mutex::new(Vec::new()));
-        jack_graph::workers::stop_pool(queued_seq_now());
+        // The press is completed here the way the reactor completes it: a bare `stop_pool` with no
+        // kill behind it stays PENDING, and a request that waits on it would then speak the
+        // still-ending sentence instead of the settled one this row is about.
+        let press = jack_graph::workers::stop_pool(queued_seq_now());
+        jack_graph::workers::finish_stop_facts(press, jack_graph::workers::StopFacts::default());
 
         let result = agent
             .run_with(
@@ -30445,7 +30839,7 @@ mod tests {
             journal,
             &claims_dir,
         );
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
 
         let result = agent
             .run(vec![user_msg("run sleep(601)")])
@@ -30479,7 +30873,7 @@ mod tests {
             journal,
             &claims_dir,
         );
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
 
         let result = agent
             .run(vec![user_msg("run sleep(601)")])
@@ -30518,7 +30912,10 @@ mod tests {
             &claims_dir,
         );
         let observer = NoticeObserver(std::sync::Mutex::new(Vec::new()));
-        jack_graph::workers::stop_pool(queued_seq_now());
+        // Completed as the reactor would: an uncompleted press is PENDING, and the request would
+        // wait out its bound and read the still-ending sentence.
+        let press = jack_graph::workers::stop_pool(queued_seq_now());
+        jack_graph::workers::finish_stop_facts(press, jack_graph::workers::StopFacts::default());
 
         let result = agent
             .run_with(vec![user_msg("run sleep(601)")], Some(&observer))
@@ -30594,7 +30991,7 @@ mod tests {
             journal,
             &claims_dir,
         );
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         // The lead reads a message issued after the key (#932's watermark), so the stop may be
         // lifted and the check is no longer covered by it.
         jack_graph::workers::note_pool_read(jack_graph::workers::pool_stopped_at() + 1);
@@ -30644,13 +31041,13 @@ mod tests {
     async fn a_stopped_lead_starts_no_helper_until_a_newer_message_is_read() {
         let _cell = pool_hold_cell();
         let spawner = std::sync::Arc::new(StopSpawner(std::sync::atomic::AtomicUsize::new(0)));
-        let runner = crate::agents::AgentToolRunner::only(spawner.clone());
+        let runner = crate::agents::AgentToolRunner::only(spawner.clone()).on_the_process_hold();
         let input = serde_json::json!({
             "description": "look at the peer config",
             "prompt": "how does the peer config work",
             "subagent_type": "Explore",
         });
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
 
         let refused = runner
             .run("c1", crate::agents::AGENT_TOOL_NAME, &input)
@@ -30712,7 +31109,7 @@ mod tests {
         let queue = PromptQueue::new();
         let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         queue.enqueue(QueuedPrompt::operator("stop that, do something else"));
         let mut messages = Vec::new();
         let mut surfaced = std::collections::HashSet::new();
@@ -30779,7 +31176,7 @@ mod tests {
         for index in 0..22 {
             open_row(&journal, &format!("r{index}"), &format!("row {index}"));
         }
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         // The line exists only once a turn ENDS, and what ends one now is a plain text answer
         // (whatever the count), not the open rows on their own — so set that state the way the
         // answer's own reader would.
@@ -30833,7 +31230,7 @@ mod tests {
         // `journal_with_readers(1, …)` seeds one Running row and no `open_row` is added, so this is
         // exactly one open row.
         let one = pool_agent(journal1, &claims_dir1);
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_done();
         let reason = one.stopped_end_reason().expect("one open row still ends");
         assert!(reason.contains("1 item open"), "singular: {reason}");
         assert!(
@@ -30871,8 +31268,9 @@ mod tests {
                 },
             ],
             not_started: Vec::new(),
+            still_running: Vec::new(),
         };
-        let sentence = stopped_sentence(Some(&facts));
+        let sentence = stopped_sentence(Some(&facts), false);
 
         assert!(
             sentence.contains("watch the build") && sentence.contains("check the peers"),
@@ -30908,8 +31306,9 @@ mod tests {
             found_nothing: false,
             ended: Vec::new(),
             not_started: vec!["write the docs".to_string()],
+            still_running: Vec::new(),
         };
-        let sentence = stopped_sentence(Some(&facts));
+        let sentence = stopped_sentence(Some(&facts), false);
 
         assert!(
             sentence.contains("write the docs"),
@@ -30941,8 +31340,9 @@ mod tests {
                 })
                 .collect(),
             not_started: Vec::new(),
+            still_running: Vec::new(),
         };
-        let sentence = stopped_sentence(Some(&facts));
+        let sentence = stopped_sentence(Some(&facts), false);
 
         assert_eq!(
             sentence.matches("\n  - ").count(),
@@ -30968,16 +31368,53 @@ mod tests {
             found_nothing: true,
             ..Default::default()
         };
-        let empty = stopped_sentence(Some(&checked_empty));
+        let empty = stopped_sentence(Some(&checked_empty), false);
         assert!(
             empty.contains("Nothing was running"),
             "the checked empty press says so out loud: {empty}"
         );
 
-        let missing = stopped_sentence(None);
+        let missing = stopped_sentence(None, false);
         assert_eq!(
             missing, STOPPED_JUST_NOW,
             "a press with no record falls back to the bare sentence"
+        );
+    }
+
+    /// #1064 point 2: a process the key could NOT end is named, and the bare sentence is dropped.
+    ///
+    /// The kill is bounded, so a survivor is a real outcome (uninterruptible sleep, a fork in the
+    /// last round, a `setsid`ing daemon). The walk used to throw its list away and the lead was told
+    /// "no background command is running now" over a command still on the machine.
+    #[test]
+    fn a_survivor_of_the_stop_is_named_and_the_nothing_running_sentence_falls_away() {
+        // A LIVE pid: both sentences now drop an entry whose pid is gone by the time they speak
+        // (#1064 point 2), so a made-up number would be filtered out and prove nothing.
+        let live = std::process::id();
+        let facts = jack_graph::workers::StopFacts {
+            still_running: vec![jack_graph::workers::StillRunning {
+                command: "timeout 600 python3 train.py".to_string(),
+                pid: live,
+            }],
+            ..Default::default()
+        };
+        let sentence = stopped_sentence(Some(&facts), false);
+        assert!(
+            !sentence.contains("No subtask and no background command is running now"),
+            "the bare claim must not stand over a survivor: {sentence}"
+        );
+        assert!(
+            sentence.contains("STILL RUNNING")
+                && sentence.contains("timeout 600 python3 train.py")
+                && sentence.contains(&live.to_string()),
+            "the survivor is named by command and pid: {sentence}"
+        );
+
+        // The control: no survivor, the bare sentence is back.
+        let clean = stopped_sentence(Some(&jack_graph::workers::StopFacts::default()), false);
+        assert!(
+            clean.contains("No subtask and no background command is running now"),
+            "a clean stop keeps the plain sentence: {clean}"
         );
     }
 
@@ -30992,7 +31429,7 @@ mod tests {
         let (dir, journal, claims_dir) = pool_fixture("factslife");
         let queue = PromptQueue::new();
         let agent = pool_agent(journal.clone(), &claims_dir).with_queued_prompts(queue.clone());
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         jack_graph::workers::set_stop_facts(jack_graph::workers::StopFacts {
             found_nothing: false,
             ended: vec![jack_graph::workers::EndedRun {
@@ -31002,6 +31439,7 @@ mod tests {
                 ending: false,
             }],
             not_started: Vec::new(),
+            still_running: Vec::new(),
         });
 
         // The keyed request: nothing newer has been read, so the facts go out.
@@ -31041,6 +31479,283 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #1064 point 3, the race itself: a request asked 50 ms after the key must carry what the KILL
+    /// found, even though the kill is still inside its TERM grace and its walks.
+    ///
+    /// `still_running` can only be answered by the kill, so it is the part a request can get only by
+    /// waiting. On c284bfb08 the request read the slot before the press had finished and went out with
+    /// `None` — the bare sentence over a command that had been running for seconds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_asked_during_the_kill_names_what_the_key_ended() {
+        // No `pool_hold_cell()` and no process cell: the press is the row's OWN, so a neighbour keeps
+        // reading an unpressed process cell while this one waits half a second for its kill.
+        let (dir, journal, claims_dir) = pool_fixture("raceended");
+        let (agent, hold) = pool_agent_on_own_cell(journal.clone(), &claims_dir);
+        let live = std::process::id();
+        let press = hold.stop(queued_seq_now());
+        // The pre-kill half only: exactly what the press publishes before it signals anything. The
+        // ended row is here so the test cannot pass on a missing slot alone.
+        hold.set_stop_facts(jack_graph::workers::StopFacts {
+            found_nothing: false,
+            ended: vec![jack_graph::workers::EndedRun {
+                title: "watch the build".to_string(),
+                command: Some("sleep 601".to_string()),
+                secs: 0,
+                ending: false,
+            }],
+            not_started: Vec::new(),
+            still_running: Vec::new(),
+        });
+        // The kill is still running: it completes the press on ANOTHER thread, late enough that a
+        // request which does not wait has already gone out without what the kill found.
+        let finishing = hold.clone();
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            finishing.finish_stop_facts(
+                press,
+                jack_graph::workers::StopFacts {
+                    still_running: vec![jack_graph::workers::StillRunning {
+                        command: "timeout 600 sleep 8655".to_string(),
+                        pid: live,
+                    }],
+                    ..Default::default()
+                },
+            );
+        });
+
+        let mut keyed = Vec::new();
+        agent.append_stop_line(&mut keyed, jack_graph::workers::StopVerdict::NewWork);
+        finisher.join().expect("the kill thread must finish");
+
+        let text: String = keyed
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            text.contains("timeout 600 sleep 8655"),
+            "the request waits for the kill and names what survived it: {text}"
+        );
+        assert!(
+            !text.contains("No subtask and no background command is running now"),
+            "and it does not call the machine empty over a survivor: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1064 point 3: two presses in one turn — the second request carries the SECOND press.
+    ///
+    /// The wait is keyed on the newest press number, so a request assembled after the second key waits
+    /// for the second press and never accepts the first one's completion. The first press is
+    /// completed normally here and the second is completed late with its OWN survivor, so a request
+    /// that reads the slot unwaited shows the first press's survivor instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_press_carries_its_own_facts_not_the_first_ones() {
+        // Own cell, as above: two presses and a 400 ms wait, and the process cell is never touched.
+        let (dir, journal, claims_dir) = pool_fixture("racesecond");
+        let (agent, hold) = pool_agent_on_own_cell(journal.clone(), &claims_dir);
+        let live = std::process::id();
+
+        let first = hold.stop(queued_seq_now());
+        hold.finish_stop_facts(
+            first,
+            jack_graph::workers::StopFacts {
+                found_nothing: false,
+                ended: vec![jack_graph::workers::EndedRun {
+                    title: "first-run".to_string(),
+                    command: Some("sleep 601".to_string()),
+                    secs: 0,
+                    ending: false,
+                }],
+                not_started: Vec::new(),
+                still_running: vec![jack_graph::workers::StillRunning {
+                    command: "first-survivor".to_string(),
+                    pid: live,
+                }],
+            },
+        );
+
+        let second = hold.stop(queued_seq_now());
+        let finishing = hold.clone();
+        let finisher = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            finishing.finish_stop_facts(
+                second,
+                jack_graph::workers::StopFacts {
+                    still_running: vec![jack_graph::workers::StillRunning {
+                        command: "second-survivor".to_string(),
+                        pid: live,
+                    }],
+                    ..Default::default()
+                },
+            );
+        });
+
+        let mut keyed = Vec::new();
+        agent.append_stop_line(&mut keyed, jack_graph::workers::StopVerdict::NewWork);
+        finisher.join().expect("the kill thread must finish");
+
+        let text: String = keyed
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            text.contains("second-survivor"),
+            "the second press's own survivor is named: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1064 point 3, the bound: a kill that hangs still lets the request out, honestly.
+    ///
+    /// The wait must never be unbounded — a stuck `end_command` would hold the lead's request for
+    /// ever. When the bound passes the sentence says so and does NOT claim an empty machine.
+    #[test]
+    fn a_hanging_kill_still_sends_the_request_with_the_honest_sentence() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("racehang");
+        // #1078: its OWN cell, pressed and never completed. On the process cell this row left a
+        // pending number behind for every later row to wait out.
+        let (agent, hold) = pool_agent_on_own_cell(journal.clone(), &claims_dir);
+        let _pending = hold.stop(queued_seq_now());
+        hold.set_stop_facts(jack_graph::workers::StopFacts {
+            found_nothing: false,
+            ended: vec![jack_graph::workers::EndedRun {
+                title: "watch the build".to_string(),
+                command: Some("sleep 601".to_string()),
+                secs: 0,
+                ending: false,
+            }],
+            not_started: Vec::new(),
+            still_running: Vec::new(),
+        });
+
+        // Never completed: the press stays pending, so the wait can only end on its bound.
+        let (facts, still_ending) =
+            agent.await_stop_facts_for(std::time::Duration::from_millis(50));
+        assert!(still_ending, "the bound passed with the press unfinished");
+        let sentence = stopped_sentence(facts.as_ref(), still_ending);
+        assert!(
+            !sentence.contains("No subtask and no background command is running now"),
+            "an unfinished kill must not claim the machine is empty: {sentence}"
+        );
+        assert!(
+            sentence.contains("Jack is still ending these"),
+            "the sentence says the ending is under way: {sentence}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1078 point 1: a ZERO bound must never claim the ending is under way.
+    ///
+    /// `end_command_max()` is zero where nothing is walked (Windows: no group to signal, no grace to
+    /// give). The facts are complete the moment the press publishes them, but a press not yet
+    /// reported still says `pending` for the microseconds before its kill returns — and a zero
+    /// deadline expires first, so every finished press was reported unfinished and every stop
+    /// sentence on that platform said "Jack is still ending these" over a machine with nothing left.
+    #[test]
+    fn a_zero_bound_never_says_still_being_ended() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("zerobound");
+        let (agent, hold) = pool_agent_on_own_cell(journal.clone(), &claims_dir);
+        let _pending = hold.stop(queued_seq_now());
+        // Deliberately NOT completed: this is the pending state the zero bound has to override.
+        hold.set_stop_facts(jack_graph::workers::StopFacts {
+            ended: vec![jack_graph::workers::EndedRun {
+                title: "helper-a".to_string(),
+                command: Some("sleep 611".to_string()),
+                secs: 0,
+                ending: false,
+            }],
+            found_nothing: false,
+            not_started: Vec::new(),
+            still_running: Vec::new(),
+        });
+
+        let (_, still_ending) = agent.await_stop_facts_for(std::time::Duration::ZERO);
+        assert!(
+            !still_ending,
+            "a zero bound has nothing left to wait for, so the press is finished"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1078 point 2: a ONE-worker runtime still gets the facts inside the bound.
+    ///
+    /// `wait_for_facts` parks the thread on a `Condvar`. On a multi-threaded runtime that is one
+    /// worker handed back by the runtime; with `worker_threads = 1` it is the ONLY worker, so the
+    /// kill's continuation — the very thing that would complete the press — cannot be scheduled
+    /// while the wait parks, and the bound always expires. That is why the press was reported
+    /// unfinished on a one-CPU machine however fast the kill really was.
+    ///
+    /// `block_in_place` is what hands the parked worker's queue to a replacement. This row builds
+    /// exactly the runtime that failed, with BOTH the wait and the kill as tasks on it: the wait
+    /// parks the only worker, so the kill — the thing that would complete the press — can never be
+    /// scheduled and the bound always expires. A flat wait is RED here; `block_in_place` is green.
+    ///
+    /// The wait and the kill must both be TASKS. Run on `block_on`'s own thread instead, the runtime
+    /// keeps a free worker beside it and a flat wait passes, which would make the row prove nothing.
+    #[test]
+    fn a_one_worker_runtime_still_receives_the_facts_within_the_bound() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("oneworker");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a one-worker runtime");
+        let (facts, still_ending) = runtime.block_on(async {
+            // Its OWN cell (#1078): a press here can inherit no neighbour's pending number, so the
+            // only press in play is the one this row makes and completes itself.
+            let (agent, hold) = pool_agent_on_own_cell(journal.clone(), &claims_dir);
+            let agent = std::sync::Arc::new(agent);
+            let press = hold.stop(queued_seq_now());
+            let killer_hold = std::sync::Arc::clone(&hold);
+            // The kill as a TASK: it competes with the wait for the single worker.
+            let killer = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                killer_hold.finish_stop_facts(
+                    press,
+                    jack_graph::workers::StopFacts {
+                        ended: vec![jack_graph::workers::EndedRun {
+                            title: "helper-a".to_string(),
+                            command: Some("sleep 612".to_string()),
+                            secs: 0,
+                            ending: false,
+                        }],
+                        found_nothing: false,
+                        not_started: Vec::new(),
+                        still_running: Vec::new(),
+                    },
+                );
+            });
+            let waiting = agent.clone();
+            let waited = tokio::spawn(async move {
+                waiting.await_stop_facts_for(std::time::Duration::from_millis(1_500))
+            })
+            .await
+            .expect("the waiting task ran");
+            let _ = killer.await;
+            waited
+        });
+        assert!(
+            !still_ending,
+            "the press completed inside the bound, so it must not be reported unfinished"
+        );
+        assert!(
+            facts.is_some(),
+            "the facts were published and are read back"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1058 through the REQUEST path: a second key in the SAME turn still reaches the lead.
     ///
     /// The order the operator described: key — the operator's message is folded into the turn that
@@ -31067,7 +31782,7 @@ mod tests {
         };
 
         // The first key, over a long watch.
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         jack_graph::workers::set_stop_facts(jack_graph::workers::StopFacts {
             found_nothing: false,
             ended: vec![jack_graph::workers::EndedRun {
@@ -31077,6 +31792,7 @@ mod tests {
                 ending: false,
             }],
             not_started: Vec::new(),
+            still_running: Vec::new(),
         });
         let mut first = Vec::new();
         agent.append_stop_line(&mut first, jack_graph::workers::StopVerdict::NewWork);
@@ -31097,7 +31813,7 @@ mod tests {
         jack_graph::workers::resume_pool();
 
         // The second key, over a different run.
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         jack_graph::workers::set_stop_facts(jack_graph::workers::StopFacts {
             found_nothing: false,
             ended: vec![jack_graph::workers::EndedRun {
@@ -31107,6 +31823,7 @@ mod tests {
                 ending: false,
             }],
             not_started: Vec::new(),
+            still_running: Vec::new(),
         });
         let mut second = Vec::new();
         agent.append_stop_line(&mut second, jack_graph::workers::StopVerdict::NewWork);
@@ -31143,7 +31860,7 @@ mod tests {
             journal,
             &claims_dir,
         );
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         jack_tools::active_waits::armed(
             "watch",
             "nogroup-watch",
@@ -31184,7 +31901,7 @@ mod tests {
         let queue = PromptQueue::new();
         let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         queue.enqueue(QueuedPrompt::operator("stop that, do something else"));
         let mut messages = Vec::new();
         let mut surfaced = std::collections::HashSet::new();
@@ -31312,7 +32029,7 @@ mod tests {
         // Stop, and take MY title back out of the line the lead is given.
         let queue = PromptQueue::new();
         let agent = pool_agent(journal.clone(), &claims_dir).with_queued_prompts(queue.clone());
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         queue.enqueue(QueuedPrompt::operator("stop that"));
         let mut messages = Vec::new();
         let mut surfaced = std::collections::HashSet::new();
@@ -31364,7 +32081,7 @@ mod tests {
         let queue = PromptQueue::new();
         let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         queue.enqueue(QueuedPrompt::operator("stop that"));
         let mut messages = Vec::new();
         let mut surfaced = std::collections::HashSet::new();
@@ -31400,7 +32117,7 @@ mod tests {
         let queue = PromptQueue::new();
         let child = pool_child_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         queue.enqueue(QueuedPrompt::operator("stop that"));
         let mut messages = Vec::new();
         let mut surfaced = std::collections::HashSet::new();
@@ -31444,7 +32161,7 @@ mod tests {
         // The key records the LAST operator prompt already in the stream — it does not jump ahead of
         // it, so the mark EQUALS the delivered seq here. That is exactly the shape that must not
         // produce a line.
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
 
         let mut out = messages.clone();
         agent.append_stop_line(&mut out, jack_graph::workers::StopVerdict::NewWork);
@@ -31496,7 +32213,7 @@ mod tests {
         let queue = PromptQueue::new();
         let agent = pool_agent(journal, &claims_dir).with_queued_prompts(queue.clone());
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         queue.enqueue(QueuedPrompt::operator("stop that"));
         let mut messages = Vec::new();
         let mut surfaced = std::collections::HashSet::new();
@@ -31535,7 +32252,7 @@ mod tests {
         let (dir, journal, claims_dir) = pool_fixture("silent");
         let agent = pool_agent(journal, &claims_dir);
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
 
         assert!(
             agent.run_graph_pool(&[]).is_none(),
@@ -31559,7 +32276,7 @@ mod tests {
         let (dir, journal, claims_dir) = pool_fixture("cleared");
         let agent = pool_agent(journal, &claims_dir);
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         jack_graph::workers::clear_pool();
 
         assert!(
@@ -31584,7 +32301,7 @@ mod tests {
         let (dir, journal, claims_dir) = pool_fixture("later");
         let agent = pool_agent(journal.clone(), &claims_dir);
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         assert!(
             agent.run_graph_pool(&[]).is_none(),
             "stopped, so nothing starts"
@@ -31629,7 +32346,7 @@ mod tests {
         )
         .expect("claim the row");
 
-        jack_graph::workers::stop_pool(queued_seq_now());
+        let _press = press_process_cell_now();
         jack_graph::workers::clear_pool();
 
         assert!(
@@ -39016,8 +39733,9 @@ mod tests {
     #[tokio::test]
     async fn a_childs_request_does_not_spend_the_leads_allowance() {
         let _serial = pool_serial();
-        // A press resets the count, so the number read at the end is this row's alone.
-        jack_graph::workers::process_hold().stop(1);
+        // A press resets the count, so the number read at the end is this row's alone. Completed at
+        // once (#1078): an uncompleted press would cost the child's request the whole wait bound.
+        let _press = press_done();
         // A CHILD (it carries an `agent_id`) with NO cell of its own, so it asks the process-wide
         // hold the press landed on — the exact sharing this row measures.
         let agent = Agent::new(
@@ -39154,7 +39872,7 @@ mod tests {
             async fn run(&self, call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 self.0.lock_ok().push(call_id.to_string());
                 // The operator's ctrl+k, landing while this call is in flight.
-                jack_graph::workers::stop_pool(queued_seq_now());
+                let _press = press_process_cell_now();
                 ok_call_output()
             }
         }
@@ -39216,7 +39934,7 @@ mod tests {
         impl ToolRunner for StoppingRunner {
             async fn run(&self, call_id: &str, _tool: &str, _input: &Value) -> ToolOutput {
                 self.0.lock_ok().push(call_id.to_string());
-                jack_graph::workers::stop_pool(queued_seq_now());
+                let _press = press_process_cell_now();
                 ok_call_output()
             }
         }
