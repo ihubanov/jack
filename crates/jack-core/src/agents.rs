@@ -3030,6 +3030,11 @@ pub fn orders_a_program(prompt: &str) -> Option<String> {
         if let Some(ordered) = same_line_order(lead) {
             return Some(ordered.to_string());
         }
+        // #1070: a line that OPENS with the order and names the program plainly — labelled or not,
+        // backticked or not. Before the marker gate, so a numbered or bulleted order reaches it too.
+        if let Some(ordered) = bare_order(command) {
+            return Some(ordered);
+        }
         // #1045: the marker strip is what widens this scan, so it is also what brings prose it must
         // not take — measured on 45 real new hits, and both wrong shapes came from the marker and
         // from nothing else. A bulleted line therefore counts only when it opens with a LAUNCHER (a
@@ -3052,6 +3057,10 @@ pub fn orders_a_program(prompt: &str) -> Option<String> {
         if labelled {
             if let Some(ordered) = inline_order(command) {
                 return Some(ordered.to_string());
+            }
+            // #1070: and the same order written bare, with no backtick and no second colon.
+            if let Some(ordered) = bare_order(command) {
+                return Some(ordered);
             }
         }
         // The fence refuses prose for exactly the reason it refuses a program — the first word is
@@ -3180,6 +3189,50 @@ fn same_line_order(line: &str) -> Option<&str> {
         return None;
     }
     Some(command)
+}
+
+/// #1070: the command a LABELLED line orders **bare** — the label and the order verb stand on the
+/// line and the program follows them without backticks (`Job 1: run python3 x.py and report it`).
+///
+/// [`same_line_order`] takes this shape where a colon stands in front of the program, and
+/// [`inline_order`] takes it where the command is in backticks. This is the third spelling of the
+/// same order, and the one the reported rows use: the caller has already stripped the label, so the
+/// line opens with the order verb, then at most [`ORDER_INLINE_FILLERS_MAX`] words of
+/// [`ORDER_INLINE_FILLERS`], then the program. Without it both shape tests judged the VERB (`run` is
+/// no program word), the row fell through to the next-line form, which has no earlier line to point
+/// at because the order and the command are the same one — and the row went out read-only.
+///
+/// The filler lead is tried shortest first rather than eaten greedily: `bash` is itself a filler, so
+/// eating it from `run bash ops/x.sh` would leave a bare path where the order named a launcher.
+fn bare_order(command: &str) -> Option<String> {
+    // An order stops at its clause: `run python3 x.py and report it` orders the program alone, and
+    // the prose behind it would only confuse the fence classifier.
+    let (verb, rest) = command
+        .split_once(" and ")
+        .map_or(command, |(head, _)| head)
+        .trim()
+        .split_once(' ')?;
+    if !ORDER_RUN_WORDS
+        .iter()
+        .any(|order| verb.eq_ignore_ascii_case(order))
+    {
+        return None;
+    }
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    for cut in 0..=ORDER_INLINE_FILLERS_MAX.min(words.len()) {
+        // Once a word of the lead is no filler, a longer lead cannot be one either.
+        if !words[..cut]
+            .iter()
+            .all(|word| ORDER_INLINE_FILLERS.contains(&word.to_lowercase().as_str()))
+        {
+            return None;
+        }
+        let candidate = words[cut..].join(" ");
+        if looks_like_program(&candidate) && !jack_perm::is_read_only_command(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// #960: `text` without its markdown furniture — list marker, bullet, numbering, bold.
@@ -7166,6 +7219,51 @@ mod tests {
         }
     }
 
+    /// #1070: the two rows of the reported run, verbatim from its graph.
+    ///
+    /// Both open with a label and the order verb and then name the program BARE. `strip_command_leader`
+    /// cuts the label and leaves `run` at the head of the "command", so both shape tests then judge
+    /// `run` instead of `python3`: `inline_order` finds no backtick to take the command from, and
+    /// `looks_like_program` refuses `run` because it is no program word. The row fell through to the
+    /// next-line form, which has no earlier line to point at because the order and the command are
+    /// that same line, so the spawn went out read-only and the helper lost its first call to the
+    /// fence and gave up.
+    #[test]
+    fn a_labelled_row_that_names_a_bare_command_is_an_order() {
+        for brief in [
+            "Job 1: run python3 sleep+print(6*7*11) and report output",
+            "Job 2: run python3 sleep+print(13*17*3) and report output",
+            // The same rows as the operator quotes them, with the program's own arguments.
+            "Job 1: run the Bash command python3 -c 'import time; time.sleep(5); print(6*7*11)' and \
+             report its output",
+        ] {
+            let command = orders_a_program(brief)
+                .unwrap_or_else(|| panic!("#1070: `{brief}` orders a program be run"));
+            assert!(
+                command.starts_with("python3"),
+                "#1070: `{brief}` must yield the command, not the verb; got `{command}`"
+            );
+        }
+    }
+
+    /// #1070 controls: the label's verb alone must not open the door. A row that only asks for a
+    /// read, a look, a grep, or an explanation of a command stays fenced.
+    #[test]
+    fn a_row_that_only_reads_looks_or_explains_stays_fenced() {
+        for brief in [
+            "Read X and report",
+            "Look at the log and say what failed",
+            "grep for Y",
+            "Explain what cargo test does",
+        ] {
+            assert!(
+                orders_a_program(brief).is_none(),
+                "#1070: `{brief}` runs no program, got {:?}",
+                orders_a_program(brief)
+            );
+        }
+    }
+
     /// refuse: the caller runs it, or it never needed running, so a refusal would be noise on a
     /// brief the read-only helper would have handled.
     #[test]
@@ -7197,6 +7295,40 @@ mod tests {
     /// write words stand inside the prohibition `Do not modify, create, or delete any file`. The
     /// comma-separated list ends a clause at each comma, so `create` and `delete` each opened a
     /// clause and read as bare imperatives, with the `not` stranded in the clause before.
+    /// #1070: the artifact rows themselves, driven through the SPAWN GATE, not just the shape test.
+    /// `.jack-sup-scratch-20261228/m1054_52458624877_3/`: `debug.txt:212` spawned a helper
+    /// `agent_type=Explore` for row 2, and `debug.txt:273` recorded `outcome=error
+    /// failure=guard-refused` on its first Bash call. These two strings are the rows byte-for-byte as
+    /// the run's `.graph.ndjson` holds them, each stamped `asks_for_change: false`. The gate must now
+    /// name the program instead of letting the read-only spawn through.
+    #[test]
+    fn the_artifact_rows_that_were_refused_now_survive_the_gate() {
+        for row in [
+            "Job 1: run python3 sleep+print(6*7*11) and report output",
+            "Job 2: run python3 sleep+print(13*17*3) and report output",
+        ] {
+            let spec = SubagentSpec {
+                description: "run job".into(),
+                prompt: row.into(),
+                subagent_type: Some("Explore".into()),
+                model: None,
+                run_in_background: false,
+                name: None,
+                team_name: None,
+                mode: None,
+                isolation: None,
+                write_set: None,
+            };
+            let refusal = read_only_dispatch_refusal(&spec).unwrap_or_else(|| {
+                panic!("#1070: `{row}` orders a program and must refuse Explore")
+            });
+            assert!(
+                refusal.contains("cannot run programs"),
+                "#1070: the reason is the program, not a write: {refusal}"
+            );
+        }
+    }
+
     #[test]
     fn a_negated_verb_list_does_not_ask_for_a_change() {
         let brief = "Do not modify, create, or delete any file.\n\n\
