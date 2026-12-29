@@ -93,6 +93,24 @@ pub const POLL_REDIRECT_REASON: &str =
      exit, or wait with ONE bounded until-loop on the real completion signal (exit code / \
      result file), and read the full output when it ends.";
 
+/// **#1024** — the one phrase both foreground spellings carry and neither dispatched spelling does.
+///
+/// [`redirect_tools_for_reason`] recovers the dispatched answer from the refusal text by testing
+/// for this, so the seam that only sees a `Deny { reason }` needs no cell: a reason carrying it came
+/// from a runner with no dispatcher. Keeping it a constant is what stops the sentence and the
+/// recovery from drifting apart.
+pub const NO_DISPATCHER_PHRASE: &str = "There is no background dispatcher here";
+
+/// **#1024** — the same rule where the runner has NO background dispatcher, so `WatchOutput` and
+/// `Monitor` are not the route out: `WatchOutput`'s `source: command` and `source: job` both need
+/// one, and without it the only thing left is a bounded foreground wait.
+pub const POLL_REDIRECT_REASON_FOREGROUND: &str =
+    "builtin-redirect-guard: sleep-poll loops in a foreground Bash call are blind to unexpected \
+     failures and block the turn (#778). There is no background dispatcher here, so replace the \
+     loop with ONE bounded until-loop on the real completion signal (exit code / result file) and \
+     read the full output when it ends; give the whole command the longest `timeout` that fits, and \
+     report back that it takes longer if it does.";
+
 /// The shortest `sleep` that is worth ending the turn for (#868).
 ///
 /// A minute is the issue's own line and the operator's: the reported lanes slept 120-590 s per
@@ -117,6 +135,19 @@ pub const BARE_SLEEP_REDIRECT_REASON: &str =
      `sleep 5 && cat out.log` on the session's own build log, or `sleep 30 && cargo test` — a check \
      that runs here. A `sleep 120 && <check>` will still be running when the turn could have ended.";
 
+/// **#1024** — the same rule where the runner has no dispatcher. `Schedule`, `WatchOutput` and
+/// `Monitor` are all session tools a helper lacks, so the route out is a longer `timeout` on the
+/// foreground command and an honest report; the inline cases stay identical, because they were
+/// never about backgrounding.
+pub const BARE_SLEEP_REDIRECT_REASON_FOREGROUND: &str =
+    "builtin-redirect-guard: a foreground sleep of a minute or more holds the whole turn open \
+     (#868). One session sat 392 minutes in `sleep 590` checks it could not act on. There is no \
+     background dispatcher here, so fold the wait into the command's own `timeout`: give the \
+     command the longest timeout that fits (up to the maximum), and report back that it takes \
+     longer if it does. Keep the inline sleep only when the work after it is a second away and \
+     local: `sleep 5 && cat out.log` on the session's own build log, or `sleep 30 && cargo test` — \
+     a check that runs here.";
+
 /// The tools a refusal wants advertised on the next step: the redirect targets.
 ///
 /// A `Deny` normally leaves the model to work out the alternative. These rules exist because
@@ -140,6 +171,16 @@ pub const POLL_REDIRECT_TOOLS: &[&str] = &["WatchOutput", "Monitor"];
 /// the sleep was standing in for. `WatchOutput` and `Monitor` are kept for the loop forms.
 pub const BARE_SLEEP_REDIRECT_TOOLS: &[&str] = &["Schedule", "WatchOutput", "Monitor"];
 
+/// **#1024** — the poll rule's targets where the runner has no dispatcher: `Monitor` only.
+///
+/// A helper does get a live `Monitor` sink (the child factory hands it the session's), but its
+/// `WatchOutput` is the UNWIRED registration — no registry, no judge — and it has no `Schedule` at
+/// all, since that is a session tool. Naming the three would advertise two the helper cannot use.
+pub const POLL_REDIRECT_TOOLS_FOREGROUND: &[&str] = &["Monitor"];
+/// **#1024** — the sleep rule's targets where the runner has no dispatcher, for the same reason:
+/// of the three, only `Monitor` is reachable from a helper.
+pub const BARE_SLEEP_REDIRECT_TOOLS_FOREGROUND: &[&str] = &["Monitor"];
+
 /// Which rule refused a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedirectRule {
@@ -153,22 +194,47 @@ pub enum RedirectRule {
 
 impl RedirectRule {
     /// The refusal sentence for this rule.
+    ///
+    /// #1024: the sleep rules are told by the RUNNER whether it has a dispatcher, because the
+    /// sentence they used to ship sent a helper to tools a helper does not have. The browser rule
+    /// is unaffected — it names no background tool.
+    ///
+    /// A parameter, not a process-wide cell: the cell was only ever set inside the block that
+    /// builds a tool set, so at the CALL every lead read it as "no dispatcher" and lost the routes
+    /// out of its own guidance.
     #[must_use]
-    pub fn reason(self) -> &'static str {
+    pub fn reason(self, dispatched: bool) -> &'static str {
         match self {
             Self::Browser => BROWSER_REDIRECT_REASON,
+            Self::SleepPoll if !dispatched => POLL_REDIRECT_REASON_FOREGROUND,
             Self::SleepPoll => POLL_REDIRECT_REASON,
+            Self::BareSleepWait if !dispatched => BARE_SLEEP_REDIRECT_REASON_FOREGROUND,
             Self::BareSleepWait => BARE_SLEEP_REDIRECT_REASON,
         }
     }
 
     /// The tools this rule wants advertised, so a refusal is not a dead end.
+    ///
+    /// #1024: same `dispatched` answer as [`Self::reason`], so the sentence and the advertised tool
+    /// cannot say different things — a helper is pointed at `Monitor` and nothing it lacks.
     #[must_use]
-    pub fn redirect_tools(self) -> &'static [&'static str] {
+    pub fn redirect_tools(self, dispatched: bool) -> &'static [&'static str] {
         match self {
             Self::Browser => BROWSER_REDIRECT_TOOLS,
-            Self::SleepPoll => POLL_REDIRECT_TOOLS,
-            Self::BareSleepWait => BARE_SLEEP_REDIRECT_TOOLS,
+            Self::SleepPoll => {
+                if dispatched {
+                    POLL_REDIRECT_TOOLS
+                } else {
+                    POLL_REDIRECT_TOOLS_FOREGROUND
+                }
+            }
+            Self::BareSleepWait => {
+                if dispatched {
+                    BARE_SLEEP_REDIRECT_TOOLS
+                } else {
+                    BARE_SLEEP_REDIRECT_TOOLS_FOREGROUND
+                }
+            }
         }
     }
 
@@ -559,9 +625,17 @@ pub fn unrefused_nap(command: &str) -> Option<u64> {
 /// The tools a refusal wants advertised, keyed by the refusal text this module itself emitted.
 ///
 /// The dispatch seam sees a `Deny { reason }` and nothing else, so un-deferring the redirect target
-/// has to recover the rule from the reason. This compares `reason` against the two constants above
-/// — text this module owns — rather than pattern-matching an arbitrary string, so a reason from any
-/// other floor can never be mistaken for this one.
+/// has to recover the rule from the reason. This recovers the RULE and then asks
+/// [`RedirectRule::redirect_tools`], so the choice of target is made in one place only — a second
+/// copy of the choice here is a second truth that could drift from it.
+///
+/// It matches a phrase each rule owns, not the whole reason: #1024 gave the two sleep rules a
+/// second, foreground spelling of the same sentence, and a whole-text compare would silently stop
+/// advertising a tool for the new one.
+///
+/// The dispatched/foreground answer is recovered from the text too, so this seam needs no cell: the
+/// foreground spelling is the only one that says
+/// [`NO_DISPATCHER_PHRASE`](self::NO_DISPATCHER_PHRASE), and the two are mutually exclusive.
 #[must_use]
 pub fn redirect_tools_for_reason(reason: &str) -> Option<&'static [&'static str]> {
     if !reason.starts_with(BUILTIN_REDIRECT_DENIAL_PREFIX) {
@@ -570,13 +644,14 @@ pub fn redirect_tools_for_reason(reason: &str) -> Option<&'static [&'static str]
     if reason.contains(BROWSER_REDIRECT_REASON) {
         return Some(BROWSER_REDIRECT_TOOLS);
     }
-    if reason.contains(POLL_REDIRECT_REASON) {
-        return Some(POLL_REDIRECT_TOOLS);
-    }
-    if reason.contains(BARE_SLEEP_REDIRECT_REASON) {
-        return Some(BARE_SLEEP_REDIRECT_TOOLS);
-    }
-    None
+    let rule = if reason.contains("sleep-poll loops in a foreground Bash call") {
+        RedirectRule::SleepPoll
+    } else if reason.contains("a foreground sleep of a minute or more") {
+        RedirectRule::BareSleepWait
+    } else {
+        return None;
+    };
+    Some(rule.redirect_tools(!reason.contains(NO_DISPATCHER_PHRASE)))
 }
 
 /// A [`PermissionEngine`] decorator that refuses a shell stand-in for a built-in tool and
@@ -588,6 +663,14 @@ pub fn redirect_tools_for_reason(reason: &str) -> Option<&'static [&'static str]
 pub struct BuiltinRedirectEngine {
     inner: Arc<dyn PermissionEngine>,
     enabled: bool,
+    /// **#1024** — whether the runner this guard is INSTALLED ON has a background dispatcher.
+    ///
+    /// A value on the engine, stated by whoever builds the runner, and not a process-wide cell: the
+    /// cell was only ever set inside the block that builds a tool set, so at the CALL — which is the
+    /// only moment this guard is asked — every lead read it as "no dispatcher" and was refused with
+    /// the foreground advice. A helper has none, so `false` is the safe default for a guard built
+    /// with no dispatcher in sight.
+    dispatched: bool,
 }
 
 impl BuiltinRedirectEngine {
@@ -597,7 +680,18 @@ impl BuiltinRedirectEngine {
         Self {
             inner,
             enabled: true,
+            dispatched: false,
         }
+    }
+
+    /// State whether the runner this guard is installed on can start a background job (#1024).
+    ///
+    /// `true` for a session (it wires a dispatcher), left `false` for a spawned helper (it does
+    /// not). The value decides the sleep rules' sentence and the tools a refusal advertises.
+    #[must_use]
+    pub fn dispatched(mut self, dispatched: bool) -> Self {
+        self.dispatched = dispatched;
+        self
     }
 
     /// Turn the floor off (`false`) or back on (`true`).
@@ -638,7 +732,7 @@ impl PermissionEngine for BuiltinRedirectEngine {
                             )
                         };
                         return Decision::Deny {
-                            reason: format!("{}{hint}", rule.reason()),
+                            reason: format!("{}{hint}", rule.reason(self.dispatched)),
                         };
                     }
                 }
@@ -1232,6 +1326,45 @@ chmod +x /tmp/watch-mr269.sh && echo written";
         );
     }
 
+    /// #1024: the same refusal must advertise only what the RUNNER can reach. The answer is the
+    /// argument, so both arms are exercised here with no ambient state between them.
+    #[test]
+    fn the_advertised_tools_follow_the_dispatcher() {
+        assert_eq!(
+            RedirectRule::BareSleepWait.redirect_tools(true),
+            BARE_SLEEP_REDIRECT_TOOLS,
+            "a lead keeps the tools that can arm a wake"
+        );
+        assert_eq!(
+            RedirectRule::SleepPoll.redirect_tools(true),
+            POLL_REDIRECT_TOOLS
+        );
+        assert_eq!(
+            RedirectRule::BareSleepWait.redirect_tools(false),
+            BARE_SLEEP_REDIRECT_TOOLS_FOREGROUND
+        );
+        assert_eq!(
+            RedirectRule::SleepPoll.redirect_tools(false),
+            POLL_REDIRECT_TOOLS_FOREGROUND
+        );
+        for name in BARE_SLEEP_REDIRECT_TOOLS_FOREGROUND {
+            assert_eq!(
+                *name, "Monitor",
+                "a helper can reach only `Monitor`; `{name}` is absent or unwired for it"
+            );
+        }
+        // The foreground spelling is a DIFFERENT string, and the matcher recovers the answer from it:
+        // it lands on the helper's list, without anybody telling it which runner refused.
+        assert_eq!(
+            redirect_tools_for_reason(BARE_SLEEP_REDIRECT_REASON_FOREGROUND),
+            Some(BARE_SLEEP_REDIRECT_TOOLS_FOREGROUND)
+        );
+        assert_eq!(
+            redirect_tools_for_reason(POLL_REDIRECT_REASON_FOREGROUND),
+            Some(POLL_REDIRECT_TOOLS_FOREGROUND)
+        );
+    }
+
     /// `longest_sleep_seconds` takes the LONGEST nap: a loop body carrying an incidental `sleep 1`
     /// beside the real `sleep 590` must not measure as one second.
     #[test]
@@ -1572,7 +1705,7 @@ chmod +x /tmp/watch-mr269.sh && echo written";
     /// is refused with nothing to act on.
     #[test]
     fn a_refusal_says_how_to_proceed_and_how_to_bypass() {
-        let reason = RedirectRule::Browser.reason();
+        let reason = RedirectRule::Browser.reason(true);
         assert!(reason.contains("builtin-redirect-guard"));
         assert!(
             reason.contains("find_tools"),
@@ -1583,7 +1716,7 @@ chmod +x /tmp/watch-mr269.sh && echo written";
             ALLOW_SHELL_MARKER.contains("#"),
             "the marker is a shell comment so it is inert when pasted into a command"
         );
-        assert!(!RedirectRule::SleepPoll.redirect_tools().is_empty());
+        assert!(!RedirectRule::SleepPoll.redirect_tools(true).is_empty());
     }
 
     /// The guard is a decorator: with the floor off it changes nothing, and with it on it still

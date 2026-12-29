@@ -1009,7 +1009,25 @@ pub fn default_set() -> ToolSet {
 #[must_use]
 pub fn default_set_with_history(history: Option<Arc<SessionHistory>>) -> ToolSet {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    default_set_with_history_in(history, &description::DescriptionEnv::from_process(&cwd))
+    default_set_with_history_in(
+        history,
+        &description::DescriptionEnv::from_process(&cwd, true),
+    )
+}
+
+/// The built-in tool set for a spawned HELPER (#1024).
+///
+/// A helper's runner is built without `with_background`, so its `Bash` guidance, its input schema
+/// and its `Monitor` advice must all say there is no dispatcher. That answer is stated HERE by the
+/// caller — the child factory is the one place that knows — and carried into the `DescriptionEnv`
+/// the description is rendered from, so the bytes and the schema read the same value.
+#[must_use]
+pub fn default_set_child() -> ToolSet {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    default_set_with_history_in(
+        None,
+        &description::DescriptionEnv::from_process(&cwd, false),
+    )
 }
 
 /// The default built-in tool set described for `env` (#304).

@@ -1197,7 +1197,11 @@ impl ChildAgentFactory for ChildFactory {
     }
 
     fn build(&self, spec: &SubagentSpec) -> Agent {
-        let mut set = jack_tools::default_set();
+        // #1024: a HELPER has no dispatcher — its runner is built without `with_background` — so
+        // every sentence rendered below (`Bash`'s guidance, the operating discipline) must say so.
+        // The tool set states it, and so does the child's `Facts` below (both are its own; the lead
+        // is mid-session and keeps its answer).
+        let mut set = jack_tools::default_set_child();
         crate::sage::register(&mut set);
         // #491: replace `default_set`'s UNWIRED `Monitor` with the session's live sink. A child
         // that arms a Monitor must be woken by it exactly as a background child report wakes its
@@ -1411,7 +1415,8 @@ impl ChildAgentFactory for ChildFactory {
         // worker does it, and a read-only child's fence does not catch either pattern (a browser
         // invocation and a `for … sleep … grep` loop are both "read-only" shaped). OUTSIDE the
         // read-only fence so it applies to every child type.
-        let inner: Arc<dyn PermissionEngine> = Arc::new(BuiltinRedirectEngine::new(inner));
+        let inner: Arc<dyn PermissionEngine> =
+            Arc::new(BuiltinRedirectEngine::new(inner).dispatched(false));
         // #394: a worker may not start a nested Jack through the shell. `jack -p` from a worker
         // escapes the session that owns the work — the child is absent from the agent rows,
         // attaches its own node and reports nothing back — so the request is refused with a
@@ -1609,6 +1614,8 @@ impl ChildAgentFactory for ChildFactory {
         // plain child that is the lead's live tree, not the launch-time snapshot the lead's facts
         // carried. A worktree child also flags the checkout, so the block says it is a worktree.
         facts.cwd = cwd.display().to_string();
+        // #1024: the child's discipline must not offer a background route it lacks.
+        facts.dispatched = false;
         if isolated {
             facts.is_worktree = true;
         }

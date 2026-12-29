@@ -3575,8 +3575,11 @@ pub async fn run_interactive(
     // #778: the built-in-redirect floor sits just under the credential floor, armed by default
     // and disarmed by `policy.builtin_redirect = false`. Deny-only, so it never adds a prompt.
     let redirect_enabled = crate::session_facts::builtin_redirect_enabled(&settings_layers);
-    let gated: Arc<dyn PermissionEngine> =
-        Arc::new(BuiltinRedirectEngine::new(gated).enabled(redirect_enabled));
+    let gated: Arc<dyn PermissionEngine> = Arc::new(
+        BuiltinRedirectEngine::new(gated)
+            .enabled(redirect_enabled)
+            .dispatched(true),
+    );
     // #823: the local-build floor is OUTERMOST, above even the credential floor. A build is
     // refused because of the MACHINE, not the session's policy, so no mode — least of all
     // `bypassPermissions` — may wave one through. Inert unless `JACK_LOCAL_BUILD=remote` (or

@@ -4262,6 +4262,10 @@ async fn prepare(
     // The real built-in tools, gated by the permission engine before they run. The SAGE
     // `remember_fact` record tool (#103) joins them, so the model can stage a fact and the
     // observed staging result appears in the transcript.
+    //
+    // #1024: the LEAD has a dispatcher — `with_background` is wired below on this very runner — so
+    // its `Bash` guidance keeps the background sentences. `default_set` states that to the
+    // description it renders.
     let mut set = jack_tools::default_set_with_history(file_history.clone());
     // #610 Stage 1 (RFC #609 §2/§5): the persisted task graph. A persisted session mirrors its TODO
     // list into this journal, so a kill no longer costs the plan and a resume reads the list straight
@@ -4627,7 +4631,8 @@ async fn prepare(
     let redirect_enabled = crate::session_facts::builtin_redirect_enabled(&settings_layers);
     let builtin_redirect: Arc<dyn PermissionEngine> = Arc::new(
         BuiltinRedirectEngine::new(Arc::new(engine_from_env(mode, allowed_tools)))
-            .enabled(redirect_enabled),
+            .enabled(redirect_enabled)
+            .dispatched(true),
     );
     // #823: the local-build floor is OUTERMOST, above even the credential floor. A build is not
     // refused because of the session's policy but because of the MACHINE, so no mode — least of
@@ -8329,7 +8334,11 @@ mod engine_tests {
             std::env::remove_var("JACK_PERM_DENY");
             std::env::remove_var("JACK_PERM_ASK");
             let policy = Arc::new(engine_from_env(PermissionMode::Default, &[]));
-            let redirect = Arc::new(BuiltinRedirectEngine::new(policy).enabled(true));
+            let redirect = Arc::new(
+                BuiltinRedirectEngine::new(policy)
+                    .enabled(true)
+                    .dispatched(true),
+            );
             let credential = Arc::new(CredentialStoreEngine::new(redirect));
             Arc::new(jack_perm::EgressOriginEngine::new(credential).enabled(true))
         };
@@ -8416,7 +8425,11 @@ mod engine_tests {
                 std::env::remove_var("JACK_PERM_DENY");
                 std::env::remove_var("JACK_PERM_ASK");
                 let policy = Arc::new(engine_from_env(mode, &[]));
-                let redirect = Arc::new(BuiltinRedirectEngine::new(policy).enabled(redirect_armed));
+                let redirect = Arc::new(
+                    BuiltinRedirectEngine::new(policy)
+                        .enabled(redirect_armed)
+                        .dispatched(true),
+                );
                 let credential = Arc::new(CredentialStoreEngine::new(redirect));
                 Arc::new(jack_perm::LocalBuildEngine::new(credential, true))
             };
