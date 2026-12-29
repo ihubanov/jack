@@ -23557,10 +23557,28 @@ fn segment_disk_root(segment: &str, root: &std::path::Path) -> Option<std::path:
     // too — `OUT=/other/x python3 a.py` and `--out=/other/x` write over there as surely as a bare
     // path does, and both used to be skipped for carrying an `=`.
     for word in &words {
-        if word.is_empty() || word.starts_with('-') && !word.contains('=') {
+        if word.is_empty() {
             continue;
         }
-        let value = word.split_once('=').map_or(*word, |(_, value)| value);
+        // #1047: `sort -o/other/x` attaches the output to the option letter, so the leading `-`
+        // would have this word skipped as an option. The letter can also sit inside a cluster
+        // (`-no/other/x`), and what follows the `o` is the path. A cluster with no path after the
+        // `o` (`-nr`) is still skipped, and its value comes as the next word as usual.
+        let attached_output = word
+            .strip_prefix('-')
+            .filter(|cluster| !cluster.starts_with('-'))
+            .and_then(|cluster| cluster.split_once('o'))
+            .map(|(_, value)| value)
+            .filter(|value| value.starts_with('/') || value.starts_with('~'));
+        let value = match attached_output {
+            Some(value) => value,
+            None => {
+                if word.starts_with('-') && !word.contains('=') {
+                    continue;
+                }
+                word.split_once('=').map_or(*word, |(_, value)| value)
+            }
+        };
         if value.is_empty() {
             continue;
         }
@@ -24129,7 +24147,10 @@ fn segment_effect(segment: &str) -> CallEffect {
     let Some(first) = words.next() else {
         return CallEffect::Read;
     };
-    let second = words.next();
+    // Kept as a collected tail so the reader check below can see every argument, not just the next
+    // word: `sort -n -o out.txt` names its output three words in.
+    let args: Vec<&str> = words.collect();
+    let second = args.first().copied();
     if first == "cargo" {
         // `cargo test`/`build`/`check` only compile; `cargo fmt` rewrites source files. Anything
         // else (`run`, `install`, `add`) runs arbitrary code or touches the lockfile, so it is
@@ -24152,7 +24173,14 @@ fn segment_effect(segment: &str) -> CallEffect {
         };
     }
     if SHELL_READERS.contains(&first) {
-        return CallEffect::Read;
+        // #1047: a reader is a read only when it has no output ARGUMENT. `sort -o x`, `uniq in
+        // out` and `find … -fprint x` write with no redirection anywhere, and this early return
+        // used to swallow them whole.
+        return if reader_writes_by_argument(first, &args) {
+            CallEffect::Change
+        } else {
+            CallEffect::Read
+        };
     }
     // A command whose whole job is to write, named rather than inferred. Without this list every
     // one of them would fall to `Unknown`, and a run that legitimately creates the file it was
@@ -24179,6 +24207,151 @@ fn segment_effect(segment: &str) -> CallEffect {
     // answers "changed"), but the stall ruler must not read this as progress: that fallback is the
     // #680 defect, because `python3 train.py` is precisely the shape the arm exists to catch.
     CallEffect::Unknown
+}
+
+/// `sort`'s short options that TAKE A VALUE. `o` is one of them, which is why the rest of the word
+/// belongs to `o` and why `-to` is a delimiter `o` rather than an output.
+const SORT_VALUE_LETTERS: &str = "tkoTS";
+
+/// `uniq`'s ditto (`-f`, `-s`, `-w` and their long spellings).
+const UNIQ_VALUE_LETTERS: &str = "fsw";
+
+/// Is this word a shell redirect rather than an operand? `> x`, `>>x`, `< x`, `2>/dev/null`,
+/// `2>&1`, `&>x`. The leading digits and `&` (the descriptor) are not part of the target.
+fn is_redirect_word(word: &str) -> bool {
+    let rest = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+    rest.starts_with('>') || rest.starts_with('<')
+}
+
+/// A reader's arguments, read the way getopt would read them.
+struct ReaderArgs<'a> {
+    /// The words the program really operates on, with options, option values and redirects removed.
+    operands: Vec<&'a str>,
+    /// The file an OUTPUT option named, in whatever spelling — `-o x`, `-ox`, `-no x`, `--output=x`.
+    output: Option<&'a str>,
+}
+
+/// Walk a reader's arguments so neither question is asked of a word that is not a file. (#1047)
+///
+/// Two shapes were being counted that are not files, and a false `Change` is not free: it makes an
+/// earlier honest proof stale and costs the lead a re-run (#1035).
+///
+/// - An **option value** is not an operand, whichever way it is spelled. getopt hands a
+///   value-taking letter the rest of its own word when there is one and the next word when there is
+///   not, so `sort -t o` and `sort -to` both name a delimiter `o`, and neither is an output.
+/// - A **redirect** is not an operand. `uniq x 2>/dev/null`, `uniq -c x 2>&1`, `uniq < x`.
+///
+/// `value_letters` and `value_longs` are that program's own value-taking options; a letter or long
+/// option outside them takes nothing, which is what keeps `uniq -c in` a single-operand read.
+/// `--` ends the options, and a bare `-` is an operand (stdin).
+fn walk_reader_args<'a>(
+    args: &[&'a str],
+    value_letters: &str,
+    value_longs: &[&str],
+) -> ReaderArgs<'a> {
+    let mut operands = Vec::new();
+    let mut output = None;
+    let mut words = args.iter().copied();
+    while let Some(word) = words.next() {
+        if is_redirect_word(word) {
+            // The target is a separate word unless the shell glued it on; either way it is no
+            // operand here.
+            let glued = {
+                let rest = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+                rest.trim_start_matches(['>', '<'])
+            };
+            let descriptor_dup = {
+                let rest = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+                rest.starts_with(">&") || rest.starts_with("<&")
+            };
+            if glued.is_empty() && !descriptor_dup {
+                words.next();
+            }
+            continue;
+        }
+        if word == "--" {
+            operands.extend(words.by_ref());
+            break;
+        }
+        if word == "-" || !word.starts_with('-') {
+            operands.push(word);
+            continue;
+        }
+        // A long option carries its value after `=`, or in the next word when it takes one.
+        if let Some(long) = word.strip_prefix("--") {
+            let (name, attached) = match long.split_once('=') {
+                Some((name, value)) => (name, Some(value)),
+                None => (long, None),
+            };
+            let value =
+                attached.or_else(|| value_longs.contains(&name).then(|| words.next()).flatten());
+            if name == "output" {
+                output = value;
+            }
+            continue;
+        }
+        // A short cluster: walk it letter by letter. A value-taking letter swallows the rest of
+        // the word or the next word and ends the cluster, so letters behind it are its value.
+        let cluster = &word[1..];
+        for (index, letter) in cluster.char_indices() {
+            let rest = &cluster[index + letter.len_utf8()..];
+            if !value_letters.contains(letter) {
+                continue;
+            }
+            let value = if rest.is_empty() {
+                words.next()
+            } else {
+                Some(rest)
+            };
+            if letter == 'o' {
+                output = value;
+            }
+            break;
+        }
+    }
+    ReaderArgs { operands, output }
+}
+
+/// Does this READER write by an argument, with no redirection? (#1047)
+///
+/// Three programs on [`SHELL_READERS`] can, which made the whole reader exemption wrong for them:
+///
+/// - `sort -o FILE` — also `--output=FILE`, and the attached `-oFILE` that combines the two.
+/// - `uniq [IN [OUT]]` — the SECOND operand is an output; the first is its input, so `uniq -c in`
+///   stays a read and only `uniq in out` writes.
+/// - `find … -fprint FILE`, `-fprintf FILE FMT`, `-fls FILE` — a redirect with no redirection
+///   character in it.
+///
+/// Only these three. The rest of the list's other write-by-argument shapes — `tree -o FILE`,
+/// `xxd -r IN OUT`, `diff --output=FILE`, `curl -o FILE` — still answer `Read` here, and that is
+/// known, not overlooked: each is a weaker freshness check of exactly the #1047 shape, never a
+/// danger, and widening it is a one-row change in this function per program.
+///
+/// `args` is the segment's words after the command word, in order, options included.
+fn reader_writes_by_argument(first: &str, args: &[&str]) -> bool {
+    match first {
+        // An `o` only counts where `o` is REACHED as an option letter — so `-to` (delimiter) is not
+        // an output and `-no` (an `o` at the end of a cluster) is.
+        "sort" => walk_reader_args(args, SORT_VALUE_LETTERS, &["output"])
+            .output
+            .is_some(),
+        // Two operands, not two words: `-f 1 x` names one file, `x y` names two.
+        "uniq" => {
+            walk_reader_args(
+                args,
+                UNIQ_VALUE_LETTERS,
+                &["skip-fields", "skip-chars", "check-chars"],
+            )
+            .operands
+            .len()
+                >= 2
+        }
+        // `find`'s printing actions take the file as the NEXT word.
+        "find" => args
+            .iter()
+            .any(|word| matches!(*word, "-fprint" | "-fprintf" | "-fls")),
+        _ => false,
+    }
 }
 
 /// Split a shell command line into segments at the operators that start a new command, respecting
@@ -24210,6 +24383,22 @@ fn shell_segments(command: &str) -> Vec<String> {
                     // `&&` and `||` are two characters; the second is swallowed here.
                     if matches!(chars.peek(), Some(next) if *next == ch) {
                         chars.next();
+                        segments.push(std::mem::take(&mut current));
+                        continue;
+                    }
+                    // #1047: an `&` is not always an operator. In `2>&1` and `>&2` it duplicates
+                    // a DESCRIPTOR, and in `&>file` it opens a file — none of them starts a new
+                    // command. Splitting at the `2>&1` one left the segment ending in a dangling
+                    // `>`, which the redirect loop read as a write and made `uniq -c x 2>&1` a
+                    // `Change`. `has_background_amp` already reads an `&` after `>` as no
+                    // background for the same reason.
+                    let previous = current.chars().last();
+                    if ch == '&'
+                        && (matches!(previous, Some('>' | '<'))
+                            || matches!(chars.peek(), Some('>')))
+                    {
+                        current.push(ch);
+                        continue;
                     }
                     segments.push(std::mem::take(&mut current));
                 }
@@ -57403,6 +57592,168 @@ mod tests {
         }
     }
 
+    /// **#1047**: three programs on `SHELL_READERS` can write by an ARGUMENT, with no redirection at
+    /// all — `sort -o FILE`, `uniq IN OUT`, and `find … -fprint/-fprintf/-fls FILE`. #1035 (2)
+    /// exempted a reader segment before its words were walked, so these shapes left the picture
+    /// "unchanged" while a file outside it was written. Behind a second segment the whole call then
+    /// answered "unchanged" and a proof from before the line still counted.
+    ///
+    /// Asserted through BOTH consumers the caller uses: [`call_effect`] must say `Change` (so the
+    /// shape is progress, not merely "unknown"), and [`disk_root_for`] must refuse to answer — the
+    /// reader exemption is gone for it and the outside path is judged. The composite rows are the
+    /// measured shape from the issue.
+    #[test]
+    fn a_reader_writing_by_argument_is_a_change() {
+        let (project, other) = two_trees();
+        let elsewhere = other.display();
+        let input = |line: &String| serde_json::json!({ "command": line });
+        for line in [
+            format!("sort -o {elsewhere}/x"),
+            format!("sort --output={elsewhere}/x"),
+            format!("sort -o{elsewhere}/x"),
+            // `-o` reached through a short-option cluster, which getopt accepts and whose rest of
+            // word (or next word) is the value.
+            format!("sort -no{elsewhere}/x"),
+            format!("sort -no {elsewhere}/x"),
+            format!("uniq a {elsewhere}/x"),
+            format!("find . -name '*.rs' -fprint {elsewhere}/x"),
+            format!("find . -name '*.rs' -fprintf {elsewhere}/x '%p\\n'"),
+            format!("find . -name '*.rs' -fls {elsewhere}/x"),
+            // The issue's own three rows: each alone, and behind the build segment.
+            format!("sort -o {elsewhere}/x && ./scripts/build.sh"),
+            format!("uniq a {elsewhere}/x && ./scripts/build.sh"),
+            format!("find . -fprint {elsewhere}/x && ./scripts/build.sh"),
+        ] {
+            assert_eq!(
+                call_effect("Bash", &input(&line)),
+                CallEffect::Change,
+                "a reader writing by argument is a change: {line:?}"
+            );
+            assert_eq!(ask(&line, &project), None, "and is judged: {line:?}");
+        }
+        // The same write kept inside the picture: the answer is the picture, not a refusal.
+        for line in ["sort -o out.txt", "uniq a b", "find . -fprint out.txt"] {
+            assert_eq!(
+                call_effect("Bash", &input(&line.to_string())),
+                CallEffect::Change
+            );
+            assert_eq!(
+                ask(&format!("{line} && ./scripts/build.sh"), &project),
+                Some(project.clone()),
+                "a write inside the picture stays the picture: {line:?}"
+            );
+        }
+    }
+
+    /// #1047's second half: an option's VALUE is not a file, and a redirect is not a positional
+    /// word. getopt hands a value-taking option letter the rest of its own word when there is one
+    /// and the next word when there is not, so `-t o` and `-to` mean the same delimiter and NEITHER
+    /// makes `o` an output. A false `Change` costs a proof (#1035): the lead re-runs finished work.
+    ///
+    /// `sort -o` must still write, which the row above holds — these are the shapes that must not.
+    #[test]
+    fn a_reader_option_value_is_not_a_file() {
+        let (project, other) = two_trees();
+        let elsewhere = other.display();
+        for line in [
+            // `uniq`'s value-taking letters and their long spellings: one input, a reader.
+            "uniq -f 1 x".to_string(),
+            "uniq -s 3 x".to_string(),
+            "uniq -w 32 x".to_string(),
+            "uniq --skip-fields 1 x".to_string(),
+            "uniq --skip-chars 3 x".to_string(),
+            "uniq --check-chars 32 x".to_string(),
+            "uniq -f 1 -s 3 x".to_string(),
+            // A redirect is not an operand, in every spelling the shell writes it.
+            "uniq x 2>/dev/null".to_string(),
+            "uniq -c x 2>&1".to_string(),
+            "uniq < x".to_string(),
+            "sort x 2>/dev/null".to_string(),
+            // `sort`'s value-taking letters: `-t`/`-k`/`-T`/`-S` swallow their value, so the `o`
+            // in `-to` is a delimiter and not the output option.
+            "sort -t o x".to_string(),
+            "sort -to x".to_string(),
+            "sort -k 1 x".to_string(),
+            "sort -k1 o x".to_string(),
+            format!("sort -T {elsewhere}/tmp x"),
+            "sort -S 1M x".to_string(),
+            "sort --field-separator o x".to_string(),
+            // Reached through a cluster behind a value-taking letter, both directions.
+            "sort -nt o x".to_string(),
+            "sort -to x".to_string(),
+        ] {
+            assert_eq!(
+                call_effect("Bash", &serde_json::json!({ "command": line })),
+                CallEffect::Read,
+                "a value, a redirect or a delimiter is not an output: {line:?}"
+            );
+        }
+        // The control that keeps the walk honest: `-o` really does write in each of these clusters,
+        // so the row above is not "nothing is an output any more".
+        for line in [
+            format!("sort -o {elsewhere}/x"),
+            format!("sort -no {elsewhere}/x"),
+            format!("sort -no{elsewhere}/x"),
+            format!("sort -ro {elsewhere}/x"),
+        ] {
+            assert_eq!(
+                call_effect("Bash", &serde_json::json!({ "command": line })),
+                CallEffect::Change,
+                "an `o` reached through a cluster still writes: {line:?}"
+            );
+            assert_eq!(ask(&line, &project), None, "and is judged: {line:?}");
+        }
+    }
+
+    /// #1047's controls: the SAME three programs with no output argument are readers still. Without
+    /// this row the fix could be "sort, uniq and find are writers", which would cost the freshness
+    /// win #1035 bought. `uniq -c in` is the point of the option-value walk — `-c` takes no value,
+    /// so `in` is its only operand and an input.
+    #[test]
+    fn a_reader_without_an_output_argument_stays_a_reader() {
+        let (project, other) = two_trees();
+        let elsewhere = other.display();
+        let bare = [
+            "sort x".to_string(),
+            "sort -n x".to_string(),
+            "sort -k2 -t, x".to_string(),
+            "sort -nr x".to_string(),
+            "uniq x".to_string(),
+            "uniq -c x".to_string(),
+            "uniq -d -c x".to_string(),
+            "find . -name y".to_string(),
+            format!("find {elsewhere} -name y"),
+            format!("sort {elsewhere}/x"),
+            format!("uniq -c {elsewhere}/x"),
+        ];
+        for line in &bare {
+            assert_eq!(
+                call_effect("Bash", &serde_json::json!({ "command": line })),
+                CallEffect::Read,
+                "no output argument, so a reader: {line:?}"
+            );
+            assert_eq!(
+                ask(line, &project),
+                Some(project.clone()),
+                "and it answers the picture: {line:?}"
+            );
+        }
+        // Behind the build segment the reader half is still exempt — the segment is not what makes
+        // the line undecided. (`./scripts/build.sh` itself is an unknown program, so the CALL is
+        // `Unknown`; the disk answer is still the picture and never a refusal.)
+        for line in [
+            format!("sort {elsewhere}/x && ./scripts/build.sh"),
+            format!("uniq -c {elsewhere}/x && ./scripts/build.sh"),
+            format!("find {elsewhere} -name y && ./scripts/build.sh"),
+        ] {
+            assert_eq!(ask(&line, &project), Some(project.clone()), "{line:?}");
+            assert!(
+                shell_changes_state(&line),
+                "still nothing written by a reader: {line:?}"
+            );
+        }
+    }
+
     /// The controls for the row above: the same lines with a REDIRECTION are a change again, and a
     /// writer stays one. Without these the exemption could be "everything is unchanged".
     #[test]
@@ -57574,9 +57925,8 @@ mod tests {
 
     #[test]
     fn setsid_wrapped_command_decides_the_classification() {
-        // The #661 reproduction, with the `&` and the `2>&1` left off: those are a SEPARATE
-        // documented defect (`descriptor_dups_are_mistaken_for_writes_today_defect`), still open,
-        // and this MR does not claim to fix it.
+        // The #661 reproduction, with the `&` and the `2>&1` left off: those have a row of their own
+        // (`a_descriptor_dup_is_no_write_and_no_separator`).
         for command in [
             "setsid sleep 300",
             "setsid nohup sleep 312",
@@ -57773,38 +58123,29 @@ mod tests {
         }
     }
 
-    /// DOCUMENTED DEFECT — a descriptor DUP (`2>&1`) is classified as a file write, which the code's
-    /// own comment says it must not be.
-    ///
-    /// The redirection arm is written to skip a descriptor dup: `trimmed.starts_with(">&")` is meant
-    /// to `continue` on `2>&1`. It never gets the chance. [`shell_segments`] splits on `&` BEFORE
-    /// the redirection check runs, so `cargo test 2>&1` becomes the two segments `cargo test 2>` and
-    /// `1`. In the first, the `2>` has no attached target so its target resolves to `""`, which is
-    /// not `/dev/null`, and the segment is judged a write. The `>&` guard is therefore dead code on
-    /// that shape — the one input it was written for.
-    ///
-    /// Why it matters: `2>&1` is how a shell script captures a check's stderr, and #600's own
-    /// acceptance names it read-only. Every `cmd 2>&1` in a run is recorded as a state change, so it
-    /// re-dates the freshness boundary and can invalidate a genuinely fresh citation — #600
-    /// manufactured by its own classifier. A fix is to recognise a trailing `N>` whose next
-    /// character (before the split) is `&`, or to strip descriptor dups before splitting.
-    ///
-    /// Delete this row and move both commands into `read_only_shell_commands_are_not_writes` when
-    /// that is fixed.
+    /// A descriptor DUP (`2>&1`) writes no file (#1047). [`shell_segments`] used to split at its `&`,
+    /// so `cargo test 2>&1` became `cargo test 2>` and `1`, and the dangling `2>` read as a write:
+    /// every such line re-dated the freshness boundary and made an honest proof stale. This row stood
+    /// here as a documented defect until the splitter learned it. A write beside it stays a write.
     #[test]
-    fn descriptor_dups_are_mistaken_for_writes_today_defect() {
-        for command in ["cargo test 2>&1", "grep -rn todo src 2>&1", "2>&1"] {
+    fn a_descriptor_dup_is_no_write_and_no_separator() {
+        for command in ["cargo test 2>&1", "grep -rn todo src 2>&1"] {
             assert!(
-                shell_changes_state(command),
-                "DEFECT: {command:?} is a descriptor dup and writes no file"
+                !shell_changes_state(command),
+                "{command:?} is a descriptor dup and writes no file"
             );
         }
-        // The split is the cause, named so a fix cannot be mistaken for the guard already working.
         assert_eq!(
             shell_segments("cargo test 2>&1"),
-            vec!["cargo test 2>".to_string(), "1".to_string()],
-            "the `&` in a descriptor dup is being treated as a command separator"
+            vec!["cargo test 2>&1".to_string()],
+            "the `&` in a descriptor dup is no command separator"
         );
+        for command in ["cargo test > out.log 2>&1", "rm -rf target 2>&1"] {
+            assert!(
+                shell_changes_state(command),
+                "a write stays a write: {command:?}"
+            );
+        }
     }
 
     /// The wiring above the classifier: the non-`Bash` tool default, and the `Bash` hand-off that
