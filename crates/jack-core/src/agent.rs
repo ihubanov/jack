@@ -5284,6 +5284,13 @@ pub struct Agent {
     /// raced against an in-flight tool call, so a cancel stops the call itself, not only the next
     /// round (#371).
     cancel: Option<CancelToken>,
+    /// #1098: the REGISTRY ROW this agent's run registered (`Uuid::new_v4` at the spawn), carried
+    /// beside `config.agent_id` because they are two different strings: the config one is the
+    /// model-facing name `--debug` prints as `agent=`, this one is what the press looks its
+    /// snapshot up by (`TaskEntry::id`, `interactive.rs`). The press paired the published caller
+    /// with `entry.id`, so publishing the display name alone matched nothing and every helper's
+    /// command was still listed twice. `None` for a lead and for any spawn that registered no row.
+    pub(crate) caller_row: Option<String>,
     /// §13 (#303 S2): the turn-end memory write path. `None` keeps the turn path
     /// byte-identical — no nudge in the system prompt, no writes at turn end.
     memory: Option<MemoryCapture>,
@@ -6204,6 +6211,7 @@ impl Agent {
             route_judge: None,
             tasks: TaskRegistry::shared(),
             cancel: None,
+            caller_row: None,
             memory: None,
             shadow_phase: None,
             mid_turn: Mutex::new(MidTurnRecall::default()),
@@ -14879,6 +14887,19 @@ impl Agent {
         // #419 / #466: the untrusted-origin scope is entered for the whole call (and dropped when
         // this future ends), so `ToolRuntime::invoke` sees it on every poll of this thread.
         let _untrusted = self.enter_tool_origin_scope();
+        // #1098: the CALLER is this agent's id, published for the whole call on the same rule, so
+        // `Bash` stamps its foreground entry with it and the press can fold the command into the
+        // helper's own row. A helper runs inside Jack, so `/proc` cannot answer this — the shell's
+        // parent is Jack, whose group stands in no `agent` wait. The lead has no id, which is right:
+        // the lead fills no row and its own command must stay an entry of its own.
+        //
+        // #1098: BOTH ids, because they differ — `config.agent_id` is the displayed name and the
+        // press keys its snapshot by the ROW id, carried in `caller_row`. Publishing only the name
+        // left every comparison failing, so each helper's command was still listed twice.
+        let _caller = jack_tools::tool_caller::enter(
+            self.config.agent_id.as_deref(),
+            self.caller_row.as_deref(),
+        );
         let Some(token) = cancel else {
             return self.runner.run(id, name, input).await;
         };

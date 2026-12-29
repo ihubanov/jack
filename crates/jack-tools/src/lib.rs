@@ -783,6 +783,9 @@ pub mod active_waits;
 pub mod advisory_lock;
 mod ask_user_question;
 mod bash;
+// #1098: which agent's tool call is running on this thread, so a helper's own command is folded
+// into the helper's row instead of listed a second time beside it.
+pub mod tool_caller;
 // #385: the child-environment secret scrub. One module, one matcher, shared by every spawn site
 // that starts a tool or MCP child, so no site can keep a different idea of what a credential is.
 pub mod child_env;
@@ -935,14 +938,14 @@ pub use bash::kill_live_children;
 // #1064 point 2: a survivor list is a STATE, and the sentence is spoken a moment after the press —
 // an entry whose pid is already gone must not be called STILL RUNNING.
 pub use bash::still_alive;
-// #1044 point 1: what a press ends and how it tells whose a command is.
+// #1044 point 1: what a press ends, and #1098 whose command each entry is.
 pub use bash::foreground_owner;
 #[cfg(not(unix))]
 pub use bash::live_foreground;
 pub use bash::stop_shell_group;
 pub use bash::Bash;
 #[cfg(unix)]
-pub use bash::{forget_foreground, live_foreground, track_foreground};
+pub use bash::{forget_foreground, live_foreground, track_foreground, track_foreground_by};
 pub use brief::{Brief, BRIEF_TOOL_NAME, STATUS_DONE, STATUS_UNABLE};
 pub use config_tool::ConfigTool;
 pub use deferred::{

@@ -2795,31 +2795,61 @@ fn foreground_groups() -> &'static Mutex<std::collections::BTreeSet<u32>> {
     FORE.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
 }
 
-/// #1044 point 1: what a FOREGROUND call is — its command and when it started — so the stop
-/// sentence can name the command the key ended.
+/// The caller of a foreground command: the agent's display name and the row id its run registered.
+///
+/// #1098: both, because they are different strings and the press needs the SECOND — it looks its
+/// snapshot up by `entry.id`, a uuid, while `--debug` prints `agent=subagent-N`.
+type Caller = (String, String);
+
+/// One foreground entry as it is stored: its command, when it started, and its caller.
+#[cfg(unix)]
+type ForegroundNow = (String, Instant, Option<Caller>);
+
+/// The table of them, by process group. Aliased because the nested type is past clippy's
+/// `type_complexity` limit once the caller is a pair.
+#[cfg(unix)]
+type ForegroundTable = std::collections::BTreeMap<u32, ForegroundNow>;
+
+/// #1044 point 1: what a FOREGROUND call is — its command, when it started, and #1098 the agent
+/// whose call it is — so the stop sentence can name the command the key ended, and the press can
+/// tell a helper's own command (which already has a row) from the lead's (which has none).
 ///
 /// The group table holds pids and nothing else, so a press could say only that `1 shell process
 /// group` died. The command is the whole point: "1 shell process group(s)" is exactly the figure
 /// the lead could already get wrong. Keyed by the same group id and written at the same two points
 /// as [`foreground_groups`], so the two tables cannot disagree about what is running.
+///
+/// #1098: the third field is the CALLER. A helper runs inside Jack, so its shell's parent is Jack
+/// and the `/proc` parent group is Jack's — which stands in no `agent` wait — so the parent-based
+/// pairing never matched and the helper's command was listed a second time beside its own row.
+/// The caller is known where the call starts and needs no process tree at all.
 #[cfg(unix)]
-fn foreground_what() -> &'static Mutex<std::collections::BTreeMap<u32, (String, Instant)>> {
-    static WHAT: OnceLock<Mutex<std::collections::BTreeMap<u32, (String, Instant)>>> =
-        OnceLock::new();
+fn foreground_what() -> &'static Mutex<ForegroundTable> {
+    static WHAT: OnceLock<Mutex<ForegroundTable>> = OnceLock::new();
     WHAT.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
 }
 
-/// #1044 point 1: the FOREGROUND commands still running, oldest first, as `(group, command, secs)`.
+/// #1044 point 1: the FOREGROUND commands still running, oldest first, as
+/// `(group, command, secs, caller)`.
 ///
-/// Read before the press's kill. Empty on a platform without process groups.
+/// Read before the press's kill. Empty on a platform without process groups. #1098: `caller` is the
+/// id of the agent whose call this is, or `None` for the lead's own — the lead fills no row, so its
+/// command must always be an entry of its own.
 #[cfg(unix)]
 #[must_use]
-pub fn live_foreground() -> Vec<(u32, String, u64)> {
+pub fn live_foreground() -> Vec<(u32, String, u64, Option<Caller>)> {
     foreground_what()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
-        .map(|(group, (command, started))| (*group, command.clone(), started.elapsed().as_secs()))
+        .map(|(group, (command, started, caller))| {
+            (
+                *group,
+                command.clone(),
+                started.elapsed().as_secs(),
+                caller.clone(),
+            )
+        })
         .collect()
 }
 
@@ -2831,6 +2861,20 @@ pub fn live_foreground() -> Vec<(u32, String, u64)> {
 #[cfg(unix)]
 #[doc(hidden)]
 pub fn track_foreground(group: u32, command: &str) {
+    track_foreground_by(group, command, None, None);
+}
+
+/// #1098: the same, for a command that belongs to a NAMED caller (a helper's own `Bash` call).
+///
+/// The press skips this group when that caller has a row in its snapshot, so one helper's one
+/// command is one entry — its row — and never a second copy beside it.
+///
+/// #1098: `agent` is the display name and `row` the REGISTRY ENTRY id, which is what the press
+/// matches its snapshot against. Passing only the name is the shape that looked green and still
+/// listed every command twice.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn track_foreground_by(group: u32, command: &str, agent: Option<&str>, row: Option<&str>) {
     foreground_groups()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2838,7 +2882,14 @@ pub fn track_foreground(group: u32, command: &str) {
     foreground_what()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(group, (command.to_string(), Instant::now()));
+        .insert(
+            group,
+            (
+                command.to_string(),
+                Instant::now(),
+                agent.map(|agent| (agent.to_string(), row.unwrap_or_default().to_string())),
+            ),
+        );
 }
 
 /// #1044 point 1: drop a foreground command planted by [`track_foreground`].
@@ -2858,7 +2909,7 @@ pub fn forget_foreground(group: u32) {
 /// #1044 point 1: a platform without process groups has no foreground command to name here.
 #[cfg(not(unix))]
 #[must_use]
-pub fn live_foreground() -> Vec<(u32, String, u64)> {
+pub fn live_foreground() -> Vec<(u32, String, u64, Option<String>)> {
     Vec::new()
 }
 
@@ -3894,11 +3945,27 @@ fn run(
     // #1044 point 1: and WHAT it is, so a key that ends it can name the command instead of
     // reporting a bare `1 shell process group(s)`. Written under the same gate as the group, so the
     // press can never see one without the other.
+    //
+    // #1098: with the caller known HERE, at the start of the call, where `/proc` could not tell:
+    // a helper runs inside Jack, so the shell's parent is Jack and its group stands in no `agent`
+    // wait — the parent pairing missed, and the helper's command was listed a second time beside
+    // its own row. The lead has no caller, which is right: the lead fills no row.
+    //
+    // #1098: BOTH ids. The press folds this against `entry.id`, a uuid, so the row id is the one it
+    // needs; the display name rides along because it is the identity `--debug` prints.
     #[cfg(unix)]
     foreground_what()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(group, (command.to_string(), Instant::now()));
+        .insert(
+            group,
+            (
+                command.to_string(),
+                Instant::now(),
+                crate::tool_caller::current_agent()
+                    .map(|agent| (agent, crate::tool_caller::current().unwrap_or_default())),
+            ),
+        );
     // Released only once BOTH tables carry the group: the exit path reads one and `Esc` the other.
     #[cfg(unix)]
     drop(spawning);
