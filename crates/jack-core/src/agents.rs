@@ -3031,10 +3031,14 @@ pub fn orders_a_program(prompt: &str) -> Option<String> {
             return Some(ordered.to_string());
         }
         // #1070: a line that OPENS with the order and names the program plainly — labelled or not,
-        // backticked or not. Before the marker gate, so a numbered or bulleted order reaches it too.
-        if let Some(ordered) = bare_order(command) {
-            return Some(ordered);
-        }
+        // backticked or not.
+        // #1075: decided here, answered BELOW the marker gate. It is also the gate's own exemption
+        // row: a marked line that opens with an order verb is exactly what the marker strip brings
+        // in, and `opens_with_launcher` cannot see it (`run` is the verb, not a program word), so
+        // without the exemption moving it behind the gate would drop `- run python3 x.py`. Every
+        // other line — prose included — must pass the gate first, or a sentence that only DESCRIBES
+        // a command ("the repro is: run python3 repro.py") sends the whole brief to a writing helper.
+        let bare = bare_order(command);
         // #1045: the marker strip is what widens this scan, so it is also what brings prose it must
         // not take — measured on 45 real new hits, and both wrong shapes came from the marker and
         // from nothing else. A bulleted line therefore counts only when it opens with a LAUNCHER (a
@@ -3045,7 +3049,16 @@ pub fn orders_a_program(prompt: &str) -> Option<String> {
         // label already says a command follows. Bulleted commands keep a launcher and a flag, path
         // or subcommand there (`- bash ops/x.sh`, `- cargo clippy -p x`), held by the rows below.
         let marked = lead.len() != raw.len();
-        if marked && !labelled && (!opens_with_launcher(lead) || continues_as_prose(lead)) {
+        // #1075: an opened-for order is the gate's exemption row. `opens_with_launcher` reads the
+        // FIRST word, and on such a line that is the order verb, never a program — so without this
+        // arm every bulleted order (`- run python3 x.py`) would be refused here. Prose that merely
+        // describes a command is not exempt: it has no opened-for order, so it falls to the two
+        // conditions below like any other marked line.
+        if marked
+            && !labelled
+            && bare.is_none()
+            && (!opens_with_launcher(lead) || continues_as_prose(lead))
+        {
             continue;
         }
         // A `Command:` / `Cmd:` label says WHERE an order may stand, not that one is there: "The
@@ -3059,9 +3072,15 @@ pub fn orders_a_program(prompt: &str) -> Option<String> {
                 return Some(ordered.to_string());
             }
             // #1070: and the same order written bare, with no backtick and no second colon.
-            if let Some(ordered) = bare_order(command) {
+            if let Some(ordered) = bare.clone() {
                 return Some(ordered);
             }
+        }
+        // #1075: the opened-for order, now that the line has passed the gate. Inside the gate and
+        // not in front of it, so a line that only describes a command — bare prose, a bullet, a
+        // sentence about the repro — is judged as prose first and never sends the brief to a writer.
+        if let Some(ordered) = bare {
+            return Some(ordered);
         }
         // The fence refuses prose for exactly the reason it refuses a program — the first word is
         // no allowlisted command — so the line must be SHAPED like a command line before that
@@ -3111,6 +3130,8 @@ const ORDER_INLINE_FILLERS: &[&str] = &[
     "bash",
     "shell",
     "command",
+    // #1075: `Run the script ops/x.py` — the noun names the program kind, so it leads like the rest.
+    "script",
 ];
 const ORDER_INLINE_FILLERS_MAX: usize = 4;
 
@@ -7248,6 +7269,11 @@ mod tests {
 
     /// #1070 controls: the label's verb alone must not open the door. A row that only asks for a
     /// read, a look, a grep, or an explanation of a command stays fenced.
+    ///
+    /// #1075: the first four rows name no program and never reached the new code; the last three do
+    /// open with a run verb (`run through`, `execute the plan`, `Run the tests`) and are the shape
+    /// that WAS reaching it. They still order no program — `through`, `plan` and `tests` are no
+    /// program word — so `bare_order` is right to refuse them and the row proves it.
     #[test]
     fn a_row_that_only_reads_looks_or_explains_stays_fenced() {
         for brief in [
@@ -7255,6 +7281,10 @@ mod tests {
             "Look at the log and say what failed",
             "grep for Y",
             "Explain what cargo test does",
+            // #1075: run verbs whose object is still prose, not a program.
+            "run through the log and say what failed",
+            "execute the plan in docs/dev/plan.md",
+            "Run the tests and fix the failures",
         ] {
             assert!(
                 orders_a_program(brief).is_none(),
@@ -7291,10 +7321,6 @@ mod tests {
         }
     }
 
-    /// #960 run 5 — the false reason. This brief was refused as asking for changes, and its only
-    /// write words stand inside the prohibition `Do not modify, create, or delete any file`. The
-    /// comma-separated list ends a clause at each comma, so `create` and `delete` each opened a
-    /// clause and read as bare imperatives, with the `not` stranded in the clause before.
     /// #1070: the artifact rows themselves, driven through the SPAWN GATE, not just the shape test.
     /// `.jack-sup-scratch-20261228/m1054_52458624877_3/`: `debug.txt:212` spawned a helper
     /// `agent_type=Explore` for row 2, and `debug.txt:273` recorded `outcome=error
@@ -7329,6 +7355,45 @@ mod tests {
         }
     }
 
+    /// #1075: the order is answered behind the marker gate, so the two directions must both hold.
+    ///
+    /// An opened-for order is the gate's exemption row — `opens_with_launcher` reads the first
+    /// word, and there that is the order verb — so a marked or numbered order still reaches it. A
+    /// marked line that only DESCRIBES a command (`- the repro is: run python3 repro.py`) has no
+    /// opened-for order and is refused as prose.
+    ///
+    /// The rows below all carry a real program. `execute the plan` is the shape that does NOT:
+    /// `the plan` and `plan` are both prose, so it is refused and stands in the fenced row instead.
+    #[test]
+    fn an_order_behind_the_marker_gate_keeps_its_marked_rows_and_drops_prose() {
+        for row in [
+            "- run python3 x.py and report it",
+            "1. run python3 x.py and report it",
+            "* execute python3 x.py and report it",
+        ] {
+            assert!(
+                orders_a_program(row).is_some(),
+                "#1075: `{row}` opens with an order and must survive the gate, got {:?}",
+                orders_a_program(row)
+            );
+        }
+        for row in [
+            // A sentence about the repro names the order inside prose; the line opens with "The".
+            "The repro is: run python3 repro.py and it fails",
+            "- the repro is: run python3 repro.py and it fails",
+        ] {
+            assert!(
+                orders_a_program(row).is_none(),
+                "#1075: `{row}` only describes a command, got {:?}",
+                orders_a_program(row)
+            );
+        }
+    }
+
+    /// #960 run 5 — the false reason. This brief was refused as asking for changes, and its only
+    /// write words stand inside the prohibition `Do not modify, create, or delete any file`. The
+    /// comma-separated list ends a clause at each comma, so `create` and `delete` each opened a
+    /// clause and read as bare imperatives, with the `not` stranded in the clause before.
     #[test]
     fn a_negated_verb_list_does_not_ask_for_a_change() {
         let brief = "Do not modify, create, or delete any file.\n\n\
