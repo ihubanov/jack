@@ -22,6 +22,7 @@ use std::time::SystemTime;
 
 use crate::read_budget;
 use crate::verify::ToolCall;
+use jack_provider::{ContentBlock, Message, Origin, Role};
 
 /// How many gaps one refusal names. Past this the message stops being actionable in one round.
 pub const MAX_GAPS: usize = 4;
@@ -323,6 +324,204 @@ pub fn refusal(gaps: &[Gap]) -> String {
          closed here.",
     );
     text
+}
+
+/// The openers of the rows that are an ORDER — a live instruction to the lead, written to drive the
+/// very next round: *Run those checks now*, *Close them now*, *the work is not done while anything is
+/// still UNVERIFIED*.
+///
+/// **An allow-list, not a deny-list** (ft88 point 1). `Origin::HarnessContinuation` is the shared
+/// origin of a whole mixed bag — orders, records, the restored task list, the self-knowledge block,
+/// the watch restore — and a deny-list has to be taught every new FACT as it is written or the fact
+/// dies with the orders. The allow-list fails the other way: a writer nobody has classified yet
+/// keeps its row, which is the harmless direction. So only a row whose text opens with one of these
+/// is taken, and everything else of that origin — records, facts, and every writer not yet looked
+/// at — stays.
+///
+/// One marker per real writer, each the constant's own opening so the two cannot drift. Every one
+/// of these is an instruction to act NOW, or the row is not in the list. The writers of this origin
+/// that are a FACT stay out of it and are named here so the next reader does not re-open them: the
+/// recall and staging records (`memory.rs` `receipt`), the progress and read ledgers, the findings
+/// and self-knowledge blocks, the watch restore, the restored task list (`RESTORED_TODOS_HEADER`),
+/// the corrected-value `[correction]` steer and the two re-seated ask frames (`ASK_RESENT_FRAME`,
+/// `RESEAT_ALREADY_DELIVERED_FRAME`).
+pub(crate) const ORDER_HEADS: &[&str] = &[
+    // The empty-reply family carries a `/reason` suffix on its reseed arms
+    // (`[empty-reply/recovered]`, `[empty-reply/escaped]`), so the family is matched without it.
+    "[empty-reply",
+    "[blank-reply]",
+    "[degenerate]",
+    "[tool-markup]",
+    "[output-cap]",
+    "[report-back]",
+    "[malformed-arguments]",
+    "[language]",
+    // The narration continuations carry a marker of their own whichever constant they came from
+    // (`narration.rs`: every one opens `[no-tool-turn]` or `[no-operator]`), so the marker is what
+    // is matched and not the prose behind it.
+    "[no-tool-turn]",
+    "[no-operator]",
+    // #640 stage 1 / #680 brake 2 / #606: the recovery steer, the stall warning and the planner and
+    // hand-off steers ride the tool round itself (`is_meta: false`, appended after the results).
+    "[recovery]",
+    "[planner]",
+    "[deliver]",
+    "[companion]",
+    "[companion steer]",
+    // #694 / #339 / #1551: the read and verification budget frames, both of which say to stop.
+    "<read-budget>",
+    "<verification-budget>",
+    // #649: the deliverable is still missing, a round on.
+    "[verify]",
+    // #649/#1129: a background report whose child hit a budget — *Continue it now*.
+    "[child-bound]",
+    // #375/#600: the claim gate's refusal, which is the row #962 measured.
+    "Before this turn is accepted",
+    // The narration continuations that carry no marker at all, by their own opening.
+    "You listed work as unverified",
+    "Your plan still holds work nobody is on",
+    "You announced the next step but stopped",
+    "You ended by asking the user something and then",
+    "Your last reply reports that something is blocked",
+    // #942: the operator's stop and the helpers line, whichever of the two is written.
+    "The operator stopped ",
+    "Stopped by you:",
+];
+
+/// The orders that are prefixed with a REASON the gate has to name before the instruction, so their
+/// opening is not the constant's. Matched anywhere in the text rather than at its head, because the
+/// reason in front of them is arbitrary (a judge's sentence, a claim the disk refused):
+///
+/// - `agent.rs` `{reason}\n\nThe turn continues: …` — the judge arms and the spent-budget arms.
+/// - `narration::DECLARED_UNMET_CONTINUE` after the same reason.
+pub(crate) const ORDER_PHRASES: &[&str] = &[
+    "The turn continues",
+    "Your last reply said, in your own words,",
+];
+
+/// #962: is this row one of Jack's ORDERS — a live instruction to the lead — rather than a fact?
+///
+/// The class is `Origin::HarnessContinuation`, whose own definition is *"any other Jack-authored
+/// continuation of the turn already in flight"* (`crates/jack-provider/src/event.rs`); it is shared
+/// with facts, so the text decides between them, by the allow-lists above.
+///
+/// Only a meta USER row: an ASSISTANT row of the same origin (Jack's own answer, the reply re-seated
+/// after the ask, `[turn cancelled by the user]`) is the turn's work, not an instruction to it, and
+/// this rule never sees it — which is why two assistant rows may end up side by side once an order
+/// between them is gone. A `ToolRound` row is not text and never matches. A `Legacy` row is left
+/// alone: its origin was not recorded, so keeping it is the fail-open direction.
+#[must_use]
+pub(crate) fn is_order(message: &Message) -> bool {
+    if message.role != Role::User
+        || !message.is_meta
+        || message.origin != Origin::HarnessContinuation
+    {
+        return false;
+    }
+    let Some(text) = order_text(message) else {
+        return false;
+    };
+    let text = text.trim_start();
+    ORDER_HEADS.iter().any(|head| text.starts_with(head))
+        || ORDER_PHRASES.iter().any(|phrase| text.contains(phrase))
+}
+
+/// The row's first text block — what [`is_order`] judges, and the identity a row is found by once
+/// it stands in the SHAPED request, which is no longer in transcript order.
+fn order_text(message: &Message) -> Option<&str> {
+    message.content.iter().find_map(|block| match block {
+        ContentBlock::Text { text } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+/// #962: for every order TEXT the newest operator ask has overrun (one that stands BEFORE it), the
+/// number of copies of that text that stand AFTER the ask — the live ones.
+///
+/// Judged on the CALLER's list, the transcript, because the shaped request is not in transcript
+/// order (`reseat_live_ask` hoists the ask above the rows it must be judged against).
+///
+/// The live count travels with the text because **the shaped request may no longer hold the spent
+/// copies**: the fold has usually taken them, and then the only copy left to consume is the live
+/// one. See [`without_spent_orders_in`].
+#[must_use]
+pub fn spent_order_texts(messages: &[Message]) -> Vec<(String, usize)> {
+    let Some(ask) = jack_dynmem::live_ask_index(messages) else {
+        return Vec::new();
+    };
+    let live_in = |text: &str| {
+        messages[ask..]
+            .iter()
+            .filter(|m| is_order(m) && order_text(m) == Some(text))
+            .count()
+    };
+    let mut spent: Vec<(String, usize)> = Vec::new();
+    for m in &messages[..ask] {
+        if !is_order(m) {
+            continue;
+        }
+        let Some(text) = order_text(m) else {
+            continue;
+        };
+        // Once per TEXT: a text standing twice behind the ask is one entry, or its live count
+        // would be counted away twice.
+        if spent.iter().any(|(t, _)| t == text) {
+            continue;
+        }
+        spent.push((text.to_owned(), live_in(text)));
+    }
+    spent
+}
+
+/// Take the spent orders out of the SHAPED request, by the texts and live counts
+/// [`spent_order_texts`] judged on the caller's list.
+///
+/// **By COUNT, from the FRONT, and never past the live copies.** Most of these orders are
+/// constants: the claim gate fires the same [`crate::narration::UNVERIFIED_CONTINUE`] again on the
+/// next turn, an open row is steered twice, `[report-back]` repeats. A text-only drop took the LIVE
+/// one out as well — and then the gate had no voice any more, which is the whole point of the row.
+///
+/// How many go is `copies in THIS list - copies after the ask`, saturated at zero. It is not “as
+/// many as were spent”: the fold has usually taken the spent copies out of this list already, and
+/// with only the live one left, a count of the spent ones would consume exactly that live row. The
+/// walk is from the front because the rows behind the ask keep the transcript's order here (only
+/// the ask itself is hoisted), so the spent copies are the front ones.
+///
+/// A `tool_result` is never touched, and neither is any row that is not an order.
+#[must_use]
+pub fn without_spent_orders_in(out: Vec<Message>, spent: &[(String, usize)]) -> Vec<Message> {
+    if spent.is_empty() {
+        return out;
+    }
+    let mut budget: Vec<(&str, usize)> = spent
+        .iter()
+        .map(|(text, live)| {
+            let here = out
+                .iter()
+                .filter(|m| is_order(m) && order_text(m) == Some(text.as_str()))
+                .count();
+            (text.as_str(), here.saturating_sub(*live))
+        })
+        .collect();
+    out.into_iter()
+        .filter(|m| {
+            if !is_order(m) {
+                return true;
+            }
+            let Some(text) = order_text(m) else {
+                return true;
+            };
+            match budget.iter_mut().find(|(t, _)| *t == text) {
+                // A spent copy: this text still has copies here beyond the live ones.
+                Some((_, left)) if *left > 0 => {
+                    *left -= 1;
+                    false
+                }
+                // Only the live copies are left in this list: they go out.
+                _ => true,
+            }
+        })
+        .collect()
 }
 
 fn remedy_for(claim: &Claim) -> String {
@@ -1106,6 +1305,22 @@ fn is_command_like(span: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jack_dynmem::HistoryItem;
+    use std::borrow::Cow;
+
+    /// #962: the convenience form the tests below drive — judge and remove over ONE list. The
+    /// assembler cannot use it (it judges on the caller's list and removes from the shaped request,
+    /// and the fold anchors on the length of the list it is handed), so it lives here.
+    ///
+    /// Borrowed when nothing is dropped, which is nearly every request.
+    #[must_use]
+    fn without_spent_orders(messages: &[Message]) -> Cow<'_, [Message]> {
+        let spent = spent_order_texts(messages);
+        if spent.is_empty() {
+            return Cow::Borrowed(messages);
+        }
+        Cow::Owned(without_spent_orders_in(messages.to_vec(), &spent))
+    }
 
     fn call(name: &str, input: &str, failed: bool, wrote: bool) -> ToolCall {
         ToolCall::new(name, failed, "ok")
@@ -2108,6 +2323,668 @@ mod tests {
         assert!(gaps("Pushed.", &unrelated, &unstattable()).is_empty());
     }
 
+    // ---- #962: an order dies when a newer ask overruns it -------------------------------------
+
+    fn order_row(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: true,
+            origin: Origin::HarnessContinuation,
+        }
+    }
+
+    fn operator_row(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+            origin: Origin::Operator,
+        }
+    }
+
+    fn assistant_row(text: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text { text: text.into() }],
+            is_meta: false,
+            origin: Origin::Operator,
+        }
+    }
+
+    /// One row from each writer the issue names, as that writer really makes it. The gate is the
+    /// real [`refusal`], so the row is the text the model was actually told. The needle is enough of
+    /// it to find the row again.
+    fn one_order_of_each() -> Vec<(&'static str, Message)> {
+        let gate = refusal(&[Gap {
+            remedy: "the reply says `a.rs` was written".into(),
+            claim: Claim::Push,
+        }]);
+        vec![
+            ("Before this turn is accepted", order_row(&gate)),
+            (
+                "You listed work as unverified",
+                order_row(crate::narration::UNVERIFIED_CONTINUE),
+            ),
+            (
+                "nobody is on",
+                order_row(&crate::narration::unstarted_row_continue(&["a row".into()])),
+            ),
+        ]
+    }
+
+    /// The turn before the ask, holding all three orders, then the operator's new brief.
+    fn spent_orders_then_a_new_brief() -> Vec<Message> {
+        let mut rows = vec![operator_row("the old brief"), assistant_row("old work")];
+        rows.extend(one_order_of_each().into_iter().map(|(_, row)| row));
+        rows.push(assistant_row("old work 2"));
+        rows.push(operator_row("the new brief"));
+        rows.push(assistant_row("new work"));
+        rows
+    }
+
+    fn carries(rows: &[Message], needle: impl AsRef<str>) -> usize {
+        let needle = needle.as_ref();
+        rows.iter()
+            .filter(|m| m.user_text().contains(needle))
+            .count()
+    }
+
+    /// The RED row. Every order of Jack's that stands before a newer operator ask goes out no more —
+    /// all the writers at one place, no rule per writer.
+    #[test]
+    fn an_order_of_the_turn_before_a_new_brief_is_not_sent_any_more() {
+        let source = spent_orders_then_a_new_brief();
+        let kept = without_spent_orders(&source);
+        for (needle, _) in one_order_of_each() {
+            assert_eq!(
+                carries(&kept, needle),
+                0,
+                "a spent order was still sent: {needle}"
+            );
+        }
+        // The briefs are the ask shape and are never the rule's business.
+        assert_eq!(carries(&kept, "the new brief"), 1);
+        assert_eq!(carries(&kept, "the old brief"), 1);
+    }
+
+    /// Without a newer ask the orders ARE the turn and stay — this is what sends the lead back.
+    #[test]
+    fn an_order_of_this_turn_stays() {
+        let mut rows = vec![operator_row("the brief"), assistant_row("work")];
+        rows.extend(one_order_of_each().into_iter().map(|(_, row)| row));
+        rows.push(assistant_row("work 2"));
+        let kept = without_spent_orders(&rows);
+        for (needle, _) in one_order_of_each() {
+            assert_eq!(
+                carries(&kept, needle),
+                1,
+                "an order of this turn was dropped: {needle}"
+            );
+        }
+    }
+
+    /// **The live copy survives a repeat** (ft88 follow-up). The orders are mostly CONSTANTS — the
+    /// gate fires the same `UNVERIFIED_CONTINUE` again on the very next turn, `[report-back]`
+    /// repeats, an open row is steered twice — so a drop that matched by text alone took the row
+    /// that had just been written for THIS turn out along with the spent one, and the gate lost its
+    /// voice. Only as many copies go as stood behind the ask, and they are the front ones: the row
+    /// after the ask is the last one and must be the one still sent.
+    #[test]
+    fn a_repeated_order_keeps_the_copy_after_the_brief() {
+        let live = crate::narration::UNVERIFIED_CONTINUE;
+        let mut rows = vec![operator_row("the old brief")];
+        rows.push(order_row(live));
+        rows.push(assistant_row("old work"));
+        rows.push(operator_row("the new brief"));
+        rows.push(assistant_row("new work"));
+        rows.push(order_row(live));
+        rows.push(assistant_row("newer work"));
+
+        let spent = spent_order_texts(&rows);
+        assert_eq!(spent.len(), 1, "exactly the copy before the ask is spent");
+
+        let out = without_spent_orders_in(rows.clone(), &spent);
+        assert_eq!(
+            carries(&out, live),
+            1,
+            "the live copy after the brief was dropped with the spent one, so the gate has no \
+             voice on this turn"
+        );
+        // And it is the LAST copy, not the spent one that happened to be walked over first.
+        let sent: Vec<&Message> = out.iter().filter(|m| m.user_text() == live).collect();
+        let kept_at = out
+            .iter()
+            .position(|m| m.user_text() == live)
+            .expect("the live copy is in the request");
+        let ask_in_out = out
+            .iter()
+            .position(|m| m.user_text() == "the new brief")
+            .expect("the ask is still in the request");
+        assert_eq!(sent.len(), 1);
+        assert!(
+            kept_at > ask_in_out,
+            "the copy left standing is the SPENT one (row {kept_at}, before the ask at \
+             {ask_in_out}), so the live row is what went out"
+        );
+        // The same row TWICE behind the ask, with one spent: both live copies stay.
+        let mut twice = vec![operator_row("the old brief")];
+        twice.push(order_row(live));
+        twice.push(operator_row("the new brief"));
+        twice.push(order_row(live));
+        twice.push(assistant_row("work"));
+        twice.push(order_row(live));
+        let spent = spent_order_texts(&twice);
+        assert_eq!(spent.len(), 1);
+        assert_eq!(
+            carries(&without_spent_orders_in(twice, &spent), live),
+            2,
+            "one spent copy must take exactly one row, not every row with that text"
+        );
+    }
+
+    /// **The live copy survives the FOLD too** (ft88 second review). The count that decides is not
+    /// “how many were spent”, it is `copies in this list - copies after the ask`: the fold has very
+    /// often taken the spent copies out of the shaped request already, and where nothing but the
+    /// live one is left, a count of the spent ones eats exactly that live row. Worked through with
+    /// the order `U` twice behind the brief and once after it — every fold parity:
+    #[test]
+    fn a_live_order_survives_however_many_spent_copies_the_fold_took() {
+        let live = crate::narration::UNVERIFIED_CONTINUE;
+        let transcript = || {
+            let mut rows = vec![operator_row("the old brief")];
+            rows.push(order_row(live));
+            rows.push(order_row(live));
+            rows.push(operator_row("the new brief"));
+            rows.push(order_row(live));
+            rows.push(assistant_row("work"));
+            rows
+        };
+        let spent = spent_order_texts(&transcript());
+        assert_eq!(spent.len(), 1, "one entry per TEXT, not per copy");
+        assert_eq!(
+            spent[0],
+            (live.to_string(), 1),
+            "and it carries the live count"
+        );
+
+        // Both spent copies folded away, only the live one left in the list: it MUST stay.
+        let both_folded = vec![order_row(live)];
+        assert_eq!(
+            carries(&without_spent_orders_in(both_folded, &spent), live),
+            1,
+            "the spent copies were folded, so the only copy left — the live one — was dropped and \
+             the gate has no voice on this turn"
+        );
+
+        // One folded: the list is a spent copy and the live one — total 2, one of them live, so
+        // exactly ONE goes (max(0, total - live)) and the live copy is what is left.
+        let one_folded = vec![order_row(live), order_row(live)];
+        let out = without_spent_orders_in(one_folded, &spent);
+        assert_eq!(
+            out.len(),
+            1,
+            "two copies in, one live, so exactly one must go out of the list"
+        );
+        assert_eq!(
+            carries(&out, live),
+            1,
+            "the copy left standing is not an order any more"
+        );
+
+        // Nothing folded: both spent copies go and the live one stays.
+        let nothing_folded = vec![order_row(live), order_row(live), order_row(live)];
+        let out = without_spent_orders_in(nothing_folded, &spent);
+        assert_eq!(carries(&out, live), 1, "only the live copy goes out");
+        assert!(
+            matches!(out.last(), Some(m) if m.user_text() == live),
+            "the copy left standing is not the last one, so it is a spent row"
+        );
+    }
+
+    /// The census, over the real constants of all** (ft88 point 1): every head in [`ORDER_HEADS`]
+    /// is a row of that class. The list is the code, so a marker that is only prose would show here.
+    #[test]
+    fn every_head_in_the_allow_list_classifies_as_an_order() {
+        for head in ORDER_HEADS {
+            let row = order_row(&format!("{head} …"));
+            assert!(is_order(&row), "a listed head is not an order: {head}");
+        }
+        for phrase in ORDER_PHRASES {
+            let row = order_row(&format!(
+                "the judge said so, but this is different. {phrase} now."
+            ));
+            assert!(is_order(&row), "a listed phrase is not an order: {phrase}");
+        }
+    }
+
+    /// The same census, but over the **producers** rather than the list: each row is built by the
+    /// function that really writes it, so a marker that drifts from its writer still fails here even
+    /// if somebody edits the allow-list to match. `every_named_writer_is_classified` guarded three
+    /// of these by hand; this is every producer `jack-core` can reach, plus the gate's own
+    /// [`refusal`], and the FACT producers as the other column.
+    #[test]
+    fn every_real_writer_classifies_the_way_its_text_is_sent() {
+        let orders: Vec<(&str, Message)> = vec![
+            (
+                "claims::refusal",
+                order_row(&refusal(&[Gap {
+                    remedy: "the reply says `a.rs` was written".into(),
+                    claim: Claim::Push,
+                }])),
+            ),
+            (
+                "read_budget::refusal_text",
+                order_row(&crate::read_budget::refusal_text(9, "Read", None)),
+            ),
+            (
+                "read_budget::report_request",
+                crate::read_budget::report_request(9),
+            ),
+            (
+                "read_budget::verification_report_request",
+                crate::read_budget::verification_report_request(4),
+            ),
+            (
+                "read_budget::verification_renewal_text",
+                crate::read_budget::verification_renewal_text(1, 4),
+            ),
+            (
+                "read_budget::lead_nudge",
+                crate::read_budget::lead_nudge(12),
+            ),
+            ("read_budget::nudge", crate::read_budget::nudge(12)),
+            (
+                "narration::nudge_text",
+                order_row(crate::narration::nudge_text("done")),
+            ),
+            (
+                "narration::UNVERIFIED_CONTINUE",
+                order_row(crate::narration::UNVERIFIED_CONTINUE),
+            ),
+            (
+                "narration::unstarted_row_continue",
+                order_row(&crate::narration::unstarted_row_continue(&["a row".into()])),
+            ),
+        ];
+        for (writer, row) in &orders {
+            assert!(is_order(row), "a real ORDER producer is not one: {writer}");
+            // The needle is the row's OWN opening, so this cannot pass by the writer's name.
+            // Char-safe: a byte slice of 40 can land inside a multi-byte character.
+            let needle: String = row.user_text().chars().take(40).collect();
+            let mut rows = vec![operator_row("old brief"), row.clone()];
+            rows.push(operator_row("new brief"));
+            rows.push(assistant_row("new work"));
+            assert_eq!(
+                carries(&without_spent_orders(&rows), needle),
+                0,
+                "{writer} is an order of the turn before and must not go out"
+            );
+        }
+        // The FACT producers, the other column: each really makes a `harness_continuation` user row
+        // that must NOT be classified, or the drop would take a record away.
+        let facts: Vec<(&str, Message)> = vec![
+            (
+                "memory::receipt (write hold)",
+                order_row("memory: held 2 fact(s) for the end of the turn"),
+            ),
+            (
+                "progress_ledger",
+                order_row("&lt;progress-ledger&gt;\n1. read a.rs"),
+            ),
+            ("read_ledger", order_row("&lt;read-ledger&gt;\n- a.rs")),
+            ("findings_ledger", order_row("&lt;findings&gt;\n- a.rs:1")),
+            (
+                "self_knowledge",
+                order_row("&lt;self-knowledge&gt;\nthe config"),
+            ),
+            (
+                "RESTORED_TODOS_HEADER",
+                order_row(jack_graph::RESTORED_TODOS_HEADER),
+            ),
+        ];
+        for (writer, row) in &facts {
+            assert!(!is_order(row), "a real FACT producer is an order: {writer}");
+            // Char-safe: a byte slice of 40 can land inside a multi-byte character.
+            let needle: String = row.user_text().chars().take(40).collect();
+            let mut rows = vec![operator_row("old brief"), row.clone()];
+            rows.push(operator_row("new brief"));
+            rows.push(assistant_row("new work"));
+            assert_eq!(
+                carries(&without_spent_orders(&rows), needle),
+                1,
+                "{writer} is a record and must stay"
+            );
+        }
+    }
+
+    /// The three FACT writers the correction names, by the row each really makes: user, `is_meta`,
+    /// `HarnessContinuation`, and text that is NOT a marker — so the allow-list misses them and they
+    /// stay. Losing any of the three loses the only copy: the self-knowledge block is pushed once
+    /// per session and never again, and the other two describe the resume that has already happened.
+    #[test]
+    fn the_three_fact_writers_are_kept_across_a_new_brief() {
+        let facts = [
+            // self_knowledge.rs:151-156 — the config/skills block, pushed once per session.
+            order_row(
+                "`/model` switches the model for the session; `jack --help` lists the flags.",
+            ),
+            // watch_restore.rs:212-220 — what watches were restored or ended at a resume.
+            order_row(
+                "Watchers restored from the last session: 2 running, 1 ended while you were away.",
+            ),
+            // turn.rs:3385-3390 — the task list folded back in from the graph at a resume.
+            order_row(jack_graph::RESTORED_TODOS_HEADER),
+        ];
+        for row in &facts {
+            assert!(!is_order(row), "a fact row was classified as an order");
+        }
+        let mut rows = vec![operator_row("old brief")];
+        rows.extend(facts.iter().cloned());
+        rows.push(operator_row("new brief"));
+        rows.push(assistant_row("work"));
+        let kept = without_spent_orders(&rows);
+        for row in &facts {
+            let text = row.user_text();
+            assert_eq!(
+                carries(&kept, &text),
+                1,
+                "a fact writer was dropped: {}",
+                &text[..text.len().min(40)]
+            );
+        }
+    }
+
+    /// An ASSISTANT row of the same origin is the turn's work, not an instruction, so the rule never
+    /// sees it — `[turn cancelled by the user]` (`interactive.rs`) and the reply re-seated under the
+    /// ask (`agent.rs:19029`) both carry that origin and both must stay. A `Legacy` row is left alone
+    /// too: its origin was not recorded, which is the fail-open direction.
+    #[test]
+    fn an_assistant_or_legacy_row_of_the_origin_is_kept() {
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::Text {
+                text: "[turn cancelled by the user] Stopped at the key.".into(),
+            }],
+            is_meta: false,
+            origin: Origin::HarnessContinuation,
+        };
+        let legacy = Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text { text: "…".into() }],
+            is_meta: true,
+            origin: Origin::Legacy,
+        };
+        let rows = vec![
+            operator_row("old"),
+            assistant.clone(),
+            legacy.clone(),
+            operator_row("new"),
+            assistant_row("work"),
+        ];
+        assert_eq!(without_spent_orders(&rows).len(), 5);
+        assert!(!is_order(&assistant));
+        assert!(!is_order(&legacy));
+    }
+
+    /// A FACT row of the same origin is a record, not an order, and survives — the record is rebuilt
+    /// per turn, so dropping it would lose the only copy.
+    #[test]
+    fn a_record_frame_is_not_an_order_and_stays() {
+        for tag in [
+            "<read-ledger>",
+            "<progress-ledger>",
+            "<findings>",
+            "<recalled-memory>",
+        ] {
+            let row = order_row(&format!("{tag}\nbody"));
+            assert!(!is_order(&row), "{tag} was classified as an order");
+            let mut rows = vec![operator_row("old"), row, operator_row("new")];
+            rows.push(assistant_row("work"));
+            assert_eq!(
+                carries(&without_spent_orders(&rows), tag),
+                1,
+                "{tag} was dropped"
+            );
+        }
+    }
+
+    /// A `tool_result` is never taken away: that row is not meta, so the rule cannot see it even
+    /// when it carries a steer as appended text.
+    #[test]
+    fn a_tool_result_row_survives() {
+        let mut rows = vec![
+            operator_row("old"),
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: "t".into(),
+                    content: "out".into(),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+                origin: Origin::ToolRound,
+            },
+            operator_row("new"),
+            assistant_row("work"),
+        ];
+        rows.push(assistant_row("more"));
+        assert_eq!(without_spent_orders(&rows).len(), 5);
+    }
+
+    /// #962 point 4: the rows this drops are plain user rows, so the assistant row before and the
+    /// one after end up side by side. The wire encoder (`openai.rs` `encode_messages_with`) pushes
+    /// one object per row and never looks ahead, so two `assistant` objects in a row are simply
+    /// sent; this row pins the shape the drop produces.
+    #[test]
+    fn the_dropped_order_leaves_two_assistant_rows_side_by_side() {
+        let rows = vec![
+            operator_row("old"),
+            assistant_row("before"),
+            one_order_of_each()[0].1.clone(),
+            assistant_row("after"),
+            operator_row("new"),
+        ];
+        let kept = without_spent_orders(&rows);
+        assert!(kept
+            .windows(2)
+            .any(|w| w[0].role == Role::Assistant && w[1].role == Role::Assistant));
+    }
+
+    /// **Positions** (ft88 point 2). The list the assembler sees is k rows shorter from the moment a
+    /// new brief arrives, so nothing may move that a later seam reads: the survivor order is the
+    /// transcript's own, no row is doubled, and every survivor is byte-identical to the row it came
+    /// from — the drop is a filter, not a rebuild. The transcript is read by reference and never
+    /// written, so an index INTO it still names the same row after the drop: the `OperatorCut`
+    /// history index, the latched recall ids (`sid:u197`), the fold's cached prefix and the pins all
+    /// key on that list, not on the request.
+    ///
+    /// A long session, several orders at several depths, then the brief, then the rounds after it:
+    /// the orders before the brief go, the ones after it stay, and the survivors keep their order.
+    #[test]
+    fn the_drop_keeps_every_other_row_in_place_and_in_order() {
+        let mut rows = vec![operator_row("old brief"), assistant_row("work 0")];
+        for i in 0..40 {
+            rows.push(assistant_row(&format!("work {i}")));
+            if i % 7 == 0 {
+                rows.push(one_order_of_each()[i % 3].1.clone());
+            }
+            rows.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: format!("t{i}"),
+                    content: format!("out {i}").into(),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+                origin: Origin::ToolRound,
+            });
+        }
+        let brief = rows.len();
+        rows.push(operator_row("new brief"));
+        rows.push(assistant_row("after 1"));
+        // One order AFTER the brief: it belongs to this turn and must survive.
+        rows.push(one_order_of_each()[0].1.clone());
+        rows.push(assistant_row("after 2"));
+
+        let spent = rows[..brief].iter().filter(|m| is_order(m)).count();
+        assert!(
+            spent >= 5,
+            "the fixture must hold several spent orders: {spent}"
+        );
+        let kept = without_spent_orders(&rows);
+
+        assert_eq!(
+            kept.len(),
+            rows.len() - spent,
+            "exactly the spent orders went"
+        );
+        // The survivors are the source rows in the source's own order: every kept row is found at an
+        // increasing index of `rows`. Identity is the row's unique text, since a drop hands back an
+        // owned list and a pointer into it would name the copy.
+        let mut cursor = 0;
+        for row in kept.iter() {
+            let text = row.user_text();
+            let at = rows[cursor..]
+                .iter()
+                .position(|m| m.user_text() == text)
+                .unwrap_or_else(|| panic!("a kept row is out of order or invented: {text:?}"));
+            cursor += at + 1;
+        }
+        assert!(
+            kept.iter()
+                .any(|m| m.user_text().contains("Before this turn is accepted")),
+            "the order written AFTER the brief is this turn's and stays"
+        );
+        assert_eq!(
+            rows.len(),
+            brief + 4,
+            "the source list is untouched by the drop, so its indices still name the same rows"
+        );
+    }
+
+    /// **Positions at size** (ft88 point 2). A thousand-message session, folded over several rounds
+    /// with five orders at depth, then a mid-turn brief, then three rounds — the shape #170 restores.
+    /// Everything that keys on the conversation by POSITION has to survive the drop the brief now
+    /// causes: the `OperatorCut` history index, the latched recall ids (`sid:u197`), the fold's
+    /// cached prefix and the pins all name rows in the SOURCE list, which the drop never writes.
+    ///
+    /// So: nothing missing, nothing twice, survivors in the source's own order at the source's own
+    /// bytes, and the one order written after the brief still there.
+    #[test]
+    fn a_thousand_row_session_keeps_every_position_and_sends_nothing_twice() {
+        let mut rows = vec![operator_row("brief 1")];
+        // Five orders at depth, each in its own round, among tool rounds like a real session.
+        let orders = one_order_of_each();
+        let mut planted = Vec::new();
+        for i in 0..1000 {
+            if i % 200 == 50 {
+                rows.push(orders[planted.len() % orders.len()].1.clone());
+                planted.push(planted.len() % orders.len());
+            }
+            if i % 2 == 0 {
+                rows.push(assistant_row(&format!("work {i}")));
+            } else {
+                rows.push(Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: format!("t{i}"),
+                        content: format!("out {i}").into(),
+                        tool_use_result: None,
+                        is_error: false,
+                    }],
+                    is_meta: false,
+                    origin: Origin::ToolRound,
+                });
+            }
+        }
+        assert_eq!(planted.len(), 5, "five orders must be in the session");
+        let brief = rows.len();
+        rows.push(operator_row("brief 2"));
+        for i in 0..3 {
+            rows.push(assistant_row(&format!("after {i}")));
+        }
+        // One order of THIS turn, after the brief: it stays.
+        let this_turn = orders[0].1.clone();
+        rows.push(this_turn.clone());
+        rows.push(assistant_row("after the last"));
+
+        let before = rows.clone();
+        // The expected list is the source with the five spent orders taken and everything else
+        // kept, built independently of the rule: order and multiset are then both checkable.
+        let mut expected: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| *i > brief || !is_order(m))
+            .map(|(_, m)| m.user_text().into_owned())
+            .collect();
+        let kept = without_spent_orders(&rows);
+
+        assert_eq!(
+            kept.len(),
+            expected.len(),
+            "exactly the five spent orders went and this turn's one stayed"
+        );
+        // The survivors ARE the expected rows, in the expected order and with the expected counts:
+        // nothing dropped besides the spent five, nothing doubled, nothing invented.
+        let got: Vec<String> = kept.iter().map(|m| m.user_text().into_owned()).collect();
+        assert_eq!(
+            got, expected,
+            "the survivors are not the source minus the spent five"
+        );
+        expected.sort();
+        let mut sorted = got.clone();
+        sorted.sort();
+        assert_eq!(
+            sorted, expected,
+            "the survivor multiset differs from the expected one"
+        );
+        assert!(
+            got.contains(&this_turn.user_text().into_owned()),
+            "the order of the round after the brief belongs to this turn and stays"
+        );
+        // The source is byte-identical and no shorter: every row still sits at the index a latched
+        // recall id, a pin or an `OperatorCut` history index would name.
+        assert_eq!(rows.len(), brief + 6);
+        for (i, (was, now)) in before.iter().zip(rows.iter()).enumerate() {
+            assert_eq!(
+                was.user_text(),
+                now.user_text(),
+                "the source row at {i} moved, so an index into it no longer names it"
+            );
+        }
+    }
+
+    /// The borrow (ft88 point 3): with nothing to drop the rule hands the caller's own list back,
+    /// not a copy — nearly every request takes this path, and copying the whole session each time is
+    /// what the `Cow` is for. With something to drop it must really be an owned list.
+    #[test]
+    fn the_rule_borrows_when_there_is_nothing_to_drop() {
+        let quiet = vec![operator_row("brief"), assistant_row("work")];
+        assert!(
+            matches!(without_spent_orders(&quiet), Cow::Borrowed(_)),
+            "a request with no spent order was copied"
+        );
+        // No operator ask at all is also nothing to drop: there is no front to stand behind.
+        let no_ask = vec![assistant_row("work")];
+        assert!(matches!(without_spent_orders(&no_ask), Cow::Borrowed(_)));
+        // An order AFTER the newest brief is this turn's, so still nothing to drop.
+        let mut fresh = vec![operator_row("brief"), assistant_row("work")];
+        fresh.push(one_order_of_each()[0].1.clone());
+        assert!(matches!(without_spent_orders(&fresh), Cow::Borrowed(_)));
+        // And one behind the brief really is taken: an owned list, shorter by exactly that row.
+        let mut spent = vec![operator_row("brief"), assistant_row("work")];
+        spent.insert(1, one_order_of_each()[0].1.clone());
+        spent.push(operator_row("newer brief"));
+        let out = without_spent_orders(&spent);
+        assert!(
+            matches!(out, Cow::Owned(_)),
+            "a spent order was not dropped"
+        );
+        assert_eq!(out.len(), spent.len() - 1);
+    }
     // ---------------------------------------------------------------- #1030: wanted (2) ----
 
     /// **#1030 (2)**: a fenced block is judged LINE BY LINE. A block of three output lines used to
