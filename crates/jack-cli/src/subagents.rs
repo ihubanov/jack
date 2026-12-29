@@ -1316,6 +1316,12 @@ impl ChildAgentFactory for ChildFactory {
             );
         }
         set.disallow(&disallowed);
+        // #1088: whether `Monitor` SURVIVED the narrowing above. The prompt is built further down,
+        // after the set is final, and a read-only helper (`Explore` above all) has had it removed —
+        // so the helper paragraph must not name it. Asked of the SET, not of the allowlist: the
+        // denials above can remove a tool the allowlist permits, and a refused tool is just as
+        // absent as a fenced one.
+        let child_has_monitor = set.names().any(|name| name == "Monitor");
         // #466: a child may report to its lead mid-run. `SendMessage` is a launcher-level tool, not
         // a `jack_tools` built-in, so it is admitted by the same allowlist/denial rule every other
         // tool follows rather than because it appears in the set above.
@@ -1616,6 +1622,8 @@ impl ChildAgentFactory for ChildFactory {
         facts.cwd = cwd.display().to_string();
         // #1024: the child's discipline must not offer a background route it lacks.
         facts.dispatched = false;
+        // #1088: and the paragraph it gets must name only the tools this child HOLDS.
+        facts.monitor_tool = child_has_monitor;
         if isolated {
             facts.is_worktree = true;
         }
@@ -1627,7 +1635,13 @@ impl ChildAgentFactory for ChildFactory {
         // the same `Facts` the lead's own P-12 section renders from — rather than a second channel.
         // #301: the layout fence's `<manifest-dir>` is filled here too, so a spawned builder is
         // told the real directory — the same fill `--dump-agents` applies.
-        config.system = Some(crate::plugin_ident::fill_manifest_dir(
+        //
+        // #1088: a child's system text is its definition's prompt plus the trailer, and neither
+        // carries `# Operating discipline` — so before this the `dispatched = false` swap above was
+        // dead text for the very agents it was written for: the helper got no watcher paragraph at
+        // all. The paragraph is appended here, chosen by whether `Monitor` survived the tool set.
+        let prompt = format!(
+            "{}\n\n{}",
             jack_core::agents::subagent_system_prompt_resolved_for(
                 spec.subagent_type.as_deref(),
                 &self.plugin_agents,
@@ -1635,7 +1649,9 @@ impl ChildAgentFactory for ChildFactory {
                 self.local_build_forbidden,
                 &facts.memory_files,
             ),
-        ));
+            jack_core::prompt::watcher_guidance(child_has_monitor),
+        );
+        config.system = Some(crate::plugin_ident::fill_manifest_dir(prompt));
         let agent = Agent::new(Box::new(SharedProvider(self.provider.clone())), config)
             .with_tools(definitions, runner)
             // #445: the same transport the lead uses. The gate switch and its options ride in
@@ -2900,6 +2916,77 @@ mod tests {
             !system.contains(jack_core::agents::SUBAGENT_CONSTRAINTS_HEADING),
             "{system}"
         );
+    }
+
+    /// #1088 — the helper's watcher paragraph names only the tools that helper HOLDS.
+    ///
+    /// RED before the fix, twice over: a child's system text carried no watcher paragraph at all
+    /// (its definition's prompt plus the trailer have no `# Operating discipline` section), and the
+    /// one written for helpers names `Monitor`, which every read-only type removes in its
+    /// allowlist. So `Explore` — what auto-dispatch spawns most — was told to arm a tool it cannot
+    /// call, and had no bounded-wait text to fall back on.
+    ///
+    /// Checked on the RENDERED prompt per type, because the wiring is what broke: the paragraph and
+    /// the tool set are built in two different places, and the tool set is the answer.
+    #[test]
+    fn the_watcher_paragraph_names_only_tools_the_child_has() {
+        // The factory registers `Monitor` only when it has a sink, so a sink is what makes the
+        // control arm meaningful at all.
+        let home = std::env::temp_dir().join(format!("jack-1088-{}", std::process::id()));
+        std::fs::create_dir_all(&home).expect("config home");
+        let sink: Arc<dyn jack_tools::MonitorSink> =
+            Arc::new(crate::monitor_relay::MonitorRelay::new_counting(
+                &home,
+                "1088-lead",
+                jack_core::NotificationChannel::new(),
+                None,
+                crate::monitor_relay::PendingMonitors::new(),
+            ));
+        let render = |agent_type: &str| {
+            let spec = SubagentSpec::from_input(&serde_json::json!({
+                "description": "long job",
+                "prompt": "run it and report",
+                "subagent_type": agent_type,
+            }))
+            .expect("spec");
+            let mut factory = factory(facts());
+            factory.monitor_sink = Some(Arc::clone(&sink));
+            let child = factory.build(&spec);
+            child.config().system.clone().expect("prompt")
+        };
+
+        // A read-only type: no `Monitor` in its allowlist, so the paragraph must not name one.
+        let explore = render("Explore");
+        assert!(
+            explore.contains("Keep the wait bounded"),
+            "the helper must be told to keep the wait bounded at all:\n{explore}"
+        );
+        assert!(
+            !explore.contains("`Monitor`"),
+            "Explore has no `Monitor`, so the paragraph must not name it:\n{explore}"
+        );
+        assert!(
+            explore.contains("bounded FOREGROUND wait"),
+            "the route it does have must be the one named:\n{explore}"
+        );
+        // The fixture proves nothing if the type's own allowlist does not exclude `Monitor`.
+        let allow = jack_core::tool_allowlist_resolved(Some("Explore"), &[]);
+        assert!(
+            !allows(&allow, "Monitor"),
+            "the test proves nothing if Explore keeps Monitor: {allow:?}"
+        );
+
+        // A type that keeps `Monitor` gets the paragraph that names it.
+        let general = render("general-purpose");
+        assert!(
+            general.contains("`Monitor`"),
+            "general-purpose keeps Monitor, so it may be named:\n{general}"
+        );
+        assert!(
+            general.contains("bounded FOREGROUND wait"),
+            "the bounded wait must still be named:\n{general}"
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// #743: a two-tree fixture under the checkout, named `.tmp-*` so the repo's ignore rule keeps

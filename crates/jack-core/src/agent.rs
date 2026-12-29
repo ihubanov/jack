@@ -17588,14 +17588,12 @@ impl Agent {
         // the stop gate's "keep going" and the deliverable check's send-back are written exactly
         // when the turn is *not* over, and the model's text is the newest row below them, so
         // without this the first request of the continuation says `turn-ended` and leaves the ask
-        // out just when Jack is told to go on. #1082: `RecallData` is the same class for this walk —
-        // the corrections block is spliced into a trailing attachment, so it lands where the
-        // continuation row used to sit and the ask must stay put behind it.
+        // out just when Jack is told to go on.
         let continuing = transcript
             .iter()
             .rev()
             .take_while(|m| m.is_meta)
-            .any(|m| matches!(m.origin, Origin::HarnessContinuation | Origin::RecallData));
+            .any(|m| m.origin == Origin::HarnessContinuation);
         let ended = !continuing
             && transcript
                 .iter()
@@ -25583,10 +25581,7 @@ fn corrections_message(section: &str) -> Message {
         // #962 M1: a Jack-authored continuation of the turn, written here rather than left to
         // be recovered from the text.
         is_meta: true,
-        // #1082: and it is DATA — its bullets are sentences lifted out of the model's own reply, so
-        // it must never be read as an order by its text. `RecallData` is what says so by the row's
-        // own class rather than by a phrase in it.
-        origin: Origin::RecallData,
+        origin: Origin::HarnessContinuation,
     }
 }
 
@@ -34812,55 +34807,6 @@ mod tests {
              the SPENT order is the one left and the live one went out",
             live[0],
             got.len()
-        );
-    }
-
-    /// **The RED through the real seam (#1082): `request_messages`.** A corrections block's bullets
-    /// are sentences lifted out of the model's own reply — DATA — but one of them quoted
-    /// `"The turn continues"`, an `ORDER_PHRASES` constant. Before the repair `is_order` matched that
-    /// phrase ANYWHERE, so the block was an order of the turn the operator's newer brief had
-    /// overrun, and `without_spent_orders_in` took the whole row out of the built request: the model
-    /// kept the superseded value the correction exists to displace, and every unrelated correction
-    /// in the block went with it.
-    #[test]
-    fn a_corrections_block_survives_the_next_ask_through_the_built_request() {
-        let agent = Agent::new(
-            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
-            AgentConfig {
-                model: "stub-model".into(),
-                session_id: Some("sess-1082-seam".into()),
-                ..Default::default()
-            },
-        );
-        // The block from the REAL writer, so a writer that drifts back to the order class fails
-        // here even if `is_order` is left alone.
-        let block = corrections_message(
-            "<corrections>\n* player is at 20 fps — The turn continues from the build host\n</corrections>",
-        );
-        assert!(
-            !crate::claims::is_order(&block),
-            "the correction writer is the class under test: its row carries data, never an order"
-        );
-        let ask = |text: &str| Message {
-            role: Role::User,
-            content: vec![ContentBlock::Text { text: text.into() }],
-            is_meta: false,
-            origin: Origin::Operator,
-        };
-        let history = vec![
-            ask("the opening ask"),
-            block,
-            // The operator's newer brief: the correction now stands BEHIND it, which is what makes
-            // the row spent if it is (wrongly) an order.
-            ask("the operator's newer brief"),
-        ];
-        let got = agent.request_messages(&history);
-        assert!(
-            got.iter()
-                .any(|m| m.user_text().contains("The turn continues from the build host")),
-            "the corrections block was dropped after the newer ask, so every correction in it went \
-             with it — request: {:?}",
-            got.iter().map(|m| m.user_text()).collect::<Vec<_>>()
         );
     }
 

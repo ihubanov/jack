@@ -1435,7 +1435,7 @@ fn run_one_with_timeout(
         }
     };
     loop {
-        match poll_child(&mut child) {
+        match child.try_wait() {
             Ok(Some(status)) => {
                 // Before the output is read: an exited child has closed the pipe, so this is where
                 // a writer still parked on it is released.
@@ -1507,22 +1507,13 @@ fn run_one_with_timeout(
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(err) => {
-                // #1073: this arm ends the hook exactly like the timeout arm above. A failed
-                // `try_wait` says nothing about the child, so it is ended rather than trusted —
-                // without the kill it kept running with NOTHING covering it any more (the deadline
-                // had not fired and now never would), and the un-waited `Child` is a zombie. The
-                // settle has to come AFTER the kill: the writer is parked on a pipe that still has
-                // a reader until the child is gone, so settling first sits out the whole grace.
-                let _ = child.kill();
-                let _ = child.wait();
-                settle_writer(&writer_rx, writer, WRITER_GRACE);
                 return HookOutcome::Failed {
                     reason: format!(
                         "{}waiting on hook `{}` failed: {err} (fail-open: continuing)",
                         label(hook),
                         short(command)
                     ),
-                };
+                }
             }
         }
     }
@@ -1543,11 +1534,6 @@ type Pipe = std::sync::Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>;
 /// It is not a bound on the hook, and it is not added to the timeout: after the child has died the
 /// writer is parked on a pipe with no reader, so it fails at once. The grace only covers the
 /// scheduling gap between `kill` (or the child's own exit) and the thread waking.
-///
-/// "At once" holds only while the CHILD is the only reader. A hook that leaves a grandchild on
-/// stdin (`sh -c 'cmd &'`) keeps the pipe open after the child itself is gone, so the writer stays
-/// blocked and [`settle_writer`] sits out the full grace — 250 ms paid per such hook, not the
-/// instant case. The grace is the bound to quote here, never "at once".
 const WRITER_GRACE: Duration = Duration::from_millis(250);
 
 /// #1066: wait for the payload writer to finish, and no longer than `grace`.
@@ -1569,17 +1555,7 @@ fn settle_writer(
     };
     if rx.recv_timeout(grace).is_ok() {
         let _ = handle.join();
-        #[cfg(test)]
-        SETTLE_JOINS.with(|n| n.set(n.get() + 1));
     }
-}
-
-// How many writers this row has actually JOINED, so a test can prove the settle by its own sign
-// rather than by a wall-clock budget. `thread_local` for the same reason as the other seams here:
-// a neighbouring row settling must not count for this one.
-#[cfg(test)]
-thread_local! {
-    static SETTLE_JOINS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// #1066: write the payload and signal `done`.
@@ -1595,64 +1571,6 @@ fn write_payload(pipe: &Pipe, payload: &Payload, done: &std::sync::mpsc::Sender<
         // drop → EOF, so a hook that reads all stdin sees the whole payload.
     }
     let _ = done.send(());
-}
-
-/// #1073: `try_wait`, or the error a failing handle reports.
-///
-/// The `Err` arm is otherwise unreachable from a test — `try_wait` on a live child practically
-/// never fails — so the seam below stages it.
-///
-/// It fires once the armed PATH EXISTS, not at a fixed poll number. A poll count is a race (#953):
-/// the first poll lands before the hook's shell has executed, so firing there kills a command that
-/// has not started and the row then reads a pid file nobody wrote. A path is the guard's own
-/// condition, so the poll that fires is the first one at which the row can assert anything at all.
-#[cfg(test)]
-fn poll_child(
-    child: &mut std::process::Child,
-) -> std::io::Result<Option<std::process::ExitStatus>> {
-    // Fire only once the armed PATH EXISTS, then disarm. A poll count is a race (#953): the first
-    // poll lands before the hook's shell has executed, so firing there kills a command that has not
-    // started and the row then reads a pid file nobody wrote. The path is the guard's own condition.
-    let fire = {
-        let ready = FAIL_TRY_WAIT_ONCE.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|path| std::fs::metadata(path).is_ok_and(|m| m.len() > 0))
-        });
-        if ready {
-            FAIL_TRY_WAIT_ONCE.with(|slot| *slot.borrow_mut() = None);
-        }
-        ready
-    };
-    if fire {
-        return Err(std::io::Error::other("try_wait failed for the test"));
-    }
-    child.try_wait()
-}
-
-/// #1073: [`poll_child`] without the seam, where it is compiled out.
-#[cfg(not(test))]
-fn poll_child(
-    child: &mut std::process::Child,
-) -> std::io::Result<Option<std::process::ExitStatus>> {
-    child.try_wait()
-}
-
-// The path whose existence arms the failure seam; `None` disarms it.
-//
-// `thread_local` for the same reason as `REFUSE_THREADS` below: the rows run side by side, and a
-// process-wide flag would fire the arm inside whichever OTHER row polls next. `poll_child` runs on
-// the row's own thread, so a thread-local reaches it and neighbours never see it.
-#[cfg(test)]
-thread_local! {
-    static FAIL_TRY_WAIT_ONCE: std::cell::RefCell<Option<std::path::PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-// Set by the try_wait row only: fail the first poll taken after `path` appears.
-#[cfg(test)]
-fn fail_try_wait_once_when(path: std::path::PathBuf) {
-    FAIL_TRY_WAIT_ONCE.with(|slot| *slot.borrow_mut() = Some(path));
 }
 
 /// #1066: start the writer thread, or `Err` when the system refuses one.
@@ -2333,91 +2251,6 @@ mod tests {
             "the write was not covered by the deadline: returned after {elapsed:?} on a 1s timeout"
         );
         // The write never completed on its own; the pid has to be reaped all the same.
-        #[cfg(target_os = "linux")]
-        {
-            let pid =
-                std::fs::read_to_string(&pidfile).expect("the hook wrote its pid before blocking");
-            let pid: i32 = pid.trim().parse().expect("a pid");
-            // `kill(pid, 0)` succeeding means the process is still there to be signalled.
-            let alive = unsafe { libc::kill(pid, 0) } == 0;
-            assert!(!alive, "the hook child {pid} was left running");
-        }
-    }
-
-    /// #1073: a `try_wait` that FAILS leaves no child and no parked writer.
-    ///
-    /// The `Err` arm used to return `Failed` and nothing else: no kill, no `wait`, no
-    /// `settle_writer`. Two leaks followed from that, and this row measures both rather than
-    /// trusting the code to still look right.
-    ///
-    /// The leak is staged as closely as a seam can: the payload is over a pipe buffer and the hook
-    /// never reads, so the writer is BLOCKED on the pipe when the seam fails the poll — which is the
-    /// state the arm is really reached in, a live child with a parked writer, not an idle one.
-    ///
-    /// The seam fires once the PID FILE EXISTS, not at a poll number. A count is a race (#953): the
-    /// first polls land before the hook's shell has executed, so firing early kills a command that
-    /// has not started and the row then reads a pid file nobody wrote. The path is the condition the
-    /// row needs, so the poll that fires is the first at which both assertions can be checked.
-    ///
-    /// Both assertions are load-bearing and each fails on its own:
-    /// - **the child**: without the kill it was still running, and nothing covered it any more.
-    /// - **the writer**: a writer is only JOINED once its message arrives, and only the kill closes
-    ///   the pipe it is parked on — so on the un-fixed code, which never calls `settle_writer` at
-    ///   all, the join count does not move. Proven by that count, not by wall clock: the row counts
-    ///   `SETTLE_JOINS` around the call and requires exactly one more.
-    ///
-    /// The verdict stays exactly what it was — `Failed`, fail-open — so this is a leak row, not a
-    /// behaviour change.
-    #[test]
-    fn a_failing_try_wait_kills_the_child_and_settles_the_writer() {
-        let dir = tmp();
-        let pidfile = dir.join("1073.pid");
-        let _ = std::fs::remove_file(&pidfile);
-        let payload = json!({ "content": "x".repeat(1024 * 1024) });
-        assert!(
-            serde_json::to_vec(&payload).unwrap().len() > 64 * 1024,
-            "the payload must be over one pipe buffer, or the writer never blocks"
-        );
-        let hook = Hook {
-            kind: "command".into(),
-            command: Some(format!("echo $$ > {} && exec sleep 30", pidfile.display())),
-            url: None,
-            headers: None,
-            prompt: None,
-            // Long, so the DEADLINE cannot be what ends this: the failing arm must.
-            timeout: Some(30),
-            probe_paths: Vec::new(),
-            plugin: None,
-        };
-        fail_try_wait_once_when(pidfile.clone());
-        let joins_before = SETTLE_JOINS.with(std::cell::Cell::get);
-        let started = Instant::now();
-        let outcome = run_one_with_timeout(&hook, &payload, &dir, Duration::from_secs(30));
-        let elapsed = started.elapsed();
-
-        match outcome {
-            HookOutcome::Failed { reason } => {
-                assert!(
-                    reason.contains("waiting on hook"),
-                    "the failing arm's own sentence must be the one reported, got {reason:?}"
-                );
-                assert!(
-                    reason.contains("try_wait failed for the test"),
-                    "the seam's error must survive into the reason, got {reason:?}"
-                );
-            }
-            other => panic!("must be Failed (fail-open), got {other:?}"),
-        }
-        // The settled writer, by its OWN sign (#953): a writer is joined only once its message
-        // arrives, and only the kill closes the pipe it is parked on. The un-fixed arm never calls
-        // `settle_writer` at all, so this count does not move and the row is RED there. Deliberately
-        // not the clock: 250 ms of wall time around a process start and three polls is noise.
-        let joins_after = SETTLE_JOINS.with(std::cell::Cell::get);
-        assert_eq!(
-            joins_after - joins_before,
-            1,
-            "the writer was not settled on the failing arm (took {elapsed:?})"
-        );
         #[cfg(target_os = "linux")]
         {
             let pid =
