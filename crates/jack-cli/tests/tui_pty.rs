@@ -30971,6 +30971,11 @@ fn serve_seq_capturing_after(
 const HELD_FOOTER: &str = "Keep typing";
 /// The verbs a bare dialog paints.
 const BARE_FOOTER: &str = "Enter to select";
+/// The footer of the SUBMIT step — every question answered, one `Enter` left to send the review.
+///
+/// The step is the state an answering `Enter` moves to, so a row that sends Enter twice waits for it
+/// instead of sleeping: under load the review is not painted yet when the second key arrives.
+const REVIEW_FOOTER: &str = "Enter to submit";
 
 /// The one-question geometry every row below uses: two options, so the highlight starts on the first
 /// and a bare `Enter` has a determinate answer to give.
@@ -31045,13 +31050,27 @@ fn gate946_a_dialog_opening_over_a_typed_line_leaves_the_line_in_the_composer() 
 
     // `Enter` sends the line as a MESSAGE; it must not choose an option.
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(250));
+    // The composer emptying is the send having been TAKEN, and it is what the Tab below needs: a Tab
+    // sent mid-send lands while the line is still there. A sleep stands in for this under load.
+    await_or_block!(
+        sess.wait_until(|s| !s.composer_block().contains("KEEPME")),
+        "the sending Enter left the line in the composer (#942):\n{}",
+        sess.grid_text()
+    );
 
     // Now enter the dialog on purpose (Tab), and answer it: Enter takes the highlighted option.
     sess.send(b"\t");
-    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(BARE_FOOTER)),
+        "the dialog never took the keyboard after Tab (#942):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(REVIEW_FOOTER)),
+        "the armed dialog did not answer onto its review step (#942):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("ASK946_DONE")),
@@ -31125,9 +31144,17 @@ fn gate947_a_dialog_opening_over_a_paste_holds_and_the_paste_is_sent() {
     );
 
     sess.send(b"\t");
-    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(BARE_FOOTER)),
+        "the dialog never took the keyboard after Tab (#942 a):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(REVIEW_FOOTER)),
+        "the armed dialog did not answer onto its review step (#942 a):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("ASK947_DONE")),
@@ -31237,7 +31264,11 @@ fn gate949_a_letter_typed_at_a_bare_dialog_opens_a_line_instead_of_answering() {
 
     // Enter sends the line; the dialog survives it, then Tab enters it and it answers as usual.
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(250));
+    await_or_block!(
+        sess.wait_until(|s| !s.composer_block().contains('w')),
+        "the sending Enter left the letter in the composer (#942 b):\n{}",
+        sess.grid_text()
+    );
     assert!(
         sess.grid_text()
             .contains("Which colour should the banner be?"),
@@ -31245,9 +31276,17 @@ fn gate949_a_letter_typed_at_a_bare_dialog_opens_a_line_instead_of_answering() {
         sess.grid_text()
     );
     sess.send(b"\t");
-    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(BARE_FOOTER)),
+        "the dialog never took the keyboard after Tab (#942 b):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(REVIEW_FOOTER)),
+        "the armed dialog did not answer onto its review step (#942 b):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("ASK949_DONE")),
@@ -31339,11 +31378,23 @@ fn gate957_a_digit_typed_at_a_bare_dialog_starts_the_line() {
 
     // And it sends whole; then the dialog is entered on purpose and answers.
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(250));
+    await_or_block!(
+        sess.wait_until(|s| !s.composer_block().contains("3 things to change")),
+        "the sending Enter left the line in the composer (#942 1):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\t");
-    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(BARE_FOOTER)),
+        "the dialog never took the keyboard after Tab (#942 1):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(REVIEW_FOOTER)),
+        "the armed dialog did not answer onto its review step (#942 1):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("ASK951_DONE")),
@@ -31504,7 +31555,14 @@ fn gate953_esc_while_held_drops_the_hold_and_keeps_the_turn() {
     // waiting. Dropping the hold handed it the keyboard, so this Enter ANSWERS (Red) and the next
     // one submits the review — the line stays in the composer through both.
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(300));
+    // The state the second Enter needs, not a sleep: the answer moves the dialog to its submit step,
+    // and under load the key would otherwise land on a dialog still painting the option list.
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(REVIEW_FOOTER)),
+        "the answer did not reach the review step, so the next Enter had nothing to submit \
+         (#942 3):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("ASK953_DONE")),
@@ -31518,9 +31576,22 @@ fn gate953_esc_while_held_drops_the_hold_and_keeps_the_turn() {
     );
 
     // Only now, with the turn over, does the line go — the same Enter a fresh composer would need.
-    std::thread::sleep(Duration::from_millis(200));
+    // The idle composer is the state, so this waits for the turn to come to rest instead of sleeping
+    // 200 ms and hoping: typed mid-turn the line would fold into the old request instead.
+    let idle = sess.wait_idle();
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(400));
+    let reached = sess.wait_until(|_| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .any(|r| String::from_utf8_lossy(r).contains("KEEP953"))
+    });
+    await_or_block!(
+        reached,
+        "the typed line never reached the model (#942 3) even after the turn came to rest; \
+         idle frame:\n{}",
+        idle
+    );
     let bodies: Vec<String> = seen
         .lock()
         .unwrap()
@@ -31566,9 +31637,14 @@ fn gate954_sending_the_line_keeps_the_hold_and_its_way_in() {
         sess.grid_text()
     );
 
-    // Send the line. The composer empties, but the hold must survive it.
+    // Send the line. The composer empties, but the hold must survive it. The EMPTYING is the state
+    // the send happened — a fixed 300 ms only guessed at it and read the frame mid-send under load.
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(300));
+    await_or_block!(
+        sess.wait_until(|s| !s.composer_block().contains("KEEP954")),
+        "the sending Enter left the line in the composer (#942 4):\n{}",
+        sess.grid_text()
+    );
     let sent = sess.grid_text();
     assert!(
         sent.contains("Which colour should the banner be?"),
@@ -31584,9 +31660,17 @@ fn gate954_sending_the_line_keeps_the_hold_and_its_way_in() {
     );
 
     sess.send(b"\t");
-    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(BARE_FOOTER)),
+        "the dialog never took the keyboard after Tab (#942 4):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
-    std::thread::sleep(Duration::from_millis(200));
+    await_or_block!(
+        sess.wait_until(|s| s.grid_text().contains(REVIEW_FOOTER)),
+        "the armed dialog did not answer onto its review step (#942 4):\n{}",
+        sess.grid_text()
+    );
     sess.send(b"\r");
     await_or_block!(
         sess.wait_until(|s| s.grid_text().contains("ASK954_DONE")),

@@ -6121,8 +6121,9 @@ mod tests {
     #[tokio::test]
     async fn the_cut_note_is_said_once_below_the_first_line() {
         for (command, first_line) in [
-            // A grandchild still printing at a shell that has already exited 0.
-            (format!("{} & echo started", printer()), "started\n"),
+            // A grandchild still printing at a shell that has already exited 0. The line comes FIRST:
+            // written beside the printer, a starved shell printed it behind the cut of the preview.
+            (format!("echo started; {} &", printer()), "started\n"),
             // A command that outlives its own named timeout.
             (printer(), "Bash: command timed out after 1000ms\n"),
         ] {

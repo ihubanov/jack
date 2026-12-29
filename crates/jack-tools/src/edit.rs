@@ -3344,28 +3344,45 @@ mod tests {
     }
 
     /// The scan must be linear and must always ADVANCE. The endless loop that froze a real session
-    /// was a branch that returned without raising `i`; these rows pin the awkward shapes and a time
-    /// limit, so a spin or a re-walk shows up here instead of at an operator's Edit.
-    fn timed(name: &str, new_text: &str, start: Inner, path: &std::path::Path) {
-        let began = std::time::Instant::now();
-        let _ = entity_in_code(new_text, path, start);
-        // A `start_state` walk as well, which is what `Edit` runs before the scan.
-        if let Some(at) = new_text.find('\n') {
-            let _ = state_at(new_text, at, path);
+    /// was a branch that returned without raising `i`; these rows pin the awkward shapes, so a spin
+    /// or a re-walk shows up here instead of at an operator's Edit.
+    ///
+    /// The limit is a RATIO between two input sizes, not a wall clock. A fixed 200 ms against a
+    /// fixed number reds on a runner that changed nothing — it was measured at 201 to 210 ms on
+    /// untouched `main` — because it times the HOST, not the walk. Twice the input must not take
+    /// more than three times the time: linear is 2x, the extra half is a shared runner's noise, and a
+    /// quadratic re-walk lands near 4x and still fails. Best of five for each size, so one
+    /// descheduled run cannot decide it.
+    fn timed<F: Fn(usize) -> String>(name: &str, make: F, start: Inner, path: &std::path::Path) {
+        const SMALL: usize = 400_000;
+        let once = |n: usize| {
+            let text = make(n);
+            let began = std::time::Instant::now();
+            let _ = entity_in_code(&text, path, start);
+            // A `start_state` walk as well, which is what `Edit` runs before the scan.
+            if let Some(at) = text.find('\n') {
+                let _ = state_at(&text, at, path);
+            }
+            began.elapsed()
+        };
+        let mut small = std::time::Duration::MAX;
+        let mut doubled = std::time::Duration::MAX;
+        for _ in 0..5 {
+            small = small.min(once(SMALL));
+            doubled = doubled.min(once(SMALL * 2));
         }
-        let took = began.elapsed();
         assert!(
-            took < std::time::Duration::from_millis(200),
-            "{name}: {took:?} is over the 200 ms limit"
+            doubled <= small * 3,
+            "{name}: twice the input took {doubled:?} against {small:?}, over three times the time — \
+             the walk is not linear"
         );
     }
 
     #[test]
     fn the_scan_stays_linear_on_a_megabyte_of_quotes() {
-        let text = "\"".repeat(1024 * 1024);
         timed(
             "all quotes",
-            &text,
+            |n| "\"".repeat(n),
             Inner::Code,
             std::path::Path::new("big.rs"),
         );
@@ -3374,10 +3391,9 @@ mod tests {
     #[test]
     fn the_scan_stays_linear_on_a_megabyte_of_multibyte_text() {
         // 3-byte characters, so every index is a byte and some land mid-character.
-        let text = "ä".repeat(350_000);
         timed(
             "multibyte",
-            &text,
+            |n| "ä".repeat(n),
             Inner::Code,
             std::path::Path::new("big.rs"),
         );
@@ -3385,16 +3401,15 @@ mod tests {
 
     #[test]
     fn a_text_ending_in_a_backslash_ends_the_walk() {
-        let text = format!("{}\\", "\"x".repeat(500_000));
         timed(
             "trailing backslash",
-            &text,
+            |n| format!("{}\\", "\"x".repeat(n)),
             Inner::Double,
             std::path::Path::new("big.rs"),
         );
         timed(
             "trailing backslash, code",
-            &text,
+            |n| format!("{}\\", "\"x".repeat(n)),
             Inner::Code,
             std::path::Path::new("big.rs"),
         );
@@ -3402,10 +3417,9 @@ mod tests {
 
     #[test]
     fn a_raw_run_left_open_to_the_end_ends_the_walk() {
-        let text = format!("r#\"{}", "x".repeat(500_000));
         timed(
             "open raw string",
-            &text,
+            |n| format!("r#\"{}", "x".repeat(n)),
             Inner::Code,
             std::path::Path::new("big.rs"),
         );
