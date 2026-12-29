@@ -752,6 +752,96 @@ pub const STOPPED_JUST_NOW: &str = "The operator stopped everything with ctrl+k.
      writes again. Report what you have: what is done, and what is left open — in one or two \
      sentences, from what you already know. Work you begin now will not finish, so do not re-plan.";
 
+/// #1044: the stop sentence, carrying the FACTS of the press instead of trusting the lead's memory.
+///
+/// The pool works rows, not calls of the lead: a claimed row's command runs with no tool call the
+/// lead ever made, and the key cancels exactly the result that would have told it. So the sentence
+/// above asked for a report "from what you already know" about work the lead never saw, and it
+/// answered — twice, word for word, and confidently — `nothing ran`, while two commands had been
+/// running for ten seconds. The facts are read from the state at the press (see `StopFacts`) and
+/// stated here: an ended run's result is cancelled, so silence about it reads as success.
+///
+/// `None` is a press that recorded no facts (an older path, or a stop this process did not take); the
+/// bare sentence then stands, which is still true.
+///
+/// "Nothing was running" is said ONLY on `found_nothing`, never on an empty list: what the key ends
+/// includes the lead's own foreground command and the monitors, which fill no registry row, so an
+/// empty `ended` alone is not evidence that nothing ran — a key over the lead's own `Bash` call
+/// emptied it and still said `no helper and no command began`. What never started is a separate
+/// matter from what the key found, and is listed as such.
+fn stopped_sentence(facts: Option<&jack_graph::workers::StopFacts>) -> String {
+    let Some(facts) = facts else {
+        return STOPPED_JUST_NOW.to_string();
+    };
+    let mut out = String::from(
+        "The operator stopped everything with ctrl+k. No subtask and no background command is \
+         running now, and none may start before the operator writes again.",
+    );
+    if facts.found_nothing {
+        out.push_str(
+            "\nNothing was running when the key landed: no helper, no background command and no \
+             monitor was live, so nothing was cut short.",
+        );
+    }
+    if !facts.ended.is_empty() {
+        out.push_str(
+            "\nThese were ENDED by the key. Each has had its result cancelled, so you will never \
+             hear from it — do not wait for one and do not call these still running:",
+        );
+        out.push_str(&listed(facts.ended.iter().map(|run| {
+            let mut item = format!("{ENDED_SHOWN_QUOTE}{}", run.title);
+            if let Some(command) = &run.command {
+                item.push_str(" — command ");
+                item.push_str(command);
+            }
+            item.push_str(ENDED_SHOWN_QUOTE);
+            item.push_str(&format!(" — ran {}s — ENDED, no result", run.secs));
+            // #1044 point 1: a run already ending when the key landed was still RUNNING, so it is
+            // named here rather than dropped for not having taken a cancel.
+            if run.ending {
+                item.push_str(" (it was already finishing)");
+            }
+            item
+        })));
+    }
+    if !facts.not_started.is_empty() {
+        out.push_str("\nThese rows were open and NEVER STARTED — no command of theirs ran:");
+        out.push_str(&listed(facts.not_started.iter().cloned()));
+    }
+    out.push_str(
+        "\nReport what is done and what is left open — in one or two sentences, from these facts \
+         rather than from memory. Work you begin now will not finish, so do not re-plan.",
+    );
+    out
+}
+
+/// Rows named one by one before the rest are only counted, so twelve stopped helpers cannot fill the
+/// request. Applies per list.
+const ENDED_SHOWN: usize = 8;
+
+/// The opening quote of a named row, so the item's shape is written once.
+const ENDED_SHOWN_QUOTE: &str = "\"";
+
+/// Render one list of already-one-line items, bounded at [`ENDED_SHOWN`], with the remainder counted.
+fn listed(items: impl Iterator<Item = String>) -> String {
+    let mut out = String::new();
+    let mut shown = 0usize;
+    let mut omitted = 0usize;
+    for item in items {
+        if shown >= ENDED_SHOWN {
+            omitted += 1;
+            continue;
+        }
+        out.push_str("\n  - ");
+        out.push_str(&item);
+        shown += 1;
+    }
+    if omitted > 0 {
+        out.push_str(&format!("\n  … and {omitted} more."));
+    }
+    out
+}
+
 impl Default for ReportFold {
     fn default() -> Self {
         // #318: a SIZE guard, not a summary. The lead must READ what its child found — a research
@@ -16031,12 +16121,11 @@ impl Agent {
             .iter()
             .filter(|entry| entry.status.is_live() && entry.is_monitor())
             .count();
-        // A shell group is not a registry entry at all (its report is keyed by job id), and
-        // `killable_ids` is the table of held waits that HAVE one — the same list the key walks.
-        #[cfg(unix)]
-        let shells = jack_tools::active_waits::killable_ids().len();
-        #[cfg(not(unix))]
-        let shells = 0usize;
+        // A shell group is not a registry entry at all (its report is keyed by job id). #1044 point
+        // 3: EVERY held wait counts, not only the killable ones — a watch is armed at its registry
+        // push and forks a moment later, so a key landing in that window found it uncounted and said
+        // "nothing is running" over a command that was just starting.
+        let shells = jack_tools::active_waits::live_ids().len();
         tasks + monitors + shells
     }
 
@@ -18175,7 +18264,7 @@ impl Agent {
             out.push(Message {
                 role: Role::User,
                 content: vec![ContentBlock::Text {
-                    text: STOPPED_JUST_NOW.to_string(),
+                    text: stopped_sentence(self.hold().stop_facts().as_ref()),
                 }],
                 is_meta: true,
                 origin: Origin::HarnessContinuation,
@@ -30709,6 +30798,328 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir1);
+    }
+
+    /// #1044 row 1: the sentence after the key NAMES what the key ended.
+    ///
+    /// The pool works rows, not calls of the lead: a claimed row's command runs with no tool call
+    /// the lead ever made, and the key cancels exactly the result that would have told it. The lead
+    /// therefore answered `nothing ran` twice, word for word, about two commands that had been
+    /// running for ten seconds. The facts come from the registry at the press, and every part of the
+    /// run is named: title, command, age, and that it was ENDED with no result.
+    #[test]
+    fn the_stop_sentence_names_each_ended_run_with_its_command_and_age() {
+        let facts = jack_graph::workers::StopFacts {
+            found_nothing: false,
+            ended: vec![
+                jack_graph::workers::EndedRun {
+                    title: "watch the build".to_string(),
+                    command: Some("sleep 601".to_string()),
+                    secs: 10,
+                    ending: false,
+                },
+                jack_graph::workers::EndedRun {
+                    title: "check the peers".to_string(),
+                    command: Some("cargo test -p jack-perm".to_string()),
+                    secs: 3,
+                    ending: false,
+                },
+            ],
+            not_started: Vec::new(),
+        };
+        let sentence = stopped_sentence(Some(&facts));
+
+        assert!(
+            sentence.contains("watch the build") && sentence.contains("check the peers"),
+            "both runs are named: {sentence}"
+        );
+        assert!(
+            sentence.contains("sleep 601") && sentence.contains("cargo test -p jack-perm"),
+            "each command is named, so the lead can tell what was cut off: {sentence}"
+        );
+        assert_eq!(
+            sentence.matches("ENDED, no result").count(),
+            2,
+            "each run is marked ENDED and told it has no result: {sentence}"
+        );
+        assert!(
+            sentence.contains("ran 10s") && sentence.contains("ran 3s"),
+            "the age of each run is given: {sentence}"
+        );
+        assert!(
+            !sentence.contains("Nothing was running"),
+            "the press that ended two commands must not say nothing ran: {sentence}"
+        );
+    }
+
+    /// #1044 point 2: an open row that NEVER STARTED is named as such.
+    ///
+    /// A row with no worker on it never began, so its result is not cancelled — it is still waiting.
+    /// This is now filled from the graph journal (`not_started`), NOT from a refused cancel: a
+    /// refused cancel is a run that was live a moment ago and is named as ended, marked `ending`.
+    #[test]
+    fn a_row_that_never_started_is_named_as_never_started_not_ended() {
+        let facts = jack_graph::workers::StopFacts {
+            found_nothing: false,
+            ended: Vec::new(),
+            not_started: vec!["write the docs".to_string()],
+        };
+        let sentence = stopped_sentence(Some(&facts));
+
+        assert!(
+            sentence.contains("write the docs"),
+            "the row is named: {sentence}"
+        );
+        assert!(
+            sentence.contains("NEVER STARTED"),
+            "and named as never started: {sentence}"
+        );
+        assert!(
+            !sentence.contains("ENDED, no result"),
+            "with no ended list, nothing is claimed as cut off: {sentence}"
+        );
+    }
+
+    /// #1044 row: twelve ended runs are bounded — eight named, the rest counted.
+    ///
+    /// The sentence rides a request, so an unbounded list of helpers would crowd out the work.
+    #[test]
+    fn the_stop_sentence_names_at_most_eight_ended_runs_and_counts_the_rest() {
+        let facts = jack_graph::workers::StopFacts {
+            found_nothing: false,
+            ended: (0..12)
+                .map(|index| jack_graph::workers::EndedRun {
+                    title: format!("run {index}"),
+                    command: None,
+                    secs: 1,
+                    ending: false,
+                })
+                .collect(),
+            not_started: Vec::new(),
+        };
+        let sentence = stopped_sentence(Some(&facts));
+
+        assert_eq!(
+            sentence.matches("\n  - ").count(),
+            ENDED_SHOWN,
+            "the list is capped at {ENDED_SHOWN} rows: {sentence}"
+        );
+        assert!(
+            sentence.contains("… and 4 more."),
+            "the rows the cap hid are counted, not dropped: {sentence}"
+        );
+    }
+
+    /// #1044 control: a press that found nothing running says exactly that.
+    ///
+    /// An EMPTY fact set and a `None` (no press taken here) are different sentences: the first is a
+    /// checked "nothing ran", the second the bare sentence of a path that recorded nothing.
+    #[test]
+    fn a_press_that_found_nothing_says_nothing_was_running_and_a_missing_press_does_not() {
+        // The CHECKED empty press: `found_nothing` is the flag, so a bare `default()` would only be
+        // an empty list — and an empty list is not the same claim as a press that looked and found
+        // nothing, which is the whole distinction this row exists for.
+        let checked_empty = jack_graph::workers::StopFacts {
+            found_nothing: true,
+            ..Default::default()
+        };
+        let empty = stopped_sentence(Some(&checked_empty));
+        assert!(
+            empty.contains("Nothing was running"),
+            "the checked empty press says so out loud: {empty}"
+        );
+
+        let missing = stopped_sentence(None);
+        assert_eq!(
+            missing, STOPPED_JUST_NOW,
+            "a press with no record falls back to the bare sentence"
+        );
+    }
+
+    /// #1044 row: the facts ride the request after the key and are gone after the operator's next.
+    ///
+    /// `append_stop_line` writes the sentence only while the last delivered prompt is the one from
+    /// BEFORE the key; once a newer message is read the open-row line takes over. That is what
+    /// bounds the block's life to the press, so a later stop cannot stand on a stale list.
+    #[tokio::test]
+    async fn the_stop_sentence_rides_the_keyed_request_and_is_gone_after_the_next_message() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("factslife");
+        let queue = PromptQueue::new();
+        let agent = pool_agent(journal.clone(), &claims_dir).with_queued_prompts(queue.clone());
+        jack_graph::workers::stop_pool(queued_seq_now());
+        jack_graph::workers::set_stop_facts(jack_graph::workers::StopFacts {
+            found_nothing: false,
+            ended: vec![jack_graph::workers::EndedRun {
+                title: "watch the build".to_string(),
+                command: Some("sleep 601".to_string()),
+                secs: 10,
+                ending: false,
+            }],
+            not_started: Vec::new(),
+        });
+
+        // The keyed request: nothing newer has been read, so the facts go out.
+        let mut keyed = Vec::new();
+        agent.append_stop_line(&mut keyed, jack_graph::workers::StopVerdict::NewWork);
+        let text = |messages: &Vec<Message>| {
+            messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        assert!(
+            text(&keyed).contains("sleep 601"),
+            "the keyed request names the command the key ended: {}",
+            text(&keyed)
+        );
+
+        // The operator's next message, read: the facts are behind the reader now.
+        queue.enqueue(QueuedPrompt::operator("do something else instead"));
+        let mut delivered = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        agent.peek_queued_prompts(None, &mut delivered, &mut surfaced);
+        assert!(!delivered.is_empty(), "the operator message must be folded");
+
+        let mut after = Vec::new();
+        agent.append_stop_line(&mut after, jack_graph::workers::StopVerdict::NewWork);
+        assert!(
+            !text(&after).contains("sleep 601"),
+            "the block is gone after the operator has spoken: {}",
+            text(&after)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1058 through the REQUEST path: a second key in the SAME turn still reaches the lead.
+    ///
+    /// The order the operator described: key — the operator's message is folded into the turn that
+    /// key opened — the lead's plan act lifts the stop — the turn works on — key again, still with
+    /// no `begin_turn` in between. The lift cleared the facts and the count but left `turn_told`
+    /// set, so the second key's sentence was claimed and thrown away: the lead heard nothing of the
+    /// second press and went on over work it had just ended. The request must carry the SECOND
+    /// press's facts.
+    #[tokio::test]
+    async fn a_second_key_after_a_lift_in_the_same_turn_is_told_with_its_own_facts() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("secondpress");
+        let queue = PromptQueue::new();
+        let agent = pool_agent(journal.clone(), &claims_dir).with_queued_prompts(queue.clone());
+        let text = |messages: &Vec<Message>| {
+            messages
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+
+        // The first key, over a long watch.
+        jack_graph::workers::stop_pool(queued_seq_now());
+        jack_graph::workers::set_stop_facts(jack_graph::workers::StopFacts {
+            found_nothing: false,
+            ended: vec![jack_graph::workers::EndedRun {
+                title: "watch the build".to_string(),
+                command: Some("sleep 601".to_string()),
+                secs: 10,
+                ending: false,
+            }],
+            not_started: Vec::new(),
+        });
+        let mut first = Vec::new();
+        agent.append_stop_line(&mut first, jack_graph::workers::StopVerdict::NewWork);
+        assert!(
+            text(&first).contains("sleep 601"),
+            "the first keyed request names what it ended: {}",
+            text(&first)
+        );
+
+        // The operator writes, and a request carries the message: the lead has READ it.
+        queue.enqueue(QueuedPrompt::operator("do something else instead"));
+        let mut delivered = Vec::new();
+        let mut surfaced = std::collections::HashSet::new();
+        agent.peek_queued_prompts(None, &mut delivered, &mut surfaced);
+        assert!(!delivered.is_empty(), "the operator message must be folded");
+
+        // The lead's plan act lifts the stop — the same turn, so no `begin_turn` anywhere here.
+        jack_graph::workers::resume_pool();
+
+        // The second key, over a different run.
+        jack_graph::workers::stop_pool(queued_seq_now());
+        jack_graph::workers::set_stop_facts(jack_graph::workers::StopFacts {
+            found_nothing: false,
+            ended: vec![jack_graph::workers::EndedRun {
+                title: "run the suite".to_string(),
+                command: Some("cargo test --long".to_string()),
+                secs: 3,
+                ending: false,
+            }],
+            not_started: Vec::new(),
+        });
+        let mut second = Vec::new();
+        agent.append_stop_line(&mut second, jack_graph::workers::StopVerdict::NewWork);
+        assert!(
+            text(&second).contains("cargo test --long"),
+            "the second key must be told with its OWN facts; got: {}",
+            text(&second)
+        );
+        assert!(
+            !text(&second).contains("sleep 601"),
+            "and not with the lifted press's facts: {}",
+            text(&second)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1044 point 3: a wait ARMED but not yet attached to a process group is live and counts.
+    ///
+    /// A watch is armed at its registry push and only forks its command a moment later, so there is
+    /// a window in which it has no group. `killable_ids` — the list the key walks — filters on
+    /// having one, so a key landing in that window said "nothing is running" over a command that was
+    /// just starting. The count must include it; row: one armed, unattached wait, the line names one
+    /// thing still running.
+    #[tokio::test]
+    async fn an_armed_wait_without_a_process_group_is_counted_as_running() {
+        let _cell = pool_hold_cell();
+        let (dir, journal, claims_dir) = pool_fixture("armednogroup");
+        // The fixture's own row is closed, so the armed wait is the ONLY live thing here.
+        close_row(&journal, "s0");
+        let (agent, _stub) = stop_check_agent(
+            "Done — `cargo test` passes.",
+            Vec::new(),
+            journal,
+            &claims_dir,
+        );
+        jack_graph::workers::stop_pool(queued_seq_now());
+        jack_tools::active_waits::armed(
+            "watch",
+            "nogroup-watch",
+            "the deploy log".to_string(),
+            None,
+        );
+
+        agent.hold().note_reply_was_text(true);
+        let line = agent.stopped_end_reason().expect("a stop ends the turn");
+        jack_tools::active_waits::settled("nogroup-watch");
+
+        assert!(
+            line.contains("still running"),
+            "an armed, unattached wait is one thing still running: {line}"
+        );
+        assert!(
+            !line.contains("nothing is running"),
+            "and the line must not say nothing runs over a command just starting: {line}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #942 review F-2: the titles are DATA — each on its own line, a JSON string, harmless.

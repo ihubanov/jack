@@ -726,6 +726,16 @@ impl MonitorRelay {
         self.live().into_iter().map(|entry| entry.id).collect()
     }
 
+    /// #1044 point 1: the live watches with their labels, for the stop sentence.
+    ///
+    /// `live_ids` is what the fold needs (an id and nothing else); the sentence needs the
+    /// description so a stopped watch can be NAMED rather than counted. Reaped on read, so a watch
+    /// whose group already died is not named.
+    #[must_use]
+    pub fn live_list(&self) -> Vec<LiveWatch> {
+        self.live()
+    }
+
     /// Stop every live watch (#471) and return how many were running.
     ///
     /// Ctrl-K reaches this: the key already stops every live child of the session, and a monitor is

@@ -2150,6 +2150,101 @@ fn foreground_groups() -> &'static Mutex<std::collections::BTreeSet<u32>> {
     FORE.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
 }
 
+/// #1044 point 1: what a FOREGROUND call is — its command and when it started — so the stop
+/// sentence can name the command the key ended.
+///
+/// The group table holds pids and nothing else, so a press could say only that `1 shell process
+/// group` died. The command is the whole point: "1 shell process group(s)" is exactly the figure
+/// the lead could already get wrong. Keyed by the same group id and written at the same two points
+/// as [`foreground_groups`], so the two tables cannot disagree about what is running.
+#[cfg(unix)]
+fn foreground_what() -> &'static Mutex<std::collections::BTreeMap<u32, (String, Instant)>> {
+    static WHAT: OnceLock<Mutex<std::collections::BTreeMap<u32, (String, Instant)>>> =
+        OnceLock::new();
+    WHAT.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// #1044 point 1: the FOREGROUND commands still running, oldest first, as `(group, command, secs)`.
+///
+/// Read before the press's kill. Empty on a platform without process groups.
+#[cfg(unix)]
+#[must_use]
+pub fn live_foreground() -> Vec<(u32, String, u64)> {
+    foreground_what()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(|(group, (command, started))| (*group, command.clone(), started.elapsed().as_secs()))
+        .collect()
+}
+
+/// #1044 point 1: stand in for a running FOREGROUND command, in both tables the real paths write.
+///
+/// A test cannot easily hold a `Bash` call open, and the press reads these two tables rather than
+/// the registry. Written together, on the same rule as the two writes in the call path, so a test
+/// can never set up a group without its command.
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn track_foreground(group: u32, command: &str) {
+    foreground_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(group);
+    foreground_what()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(group, (command.to_string(), Instant::now()));
+}
+
+/// #1044 point 1: drop a foreground command planted by [`track_foreground`].
+#[cfg(unix)]
+#[doc(hidden)]
+pub fn forget_foreground(group: u32) {
+    foreground_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&group);
+    foreground_what()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&group);
+}
+
+/// #1044 point 1: a platform without process groups has no foreground command to name here.
+#[cfg(not(unix))]
+#[must_use]
+pub fn live_foreground() -> Vec<(u32, String, u64)> {
+    Vec::new()
+}
+
+/// #1044 point 1: the process group of the PARENT of a live foreground shell, so the press can tell
+/// whose command it is.
+///
+/// A helper's own `Bash` call gets its own session ([`apply_own_session`]), so the two are never the
+/// same group id and the ownership cannot be read off the tables. The parent of the shell is the
+/// helper process itself, though, and its group IS the helper's — that is the only fact that puts
+/// the command under the helper rather than beside it. `None` when `/proc` cannot be read (or off
+/// Linux), which simply leaves the command as a row of its own.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn foreground_owner(group: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{group}/stat")).ok()?;
+    // The comm field may itself contain spaces and brackets, so the fields after it are counted
+    // from the LAST `)` — the parent pid is the first field after that.
+    let rest = stat.rsplit_once(')')?.1;
+    let ppid: u32 = rest.split_whitespace().next()?.parse().ok()?;
+    // SAFETY: `getpgid` is a plain lookup on a pid; a vanished pid answers -1, which is dropped.
+    let parent_group = unsafe { libc::getpgid(ppid as libc::pid_t) };
+    u32::try_from(parent_group).ok()
+}
+
+/// #1044 point 1: no `/proc` to walk, so a foreground command is never attributed to a helper.
+#[cfg(not(target_os = "linux"))]
+#[must_use]
+pub fn foreground_owner(_group: u32) -> Option<u32> {
+    None
+}
+
 /// #435: SIGKILL every FOREGROUND shell group, returning how many were signalled.
 ///
 /// This is the keyboard's stop, not the exit path's: it is scoped to commands a caller is
@@ -3148,6 +3243,14 @@ fn run(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .insert(group);
+    // #1044 point 1: and WHAT it is, so a key that ends it can name the command instead of
+    // reporting a bare `1 shell process group(s)`. Written under the same gate as the group, so the
+    // press can never see one without the other.
+    #[cfg(unix)]
+    foreground_what()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(group, (command.to_string(), Instant::now()));
     // Released only once BOTH tables carry the group: the exit path reads one and `Esc` the other.
     #[cfg(unix)]
     drop(spawning);
@@ -3775,6 +3878,13 @@ fn run(
     // handover too: the caller has stopped waiting, and `Esc` is scoped to what is being waited on.
     #[cfg(unix)]
     foreground_groups()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&group);
+    // #1044 point 1: and its command, on exactly the same rule — `foreground_what` is keyed by the
+    // `foreground_groups` id, so the two are emptied together or one would name a dead group.
+    #[cfg(unix)]
+    foreground_what()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&group);

@@ -924,8 +924,14 @@ pub use ask_user_question::{Answer, AskUserQuestion, Asker, Choice, Interviewer,
 pub use bash::kill_foreground_children;
 #[cfg(unix)]
 pub use bash::kill_live_children;
+// #1044 point 1: what a press ends and how it tells whose a command is.
+pub use bash::foreground_owner;
+#[cfg(not(unix))]
+pub use bash::live_foreground;
 pub use bash::stop_shell_group;
 pub use bash::Bash;
+#[cfg(unix)]
+pub use bash::{forget_foreground, live_foreground, track_foreground};
 pub use brief::{Brief, BRIEF_TOOL_NAME, STATUS_DONE, STATUS_UNABLE};
 pub use config_tool::ConfigTool;
 pub use deferred::{
