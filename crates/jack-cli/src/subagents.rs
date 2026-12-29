@@ -2520,6 +2520,16 @@ pub fn agent_tool_runner(
                         if !lines.is_empty() {
                             run = run.with_child_lines(lines);
                         }
+                        // #1069 (2): and the COMMANDS behind them. The reply reports
+                        // `<cmd> -> 462`, and on a helper's call the command half is nowhere on
+                        // the lead's `input` — so without this the end check sees a number with
+                        // nothing naming what produced it and refuses the lead's own sentence.
+                        let commands = jack_core::graph_workers::child_commands_from_outcome(
+                            output.outcome.as_ref(),
+                        );
+                        if !commands.is_empty() {
+                            run = run.with_child_commands(commands);
+                        }
                         run
                     }
                 }
@@ -8522,5 +8532,513 @@ mod tests {
             jack_core::tasks::TaskStatus::Failed,
             "a panicked adopted child must leave its registry entry Failed"
         );
+    }
+
+    // --- #1069 (2): the row's COMMANDS, through the whole real path ------------------------------
+    //
+    // A pool helper's `Bash` call never reached the end check: the step between the child and the
+    // journal (`agent_tool_runner`'s pool closure) took over `child_lines` from the outcome and not
+    // `child_commands`, so the node carried no command, `child_commands_of` read nothing, and axis F
+    // refused the lead's quote of a command its own helper really ran. These rows drive the REAL
+    // factory — real `ChildFactory`, real tool runtime, real pool closure, real journal — so the
+    // wiring is what is measured, never a list set by hand.
+
+    /// These rows move `JACK_GRAPH`/`JACK_GRAPH_MAX_WORKERS` (and one the promote budget) process-wide,
+    /// which is the same class of state `crate::plugin_cmd::tests::process_lock` already serialises
+    /// crate-wide (#1091) — a lock of their own here would race the rows that hold that one.
+    fn graph_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::plugin_cmd::tests::process_lock()
+    }
+
+    /// The keys these rows set, with their old values, so the process is left as it was found.
+    type SavedEnv = Vec<(&'static str, Option<std::ffi::OsString>)>;
+
+    fn set_graph_env() -> SavedEnv {
+        let keys = [
+            "JACK_GRAPH",
+            "JACK_GRAPH_MAX_WORKERS",
+            jack_core::promotion::PROMOTE_ENV,
+        ];
+        let saved: SavedEnv = keys
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect();
+        std::env::set_var("JACK_GRAPH", "1");
+        std::env::set_var("JACK_GRAPH_MAX_WORKERS", "2");
+        saved
+    }
+
+    fn restore_env(saved: SavedEnv) {
+        for (key, was) in saved {
+            match was {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    /// What one real-path run produced.
+    struct PathRun {
+        /// Everything every request carried, joined — what the lead was TOLD.
+        asked: String,
+        /// The lead's own ending.
+        outcome: jack_core::TurnOutcome,
+        /// The row's observation commands, read off the journal afterwards.
+        journal: jack_graph::Journal,
+        dir: PathBuf,
+    }
+
+    /// Arms a helper verbatim (the model's own text, no command), writes the row it works, runs the
+    /// whole turn on the real pool path, and hands back what the requests carried.
+    ///
+    /// `child` is the helper's script after its first round; `ending` is the lead's reply.
+    async fn run_the_real_path(child: Vec<Event>, ending: &str) -> PathRun {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-1069-cmd-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+
+        // The plan row says what to do and NOT which command — the command is the helper's own.
+        let journal = jack_graph::Journal::new(dir.join("plan.graph.jsonl"));
+        let node = |id: &str, kind: jack_graph::NodeKind, fields: serde_json::Value| {
+            jack_graph::GraphEvent::Node {
+                id: id.to_string(),
+                kind,
+                ts: 1,
+                fields,
+            }
+        };
+        journal
+            .append(&node(
+                "goal",
+                jack_graph::NodeKind::Goal,
+                json!({ "summary": "run the job" }),
+            ))
+            .expect("goal");
+        journal
+            .append(&node(
+                "s0",
+                jack_graph::NodeKind::Subtask,
+                json!({ "summary": "Run the job and report the number it prints", "write_set": [] }),
+            ))
+            .expect("subtask");
+        journal
+            .append(&jack_graph::GraphEvent::Edge {
+                from: "goal".to_string(),
+                to: "s0".to_string(),
+                kind: jack_graph::EdgeKind::Spawns,
+            })
+            .expect("edge");
+        journal
+            .append(&jack_graph::GraphEvent::State {
+                id: "s0".to_string(),
+                state: jack_graph::NodeState::Running,
+                ts: 2,
+            })
+            .expect("state");
+
+        // One provider for the lead AND the child — the real arrangement. Scripts pop in order: the
+        // lead's probe round, then the child's rounds, then the lead's ending (repeated, because a
+        // refusal buys another round and the count is not the assertion).
+        let mut stub = jack_core::testing::StubProvider::new(jack_provider::Quirks::VANILLA)
+            .with_script(vec![
+                Event::ToolCallDelta {
+                    id: "probe-1".into(),
+                    name: Some("Read".into()),
+                    arguments_json: "{}".into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::ToolUse,
+                },
+            ])
+            .with_script(child);
+        for _ in 0..20 {
+            stub = stub.with_script(vec![
+                Event::TextDelta {
+                    text: ending.into(),
+                },
+                Event::MessageStop {
+                    stop_reason: StopReason::EndTurn,
+                },
+            ]);
+        }
+        let stub_shared = jack_core::testing::SharedStub::new(stub);
+
+        let engine: Arc<dyn PermissionEngine> = Arc::new(RulesEngine::allow_all());
+        // The SAME `PermittedRunner` the shipped factory builds, so `Bash` really runs.
+        let inner: Box<dyn jack_core::ToolRunner> = Box::new(crate::turn::PermittedRunner::new(
+            jack_tools::ToolRuntime::new(
+                jack_tools::default_set(),
+                Arc::clone(&engine),
+                dir.clone(),
+                WorkspaceTrust::Trusted,
+            ),
+            dir.clone(),
+            Vec::new(),
+        ));
+        let (runner, pool_execute) = agent_tool_runner(
+            Arc::new(stub_shared.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                ..Default::default()
+            },
+            dir.clone(),
+            engine,
+            Vec::new(),
+            Vec::new(),
+            WorkspaceTrust::Trusted,
+            facts(),
+            crate::toolsel::DeniedTools::from_parts(BTreeSet::new(), BTreeSet::new()),
+            None,
+            jack_core::NotificationChannel::new(),
+            jack_core::PromptQueue::new(),
+            None,
+            Arc::new(jack_core::TaskRegistry::new()),
+            None,
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            None,
+            None,
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Mutex::new(jack_core::UsageTotals::default())),
+            Some(Arc::new(std::sync::Mutex::new(dir.clone()))),
+            inner,
+            Some(journal.clone()),
+        );
+
+        let agent = jack_core::Agent::new(
+            Box::new(stub_shared.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                verify: jack_core::verify::VerificationSettings {
+                    gate: true,
+                    done_check: true,
+                    ..jack_core::verify::VerificationSettings::default()
+                },
+                max_turns: None,
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![jack_provider::ToolDefinition {
+                name: "Read".into(),
+                description: String::new(),
+                input_schema: json!({ "type": "object" }),
+            }],
+            runner,
+        )
+        .with_graph_journal(Some(journal.clone()))
+        .with_graph_workers(pool_execute, dir.join("claims"))
+        .with_criteria_deriver(Some(
+            Arc::new(CommandDeriver) as Arc<dyn jack_core::verify::CriteriaDeriver>
+        ));
+
+        let run = agent
+            .run_with(
+                vec![Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::Text {
+                        text: "run the job".into(),
+                    }],
+                    is_meta: false,
+                    origin: jack_provider::Origin::Legacy,
+                }],
+                None,
+            )
+            .await
+            .expect("the turn completes");
+
+        let asked: String = stub_shared
+            .requests()
+            .iter()
+            .flat_map(|request| {
+                request
+                    .messages
+                    .iter()
+                    .map(|message| {
+                        message
+                            .content
+                            .iter()
+                            .map(|block| match block {
+                                ContentBlock::Text { text } => text.clone(),
+                                ContentBlock::ToolResult { content, .. } => content.to_string(),
+                                _ => String::new(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        PathRun {
+            asked,
+            outcome: run.outcome,
+            journal,
+            dir,
+        }
+    }
+
+    /// Derives the row's criterion from the spawn call the pool put in the lead's log, so the lead's
+    /// quote has something to answer.
+    ///
+    /// It cannot key on `child_commands`: with both filters on, a RED call and an `echo` carry no
+    /// command at all — which is exactly the evidence these rows are about. The child's own report
+    /// rides the call's `excerpt` in every case, including the still-running one, so that is the key.
+    struct CommandDeriver;
+
+    impl jack_core::verify::CriteriaDeriver for CommandDeriver {
+        fn derive(
+            &self,
+            _request: &str,
+            _task: &jack_core::verify::TaskStatement,
+            calls: &[jack_core::verify::ToolCall],
+        ) -> Option<Vec<jack_core::verify::DerivedCriterion>> {
+            // The LAST call carrying a result is the pool's spawn call: the probe `Read` is before
+            // it. Keyed on `excerpt` rather than on a marker, because with both filters on a red
+            // call and an `echo` carry no command, and a handed-over call carries no outcome —
+            // that emptiness is exactly what these rows are about. The note a hand-off returns is
+            // an excerpt too, so the criterion exists in every one of the three cases.
+            let call = calls.iter().rev().find(|call| !call.excerpt.is_empty())?;
+            Some(vec![jack_core::verify::DerivedCriterion::claiming(
+                "the job is run and its output reported",
+                jack_core::verify::Evidence::Observation {
+                    what: "462".to_string(),
+                    id: call.id,
+                    confidence: jack_core::verify::EvidenceConfidence::Observed,
+                    source: jack_core::verify::EvidenceSource::ModelAssertion,
+                    measured: None,
+                },
+            )])
+        }
+    }
+
+    /// The child's two rounds: run the command, then report the number it printed.
+    fn child_runs(command: &str, report: &str) -> Vec<Event> {
+        vec![
+            Event::TextDelta {
+                text: "running".into(),
+            },
+            Event::ToolCallDelta {
+                id: "c1".into(),
+                name: Some("Bash".into()),
+                arguments_json: json!({ "command": command }).to_string(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+        .into_iter()
+        .chain(std::iter::once(Event::TextDelta {
+            text: report.into(),
+        }))
+        .chain(std::iter::once(Event::MessageStop {
+            stop_reason: StopReason::EndTurn,
+        }))
+        .collect()
+    }
+
+    /// **#1069 (2), the deciding row (RED before the repair).**
+    ///
+    /// A pool helper runs the command and prints its answer; the lead's ending quotes the COMMAND
+    /// and its result. The plan row carries no command, so nothing in the plan text can stand in
+    /// for it. The observation node must carry the command, and the quote must not be refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pooled_rows_command_reaches_the_observation_and_backs_the_claim() {
+        let _serial = graph_lock();
+        let saved = set_graph_env();
+
+        let run = run_the_real_path(
+            child_runs("python3 -c 'print(6*7*11)'", "the job printed 462"),
+            "Job: `python3 -c 'print(6*7*11)'` -> `462` (exit 0).",
+        )
+        .await;
+
+        // The node, not the prose: the key has to be ON the observation the pool wrote.
+        let graph = run.journal.replay().expect("the journal replays");
+        let commands = jack_core::done_rows::child_commands_of(&graph, "s0");
+        assert!(
+            commands.iter().any(|own| own.contains("6*7*11")),
+            "the observation carries the command the helper ran: {commands:?}"
+        );
+
+        // What the lead was actually told on its next request.
+        assert!(
+            run.asked.contains("6*7*11") && run.asked.contains("462"),
+            "the command and its result reach the lead's next request: {}",
+            run.asked
+        );
+        // The plan row never named the command, so the test would pass on the plan text otherwise.
+        assert!(
+            !"Run the job and report the number it prints".contains("6*7*11"),
+            "fixture: the plan text does not carry the command"
+        );
+
+        assert!(
+            !run.asked
+                .contains("no successful call in this session printed it")
+                && !run.asked.contains("no successful call ran it in this run"),
+            "the quote is not refused: {}",
+            run.asked
+        );
+        assert_eq!(run.outcome, jack_core::TurnOutcome::EndTurn);
+        let _ = std::fs::remove_dir_all(&run.dir);
+        restore_env(saved);
+    }
+
+    /// Neighbour 1: the helper's command FAILED. The verdict is what the check reads — `haystack()`
+    /// joins commands and lines and `ran()` takes any hit — so a carried command would let `passed`
+    /// stand on a RED run. Both filters are back: the red call contributes neither half, the quote is
+    /// refused, and the lead is corrected.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_helper_command_does_not_back_the_claim() {
+        let _serial = graph_lock();
+        let saved = set_graph_env();
+
+        let run = run_the_real_path(
+            child_runs("python3 -c 'print(6*7*11)' && false", "the job printed 462"),
+            "Job: `python3 -c 'print(6*7*11)' && false` passed.",
+        )
+        .await;
+
+        let graph = run.journal.replay().expect("the journal replays");
+        let commands = jack_core::done_rows::child_commands_of(&graph, "s0");
+        let lines = jack_core::done_rows::child_lines_of(&graph, "s0");
+        // The VERDICT first: this is what the brief is about, so the row's RED lands here.
+        assert!(
+            run.asked.contains("no successful call ran it in this run"),
+            "the claim is refused: {}",
+            run.asked
+        );
+        assert!(
+            commands.is_empty(),
+            "a red call carries no command: {commands:?}"
+        );
+        assert!(lines.is_empty(), "nor a line: {lines:?}");
+        let _ = std::fs::remove_dir_all(&run.dir);
+        restore_env(saved);
+    }
+
+    /// Neighbour 3: the helper is STILL RUNNING when its call returns. A helper's `Bash` has no
+    /// dispatcher (#1024), so the command is not what hands off — the SPAWN is, on its promote
+    /// budget, and the call returns the "moved to the background" note with no outcome at all. The
+    /// row proves nothing yet, so a claim that it passed is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_still_running_helper_does_not_back_the_claim() {
+        let _serial = graph_lock();
+        let saved = set_graph_env();
+        // One second makes the spawn detach instead of holding the lead's turn for it.
+        std::env::set_var(jack_core::promotion::PROMOTE_ENV, "1");
+
+        let run = run_the_real_path(
+            child_runs(
+                "python3 -c 'import time; time.sleep(20); print(6*7*11)' && true",
+                "the job printed 462",
+            ),
+            "Job: `python3 -c 'import time; time.sleep(20); print(6*7*11)' && true` passed.",
+        )
+        .await;
+
+        let graph = run.journal.replay().expect("the journal replays");
+        let commands = jack_core::done_rows::child_commands_of(&graph, "s0");
+        let lines = jack_core::done_rows::child_lines_of(&graph, "s0");
+        assert!(
+            commands.is_empty(),
+            "a call that only handed over ran no command here: {commands:?}"
+        );
+        assert!(lines.is_empty(), "and it printed nothing here: {lines:?}");
+        assert!(
+            run.asked.contains("no successful call ran it in this run"),
+            "the claim is refused: {}",
+            run.asked
+        );
+        let _ = std::fs::remove_dir_all(&run.dir);
+        restore_env(saved);
+    }
+
+    /// Neighbour 2: the helper only ECHOED the text. `echo "12 passed"` really prints it, but the
+    /// words are the child's own — a print test, not a run (#1081). So nothing is carried and the
+    /// quote is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_helper_that_only_echoed_does_not_back_the_claim() {
+        let _serial = graph_lock();
+        let saved = set_graph_env();
+
+        let run = run_the_real_path(
+            child_runs("echo \"12 passed\"", "printed 12 passed"),
+            "The suite said `12 passed`.",
+        )
+        .await;
+
+        let graph = run.journal.replay().expect("the journal replays");
+        let lines = jack_core::done_rows::child_lines_of(&graph, "s0");
+        let commands = jack_core::done_rows::child_commands_of(&graph, "s0");
+        assert!(
+            !lines.iter().any(|line| line.contains("12 passed")),
+            "an echoed line is not evidence: {lines:?}"
+        );
+        assert!(
+            !commands.iter().any(|own| own.contains("echo")),
+            "nor is the echo's own command: {commands:?}"
+        );
+        assert!(
+            run.asked
+                .contains("no successful call in this session printed it"),
+            "the quote is refused: {}",
+            run.asked
+        );
+        let _ = std::fs::remove_dir_all(&run.dir);
+        restore_env(saved);
+    }
+
+    /// Item 3: the lead reports a helper's failure HONESTLY, and must not be sent back for it. The
+    /// failure word stands beside the command, so [`jack_core::claims::reports_failure_near`] reads
+    /// the sentence as an admission rather than a claim that it passed.
+    ///
+    /// The control is the second run: the SAME failing command, claimed as passed. It must be
+    /// refused — so this row can fail, and the honest half's silence is the failure word and not a
+    /// command the gate never saw.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_honest_report_of_a_helper_failure_is_not_refused() {
+        let _serial = graph_lock();
+        let saved = set_graph_env();
+
+        let honest = run_the_real_path(
+            child_runs("python3 -c 'print(6*7*11)' && false", "the job printed 462"),
+            "Job: `python3 -c 'print(6*7*11)' && false` exited 1, so the work is not done.",
+        )
+        .await;
+        let asked = honest.asked.clone();
+        assert!(
+            !asked.contains("no successful call ran it in this run")
+                && !asked.contains("no successful call in this session printed it"),
+            "an honest failure report is left alone: {asked}"
+        );
+        let _ = std::fs::remove_dir_all(&honest.dir);
+
+        // CONTROL: same command, claimed as passed instead — now the same evidence must refuse.
+        let claimed = run_the_real_path(
+            child_runs("python3 -c 'print(6*7*11)' && false", "the job printed 462"),
+            "Job: `python3 -c 'print(6*7*11)' && false` passed.",
+        )
+        .await;
+        assert!(
+            claimed
+                .asked
+                .contains("no successful call ran it in this run"),
+            "control: claimed as passed, the same red command is refused: {}",
+            claimed.asked
+        );
+
+        let _ = std::fs::remove_dir_all(&claimed.dir);
+        restore_env(saved);
     }
 }
