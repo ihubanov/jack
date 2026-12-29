@@ -1397,15 +1397,49 @@ fn run_one_with_timeout(
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&stdin_json);
-        // drop → EOF, so a hook that reads all stdin sees the whole payload.
-    }
-
+    // #1066: the deadline starts at the SPAWN, not after the payload is written.
+    //
+    // `write_all` blocks once the payload is over the pipe buffer (64 KiB) and a hook that never
+    // reads stdin never drains it, so with the write inline **no deadline was in force while it
+    // blocked** — the time the write took was outside the bound, and a write that never completed
+    // hung the gate for good. A `Write` of a large file is one `PostToolUse` payload, so that is
+    // the ordinary case and not an exotic one.
+    //
+    // The write therefore runs on its own thread and the deadline holds from here on. The thread
+    // owns the pipe; when the child dies its read end closes, the write fails with EPIPE and the
+    // thread ends — so killing the child on the timeout is also what unblocks the writer. Every
+    // path then [`settle_writer`]s, which is what stops the writer outliving the event.
+    //
+    // **No thread to be had is not a failure.** `std::thread::spawn` PANICS when the system refuses
+    // one — a lane at its thread limit — and a panic here lands on the gate path, where it denies
+    // every tool call, with the child just started left behind unkilled. So the spawn goes through
+    // [`spawn_writer`] (`Builder`) and its `Err` writes the payload **inline on this thread**, as
+    // before this change. That fallback can still block on a big payload, but it is the old
+    // behaviour rather than a lost hook, and the child that has to drain the pipe is already
+    // running. The payload and the pipe are held OUTSIDE the closure for exactly that reason:
+    // `Builder::spawn` drops the closure when it refuses, so a `move`d-in pipe would be gone.
     let deadline = Instant::now() + timeout;
+    let (writer_tx, writer_rx) = std::sync::mpsc::channel::<()>();
+    let pipe: Pipe = std::sync::Arc::new(std::sync::Mutex::new(child.stdin.take()));
+    let payload: Payload = std::sync::Arc::new(stdin_json);
+    let writer = {
+        let thread_pipe = std::sync::Arc::clone(&pipe);
+        let thread_payload = std::sync::Arc::clone(&payload);
+        let done = writer_tx.clone();
+        match spawn_writer(move || write_payload(&thread_pipe, &thread_payload, &done)) {
+            Ok(handle) => Some(handle),
+            Err(_) => {
+                write_payload(&pipe, &payload, &writer_tx);
+                None
+            }
+        }
+    };
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                // Before the output is read: an exited child has closed the pipe, so this is where
+                // a writer still parked on it is released.
+                settle_writer(&writer_rx, writer, WRITER_GRACE);
                 let out = child.wait_with_output().unwrap_or_else(|_| empty_output());
                 return if status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -1457,6 +1491,10 @@ fn run_one_with_timeout(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // The child is gone, so its read end is closed and a writer still on the pipe
+                    // fails at once; this is what ends the writer's thread rather than leaving it
+                    // blocked for the life of the process.
+                    settle_writer(&writer_rx, writer, WRITER_GRACE);
                     return HookOutcome::Failed {
                         reason: format!(
                             "{}hook `{}` timed out after {}s (fail-open: continuing)",
@@ -1479,6 +1517,92 @@ fn run_one_with_timeout(
             }
         }
     }
+}
+
+/// #1066: the closed payload, shared by the writer thread and the inline fallback.
+type Payload = std::sync::Arc<Vec<u8>>;
+
+/// #1066: the child's stdin, taken once and handed to whichever side writes it.
+///
+/// Shared rather than moved into the closure because [`std::thread::Builder::spawn`] DROPS the
+/// closure when it refuses a thread, and a pipe dropped there is gone.
+type Pipe = std::sync::Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>;
+
+/// How long a writer thread is given to notice the child is gone, once every seam that ends a hook
+/// has already closed the child's read end. [`settle_writer`] waits this long and no longer.
+///
+/// It is not a bound on the hook, and it is not added to the timeout: after the child has died the
+/// writer is parked on a pipe with no reader, so it fails at once. The grace only covers the
+/// scheduling gap between `kill` (or the child's own exit) and the thread waking.
+const WRITER_GRACE: Duration = Duration::from_millis(250);
+
+/// #1066: wait for the payload writer to finish, and no longer than `grace`.
+///
+/// The writer runs on its own thread so the deadline can cover the write. That leaves one thing the
+/// inline write did not need: the thread must not outlive the event. Every seam that ends the hook
+/// closes the pipe first — the child exchanged its read end away by dying — so the writer is already
+/// unblocked by the time this runs and returns at once; the grace is only the wake-up gap.
+///
+/// A writer that somehow misses even that is left to finish on its own. It holds nothing of the
+/// caller's (`stdin_json` and the sender are moved in), so a late thread is invisible.
+fn settle_writer(
+    rx: &std::sync::mpsc::Receiver<()>,
+    writer: Option<std::thread::JoinHandle<()>>,
+    grace: Duration,
+) {
+    let Some(handle) = writer else {
+        return;
+    };
+    if rx.recv_timeout(grace).is_ok() {
+        let _ = handle.join();
+    }
+}
+
+/// #1066: write the payload and signal `done`.
+///
+/// Run on the writer thread, or on the calling thread when no thread could be had — one definition
+/// for both so the fallback cannot drift from the real path.
+fn write_payload(pipe: &Pipe, payload: &Payload, done: &std::sync::mpsc::Sender<()>) {
+    let taken = pipe.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut stdin) = taken {
+        // A short reader (`exit 0`, or a hook that only answers) closes the pipe early: the EPIPE
+        // stays as harmless as it was when the error was dropped inline.
+        let _ = stdin.write_all(payload);
+        // drop → EOF, so a hook that reads all stdin sees the whole payload.
+    }
+    let _ = done.send(());
+}
+
+/// #1066: start the writer thread, or `Err` when the system refuses one.
+///
+/// [`std::thread::Builder::spawn`] rather than [`std::thread::spawn`], which PANICS on a refusal —
+/// inside the gate, on a lane at its thread limit, where a panic denies every tool call. The caller
+/// writes inline on `Err`.
+fn spawn_writer<F>(work: F) -> std::io::Result<std::thread::JoinHandle<()>>
+where
+    F: FnOnce() + Send + 'static,
+{
+    #[cfg(test)]
+    if REFUSE_THREADS.with(std::cell::Cell::get) {
+        return Err(std::io::Error::other("refused for the test"));
+    }
+    std::thread::Builder::new().spawn(work)
+}
+
+// Set by the refusal row only: makes `spawn_writer` take the inline fallback.
+//
+// **`thread_local`, not a process-wide static** (#953). The rows of this crate run side by side,
+// and while a process-wide flag is up it lands the inline write on every OTHER row too — above all
+// `tests::a_hook_that_never_reads_a_big_payload_times_out_and_leaves_no_child`, which then hangs
+// for the full 30 s its hook sleeps instead of timing out in about one. A flake of exactly the
+// shape that takes days to find. `spawn_writer` is called on the row's own thread, so a
+// thread-local reaches it and neighbouring rows never see the flag.
+//
+// Plain `//` and not `///`: rustdoc does not document a macro invocation's expansion, so a doc
+// comment here is `unused_doc_comments` under `-D warnings`.
+#[cfg(test)]
+thread_local! {
+    static REFUSE_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn empty_output() -> std::process::Output {
@@ -2074,6 +2198,197 @@ mod tests {
             elapsed < Duration::from_secs(60),
             "a timed-out hook must not wait for the child: {elapsed:?}"
         );
+    }
+
+    /// #1066: the deadline covers the PAYLOAD WRITE, not only the child's own run.
+    ///
+    /// The pipe buffer is 64 KiB, so a payload over it blocks `write_all` until the child drains
+    /// some of it. A hook that never reads stdin therefore hung the gate with **no deadline at
+    /// all** — the write happened before the deadline existed.
+    ///
+    /// The payload is 1 MiB (a `Write` of a large file is one) and the hook is a bare `sleep 30`
+    /// that never reads: red before the repair, where this returns after the whole 30s and as the
+    /// child's own zero exit rather than as a timeout.
+    ///
+    /// The command `exec`s the sleep so the shell IS the sleep and the pid in the file is the
+    /// child; killing it really ends the hook instead of leaving an orphan behind. The file is
+    /// then the reap check.
+    #[test]
+    fn a_hook_that_never_reads_a_big_payload_times_out_and_leaves_no_child() {
+        let dir = tmp();
+        let pidfile = dir.join("1066.pid");
+        let _ = std::fs::remove_file(&pidfile);
+        let payload = json!({ "content": "x".repeat(1024 * 1024) });
+        assert!(
+            serde_json::to_vec(&payload).unwrap().len() > 64 * 1024,
+            "the payload must be over one pipe buffer, or the write never blocks"
+        );
+        let hook = Hook {
+            kind: "command".into(),
+            command: Some(format!("echo $$ > {} && exec sleep 30", pidfile.display())),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: Some(1),
+            probe_paths: Vec::new(),
+            plugin: None,
+        };
+        let started = Instant::now();
+        let outcome = run_one_with_timeout(&hook, &payload, &dir, Duration::from_secs(1));
+        let elapsed = started.elapsed();
+
+        match outcome {
+            HookOutcome::Failed { reason } => assert!(
+                reason.contains("timed out"),
+                "a hook that never reads must be reported as timed out, got {reason:?}"
+            ),
+            other => panic!("must be Failed (fail-open), got {other:?}"),
+        }
+        // The child sleeps 30s. Well inside that proves the DEADLINE ended the wait; the bound is
+        // generous only to keep a loaded host from flaking.
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the write was not covered by the deadline: returned after {elapsed:?} on a 1s timeout"
+        );
+        // The write never completed on its own; the pid has to be reaped all the same.
+        #[cfg(target_os = "linux")]
+        {
+            let pid =
+                std::fs::read_to_string(&pidfile).expect("the hook wrote its pid before blocking");
+            let pid: i32 = pid.trim().parse().expect("a pid");
+            // `kill(pid, 0)` succeeding means the process is still there to be signalled.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!alive, "the hook child {pid} was left running");
+        }
+    }
+
+    /// #1066 control: a hook that really DRAINS the big payload gets all of it.
+    ///
+    /// The writer now lives on another thread, so the obvious way to get this wrong is to stop
+    /// feeding early or to close the pipe under a reader that is still working. `wc -c` reads to
+    /// EOF and prints what it got, so the exact byte count is the assertion.
+    #[test]
+    fn a_hook_that_reads_the_big_payload_gets_all_of_it() {
+        let dir = tmp();
+        let payload = json!({ "content": "x".repeat(1024 * 1024) });
+        let want = serde_json::to_vec(&payload).unwrap().len();
+        let hook = Hook {
+            kind: "command".into(),
+            command: Some("wc -c".into()),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: Some(30),
+            probe_paths: Vec::new(),
+            plugin: None,
+        };
+        match run_one_with_timeout(&hook, &payload, &dir, Duration::from_secs(30)) {
+            HookOutcome::Ok { stdout } => assert_eq!(
+                stdout
+                    .trim()
+                    .parse::<usize>()
+                    .expect("wc -c prints a count"),
+                want,
+                "the reader got a short payload"
+            ),
+            other => panic!("the hook reads and exits 0, want Ok, got {other:?}"),
+        }
+    }
+
+    /// #1066 control: a hook that ANSWERS without reading still counts, with its verdict.
+    ///
+    /// This is the broken-pipe case — the child closes stdin by exiting while the writer is still
+    /// going. The EPIPE is dropped exactly as the inline write dropped it, and the verdict the hook
+    /// printed is what comes back rather than an error about the pipe.
+    #[test]
+    fn a_hook_that_never_reads_still_answers_with_its_verdict() {
+        let dir = tmp();
+        let payload = json!({ "content": "x".repeat(1024 * 1024) });
+        let hook = Hook {
+            kind: "command".into(),
+            command: Some(r#"printf '{"decision":"approve"}'"#.into()),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: Some(10),
+            probe_paths: Vec::new(),
+            plugin: None,
+        };
+        let started = Instant::now();
+        let outcome = run_one_with_timeout(&hook, &payload, &dir, Duration::from_secs(10));
+        assert!(
+            matches!(outcome, HookOutcome::Approved),
+            "a hook that answers without reading must keep its verdict, got {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the short reader must not wait on the write: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// #1066: a refUSED writer thread is not a lost hook.
+    ///
+    /// `std::thread::spawn` PANICS when the system gives no thread (a lane at its thread limit), and
+    /// a panic here is a deny on the gate path: every tool call refused, and the child just started
+    /// left behind. So the spawn goes through `Builder` and a refusal writes inline instead.
+    ///
+    /// The payload is small here: the point is the fallback, not the blocking write. What is
+    /// asserted is the whole of the rule — the verdict is the HOOK's own (so nothing panicked and
+    /// nothing was denied), and no child is left running.
+    #[test]
+    fn a_refused_thread_still_writes_inline_and_keeps_the_verdict() {
+        let dir = tmp();
+        let pidfile = dir.join("1066-refused.pid");
+        let _ = std::fs::remove_file(&pidfile);
+        let payload = json!({ "content": "small" });
+        let hook = Hook {
+            kind: "command".into(),
+            command: Some(format!(
+                "echo $$ > {} && printf '{{\"decision\":\"approve\"}}'",
+                pidfile.display()
+            )),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: Some(10),
+            probe_paths: Vec::new(),
+            plugin: None,
+        };
+        /// Arms the flag and puts it back however this row ends: a failing assert below panics
+        /// straight past a plain reset, and the flag would stay up on this thread for the rest of
+        /// the binary.
+        struct Refused;
+        impl Refused {
+            fn arm() -> Self {
+                REFUSE_THREADS.set(true);
+                Self
+            }
+        }
+        impl Drop for Refused {
+            fn drop(&mut self) {
+                REFUSE_THREADS.set(false);
+            }
+        }
+
+        let _refused = Refused::arm();
+        let outcome = run_one_with_timeout(&hook, &payload, &dir, Duration::from_secs(10));
+
+        assert!(
+            matches!(outcome, HookOutcome::Approved),
+            "a refused thread must write inline and keep the hook's own verdict, got {outcome:?}"
+        );
+        // The inline write still ends in a dropped pipe → the hook sees EOF and exits normally, so
+        // there is nothing left to reap either.
+        #[cfg(target_os = "linux")]
+        {
+            let pid = std::fs::read_to_string(&pidfile).expect("the hook wrote its pid");
+            let pid: i32 = pid.trim().parse().expect("a pid");
+            assert!(
+                unsafe { libc::kill(pid, 0) } != 0,
+                "the hook child {pid} was left running by the refused-spawn path"
+            );
+        }
     }
 
     /// #385 [high]: a hook child must not inherit the session's secret-bearing variables.
