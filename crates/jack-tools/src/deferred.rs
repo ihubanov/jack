@@ -220,6 +220,53 @@ pub trait Relevance: Send + Sync {
     fn rank(&self, query: &str, pool: &[DeferredTool]) -> Option<Vec<(usize, u32)>>;
 }
 
+/// The marker a tool that drives a browser or a phone carries in front of its summary.
+///
+/// `find_tools` reads it: a query with no browser or phone word does not offer a tool that needs
+/// one (#1057 point 3). This is the second half of the recorded fault — a lead looking for its own
+/// helpers was handed `list_sessions`, because the word "session" is in that tool's name and
+/// "helpers" in its description, and neither says the thing needs a browser.
+pub const BROWSER_MARKER: &str = "Browser: ";
+
+/// Words that mean the caller is asking for a browser or a phone.
+///
+/// Deliberately a word list, not a model call: it answers "did the query name the thing this tool
+/// needs?" — one condition, no second ranking pass. A query that names none of these is served by
+/// the ordinary token scoring and the browser tools stay out of the way.
+const BROWSER_WORDS: &[&str] = &[
+    "android",
+    "appium",
+    "browser",
+    "browsers",
+    "chrome",
+    "chromium",
+    "css",
+    "device",
+    "dom",
+    "frame",
+    "frames",
+    "headless",
+    "html",
+    "ipad",
+    "iphone",
+    "link",
+    "mobile",
+    "page",
+    "pages",
+    "phone",
+    "playwright",
+    "selenium",
+    "simulator",
+    "site",
+    "tab",
+    "tabs",
+    "url",
+    "urls",
+    "viewport",
+    "web",
+    "webpage",
+];
+
 /// Token-overlap scoring: lowercase alphanumeric tokens of length ≥ 2.
 ///
 /// A token shared with more than 80% of the pool is noise (every `mcp__*` tool carries the
@@ -239,6 +286,13 @@ impl Relevance for TokenOverlap {
         if query_tokens.is_empty() {
             return None;
         }
+        // #1057 point 3: a browser tool answers only a query that names a browser or a phone.
+        // Without this, "my helpers" and even "helper" reach `list_sessions` on the strength of
+        // its own tail — true of the words, false of what the lead wanted. A query that names the
+        // tool outright is still let through, so `list_sessions` stays reachable by its name.
+        let names_a_browser = query_tokens
+            .iter()
+            .any(|tok| BROWSER_WORDS.contains(&tok.as_str()));
 
         // Per-tool token bag, computed once.
         let bags: Vec<BTreeSet<String>> = pool
@@ -262,6 +316,15 @@ impl Relevance for TokenOverlap {
 
         let mut scored: Vec<(usize, u32)> = Vec::new();
         for (idx, bag) in bags.iter().enumerate() {
+            // #1057 point 3: a marked (browser/phone) tool answers only a query that names one,
+            // unless the query names this very tool. Skipped, not down-weighted: a lead that said
+            // "helper" was handed a browser roster and spent a call to learn it was not its helper.
+            if pool[idx].summary.starts_with(BROWSER_MARKER)
+                && !names_a_browser
+                && !pool[idx].name.to_lowercase().contains(&needle)
+            {
+                continue;
+            }
             let mut score = 0u32;
             for tok in &query_tokens {
                 if bag.contains(tok) {
@@ -274,6 +337,12 @@ impl Relevance for TokenOverlap {
                     }
                     score += 3;
                 } else if bag.iter().any(|b| b.starts_with(tok.as_str())) {
+                    // A prefix, not containment anywhere: "tab" still finds "tabs", but the match
+                    // stays one-directional so a short word cannot land in the middle of an
+                    // unrelated one — "test" in "latest", "log" in "dialog", "read" in "thread".
+                    // A word a person types that sits INSIDE the server's word ("phone" in
+                    // "iphone") is carried by [`BROWSER_WORDS`] instead, which is the list that
+                    // exists to name exactly those.
                     score += 1;
                 }
             }
@@ -2006,6 +2075,51 @@ mod tests {
             ranked.is_empty(),
             "a ubiquitous prefix ranks nothing: {ranked:?}"
         );
+    }
+
+    #[test]
+    fn token_overlap_matches_a_prefix_and_not_any_substring() {
+        // The token fallback is one-directional. Containment anywhere read plausible ("test" is
+        // inside "latest") and then matched words that share only letters — it fired for EVERY
+        // query and every tool, so the margin it added was noise. A prefix still finds the
+        // inflections that matter ("tab" → "tabs") without landing mid-word.
+        //
+        // The NAMES here deliberately do not carry the query: the whole-query name boost
+        // (deferred.rs, `name_boost`) keeps its own `contains` and would otherwise mask this.
+        let pool = vec![
+            stub("wrap", "Read the latest widget.", &[]),
+            stub("show", "Open a dialog box.", &[]),
+            stub("list_all", "List the browser tabs.", &[]),
+        ];
+        for query in ["test", "log"] {
+            let ranked = TokenOverlap.rank(query, &pool).unwrap();
+            let names: Vec<&str> = ranked
+                .iter()
+                .map(|(idx, _)| pool[*idx].name.as_str())
+                .collect();
+            assert!(
+                names.is_empty(),
+                "'{query}' sits INSIDE a summary word and is a prefix of none: {names:?}"
+            );
+        }
+        let prefix = TokenOverlap.rank("tab", &pool).unwrap();
+        assert_eq!(
+            prefix.first().map(|(idx, _)| pool[*idx].name.as_str()),
+            Some("list_all"),
+            "'tab' is a prefix of 'tabs' and must still reach it: {prefix:?}"
+        );
+    }
+
+    #[test]
+    fn the_phone_words_are_named_in_the_browser_list() {
+        // A person says "iPhone", the server writes "Mobile device automation". None of the four
+        // is a prefix of the other, so the list has to carry them for the gate to open at all.
+        for word in ["iphone", "ipad", "android", "mobile"] {
+            assert!(
+                BROWSER_WORDS.contains(&word),
+                "'{word}' opens the browser gate"
+            );
+        }
     }
 
     #[tokio::test]

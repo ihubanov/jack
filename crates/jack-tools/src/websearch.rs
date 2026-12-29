@@ -572,6 +572,10 @@ pub trait BrowserHost: Send + Sync + std::fmt::Debug {
     /// Separate from [`BrowserHost::go_visible`] so the loop can drive both through the seam and a
     /// test can observe the notice without a real browser. Defaults to nothing.
     fn set_notice(&self, _notice: String) {}
+
+    /// Arm this call's start watch: where a slow first launch may be announced, and what can stop
+    /// it (#1053). Defaults to nothing, so a host that never launches a browser is unchanged.
+    fn watch_start(&self, _watch: crate::start_watch::StartWatch) {}
 }
 
 // --- human pace (§5) --------------------------------------------------------------------------
@@ -1161,7 +1165,15 @@ impl Tool for WebSearch {
         })
     }
 
-    async fn call(&self, input: Value, _ctx: &ToolContext) -> Outcome {
+    async fn call(&self, input: Value, ctx: &ToolContext) -> Outcome {
+        // #1053: the start watch is armed HERE, from the call's own context — the live output sink
+        // is the line channel and `ctx.cancelled` is the turn's stop. Both belong to this call, so
+        // a start that arrives at a warm browser is still the one this context armed.
+        self.host.watch_start(crate::start_watch::StartWatch {
+            notice: ctx.output.clone(),
+            cancelled: ctx.cancelled.clone(),
+            bound: crate::start_watch::start_bound(),
+        });
         let mut out = self.call_with_fallback(input).await;
         // #834: the fallback fires inside the host, but the operator hears about it here, once,
         // prepended to whatever the call produced. Taken rather than read, so a search that spent
@@ -1578,6 +1590,12 @@ pub struct SquireHost {
     /// The one-shot #834 notice, **taken** rather than read so it can be rendered exactly once.
     #[cfg(feature = "webfetch")]
     notice: Mutex<Option<String>>,
+    /// This call's start watch (#1053): the line channel, the cancel signal and the bound.
+    ///
+    /// Replaced at every call rather than set once: both closures belong to the CALL, and a stale
+    /// one from a finished turn would tell a screen that is gone.
+    #[cfg(feature = "webfetch")]
+    watch: Mutex<crate::start_watch::StartWatch>,
     /// The one browser this host attaches to (#777), or `None` until the first search.
     ///
     /// Held for the life of the host for the reason `bundled` is: it is the durable object under a
@@ -1923,6 +1941,8 @@ impl SquireHost {
             #[cfg(feature = "webfetch")]
             notice: Mutex::new(None),
             #[cfg(feature = "webfetch")]
+            watch: Mutex::new(crate::start_watch::StartWatch::default()),
+            #[cfg(feature = "webfetch")]
             browser: Arc::new(Mutex::new(None)),
             #[cfg(feature = "webfetch")]
             resolved: std::sync::OnceLock::new(),
@@ -1963,6 +1983,8 @@ impl SquireHost {
             #[cfg(feature = "webfetch")]
             notice: Mutex::new(None),
             #[cfg(feature = "webfetch")]
+            watch: Mutex::new(crate::start_watch::StartWatch::default()),
+            #[cfg(feature = "webfetch")]
             browser: Arc::new(Mutex::new(None)),
             #[cfg(feature = "webfetch")]
             resolved: std::sync::OnceLock::new(),
@@ -1988,7 +2010,7 @@ impl SquireHost {
         if let Some(server) = slot.as_ref() {
             return Ok(server.endpoint().to_string());
         }
-        let server = crate::bundled_squire::start(None, &[]).await?;
+        let server = crate::bundled_squire::start(None, &[], &self.watch()).await?;
         let endpoint = server.endpoint().to_string();
         *slot = Some(Arc::new(server));
         // Best effort: a second racer losing the set is harmless, it wrote the same address.
@@ -2315,6 +2337,18 @@ impl SquireHost {
     #[cfg(feature = "webfetch")]
     fn set_notice(&self, notice: String) {
         *self.notice.lock().unwrap_or_else(|e| e.into_inner()) = Some(notice);
+    }
+
+    /// This host's start watch (#1053), cloned so the start can hold it across awaits.
+    #[cfg(feature = "webfetch")]
+    fn watch(&self) -> crate::start_watch::StartWatch {
+        self.watch.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Arm this call's start watch (#1053): line channel, cancel signal and bound.
+    #[cfg(feature = "webfetch")]
+    fn watch_start(&self, watch: crate::start_watch::StartWatch) {
+        *self.watch.lock().unwrap_or_else(|e| e.into_inner()) = watch;
     }
 
     /// Ask the page which headless tells it can see, once per session (#555).
@@ -3035,6 +3069,14 @@ impl BrowserHost for SquireHost {
     #[cfg(feature = "webfetch")]
     fn set_notice(&self, notice: String) {
         SquireHost::set_notice(self, notice);
+    }
+
+    /// Arm the start watch. Forwarded for the same reason: the tool holds this host as
+    /// `Arc<dyn BrowserHost>`, so the inherent method alone would be shadowed by the no-op default
+    /// and the start would never see the call's own line channel or stop signal (#1053).
+    #[cfg(feature = "webfetch")]
+    fn watch_start(&self, watch: crate::start_watch::StartWatch) {
+        SquireHost::watch_start(self, watch);
     }
 
     /// One search, with no visibility retry of its own.

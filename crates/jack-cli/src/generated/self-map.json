@@ -1110,6 +1110,10 @@
           "path": "crates/jack-tools/src/websearch.rs"
         },
         {
+          "name": "JACK_SQUIRE_START_BOUND_MS",
+          "path": "crates/jack-tools/src/bundled_squire.rs"
+        },
+        {
           "name": "JACK_SQUIRE_VERSION",
           "path": "crates/jack-cli/src/builtin_mcp.rs"
         },

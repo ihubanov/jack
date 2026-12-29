@@ -123,6 +123,24 @@ pub const SOLVER_FLOOR: (u32, u32, u32) = (1, 34, 13);
 /// well clear of the worst case; a shorter budget would read a first install as a hang.
 pub const START_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// How long the whole start may take before the CALL is failed (#1053).
+///
+/// Before this, nothing bounded the three `npm` steps at all: a first install ran to completion
+/// however long npm took, and the model waited with no line and no way out (160 s observed, and the
+/// harness ended it). The bound is over the START, not the install: at its end the call fails with
+/// a sentence naming the number and the way on, and the download is left to finish so a later call
+/// finds it. The readiness budget [`START_TIMEOUT`] stays as the inner, once-the-child-is-up limit.
+///
+/// Above the 56-157 s a cold `npx` install was measured at on the owner's machine, so an ordinary
+/// first install still fits, and short enough that a stuck one is not a lost turn.
+/// The start watch — bound, slow line, and the two sentences — is defined in
+/// [`crate::start_watch`], ungated, because the built-in `mcp__squire__*` server in `jack-cli`
+/// starts this same browser helper down a different path and must share one answer with it.
+/// Re-exported here so every existing `bundled_squire::` path still names the one definition.
+pub use crate::start_watch::{
+    start_bound_error, start_cancelled_error, StartWatch, SLOW_START_LINE_AT,
+};
+
 /// How often the readiness probe runs while waiting.
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -925,13 +943,68 @@ fn verify_release(release: &SquireRelease, path: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
-/// Start a bundled Squire and wait until it answers MCP.
+/// Run one blocking start step off the polling thread.
 ///
-/// `version` is the release `jack-cli` resolved (`None` means `@latest`). The wait is a real
-/// readiness probe, not a sleep: the child is asked an MCP request and the answer is what marks it
-/// ready, so a server that started and immediately failed is not mistaken for one that works.
+/// The three `npm` steps block their thread in `Command::output()`, so a cancel or a bound could
+/// otherwise only be seen between them. Moving each onto a blocking worker keeps the polling thread
+/// free to notice, and the `npm` child survives the drop: the install finishes for the next call.
 #[cfg(feature = "webfetch")]
-pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire, String> {
+async fn off_thread<T, F>(work: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|err| format!("WebSearch's browser start could not be run: {err}"))?
+}
+
+/// Run the start under `watch`: bounded, stoppable, and never silent about being slow.
+///
+/// The npm steps block, so the loop polls between them; `start_guarded` moves each onto a blocking
+/// worker so a poll can actually land. On expiry or a cancel the future is dropped, which leaves
+/// the `npm`/`npx` children running — the install finishes for the next call.
+#[cfg(feature = "webfetch")]
+pub async fn start(
+    version: Option<&str>,
+    taken: &[u16],
+    watch: &StartWatch,
+) -> Result<BundledSquire, String> {
+    let started = Instant::now();
+    let work = start_guarded(version, taken, watch);
+    tokio::pin!(work);
+    // Half the bound, capped at [`SLOW_START_LINE_AT`]: a shipped bound gets the fixed second, and
+    // a test that shortens the bound still gets its line proportionally early rather than never.
+    let slow_at = SLOW_START_LINE_AT
+        .min(watch.bound / 2)
+        .max(Duration::from_millis(1));
+    let mut said_slow = false;
+    loop {
+        if watch.stopped() {
+            return Err(start_cancelled_error("WebSearch"));
+        }
+        if started.elapsed() >= watch.bound {
+            return Err(start_bound_error("WebSearch", watch.bound));
+        }
+        if !said_slow && started.elapsed() >= slow_at {
+            said_slow = true;
+            watch.say(crate::start_watch::SLOW_START_NOTICE);
+        }
+        tokio::select! {
+            out = &mut work => return out,
+            () = tokio::time::sleep(PROBE_INTERVAL) => {}
+        }
+    }
+}
+
+/// The start itself, with its steps logged and told (#1053 points 1 and 2).
+#[cfg(feature = "webfetch")]
+async fn start_guarded(
+    version: Option<&str>,
+    taken: &[u16],
+    watch: &StartWatch,
+) -> Result<BundledSquire, String> {
+    let started = Instant::now();
     // A pin below the floor defeats the solver, so it is refused HERE rather than discovered from a
     // record of failed reCAPTCHA solves: an old Squire answers an empty reply on a Google widget,
     // which would silently spend §4's mandatory engine fallback on every such page.
@@ -1004,15 +1077,46 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
     // `mkdtemp` does not create parents — so the surviving server would fail every later search.
     // See [`squire_tmpdir`]. Created, not merely resolved: failing here is loud and named now,
     // instead of a Playwright `mkdtemp` error per search long after the launching session is gone.
+    // #1053 point 1: the one line a first run owes its person. Only when the package is not in the
+    // `npx` cache — a warm machine starts in seconds and the line would be noise.
+    let first_run = crate::start_watch::never_installed();
+    if first_run {
+        watch.say(&crate::start_watch::first_install_notice(&format!(
+            "{SQUIRE_PACKAGE}@latest"
+        )));
+    }
+    jack_provider::debug::log("jack-squire: start begin");
     // #389: resolve the release npm would serve and verify its tarball against npm's recorded
     // dist.integrity BEFORE `npx` runs it. A mismatch is a named refusal, never a silent fallback to
     // an unverified copy — the launch below installs only the verified tarball (cached here) or
     // does not happen at all.
-    let release = resolve_release(version, path.as_deref())?;
+    //
+    // #1053 point 2: each of the three npm steps logs its start and its duration. They used to run
+    // silently, so 160 s of download was indistinguishable from a hang.
+    let step_started = Instant::now();
+    let version_owned = version.map(str::to_owned);
+    let path_owned = path.clone();
+    let release =
+        off_thread(move || resolve_release(version_owned.as_deref(), path_owned.as_deref()))
+            .await?;
+    jack_provider::debug::log(&format!(
+        "jack-squire: npm view took {} ms",
+        step_started.elapsed().as_millis()
+    ));
     if !meets_solver_floor(&release.version) {
         return Err(below_floor_error(&release.version));
     }
-    verify_release(&release, path.as_deref())?;
+    let step_started = Instant::now();
+    let release_owned = release.clone();
+    let path_owned = path.clone();
+    off_thread(move || verify_release(&release_owned, path_owned.as_deref())).await?;
+    jack_provider::debug::log(&format!(
+        "jack-squire: npm pack + cache add took {} ms",
+        step_started.elapsed().as_millis()
+    ));
+    if watch.stopped() {
+        return Err(start_cancelled_error("WebSearch"));
+    }
     announce_version_change(&release.version);
     let tmpdir = squire_tmpdir_from_env().ok_or_else(no_squire_tmpdir_error)?;
     ensure_squire_tmpdir(&tmpdir)?;
@@ -1062,12 +1166,19 @@ pub async fn start(version: Option<&str>, taken: &[u16]) -> Result<BundledSquire
         .as_mut()
         .and_then(|child| child.stderr.take())
         .map(StderrTail::spawn);
-    await_ready(&mut server, stderr.as_ref()).await?;
+    // #1053: the readiness wait gets what is LEFT of the bound, so the whole start stays inside it
+    // instead of adding a second 300 s budget on top of the install.
+    let left = watch
+        .bound
+        .saturating_sub(started.elapsed())
+        .max(PROBE_INTERVAL * 4);
+    await_ready(&mut server, stderr.as_ref(), left).await?;
     // The startup consumed part of the budget, so keep the handle only once it works: a start that
     // never answered is dropped here, which kills the child.
     if let Some(child) = server.child.as_mut() {
         child.try_wait().ok();
     }
+    jack_provider::debug::log("jack-squire: start end");
     Ok(server)
 }
 
@@ -1162,6 +1273,7 @@ fn initialize_frame() -> serde_json::Value {
 async fn await_ready(
     server: &mut BundledSquire,
     stderr: Option<&StderrTail>,
+    budget: Duration,
 ) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
@@ -1169,7 +1281,7 @@ async fn await_ready(
         .map_err(|e| format!("WebSearch could not build an HTTP client: {e}"))?;
     let started = Instant::now();
     let frame = initialize_frame();
-    while started.elapsed() < START_TIMEOUT {
+    while started.elapsed() < budget {
         let answered = client
             .post(&server.endpoint)
             .header("content-type", "application/json")
@@ -1225,6 +1337,95 @@ mod tests {
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
             .expect("stub is executable");
         std::fs::rename(&tmp, path).expect("stub is visible atomically");
+    }
+
+    /// Point the process at a stub bin dir for the life of the guard (#1053).
+    ///
+    /// `start` asks the PROFILE shell for its PATH and runs `npm` from that answer, so a test that
+    /// only set `PATH` would still be handed the operator's real npm off their own `.zshrc`. Two
+    /// things are therefore arranged, and both are why this is a guard and not two bare `set_var`s:
+    ///
+    /// - `PATH` is the stub dir PREPENDED to the real one, so `Xvfb` and `sleep` still resolve and
+    ///   the start does not refuse early on the missing display; and
+    /// - `SHELL` becomes a stub shell that prepends the same dir and **execs the real shell**, so a
+    ///   probe sees the stubs while every other user of `$SHELL` — the many `bash`/`monitor`/
+    ///   `watch_output` tests in this binary — keeps a real shell instead of getting whatever the
+    ///   probe needed printed at it.
+    ///
+    /// `set_var` is process-wide, so the two tests also serialise on [`ENV_LOCK`]: without it each
+    /// would restore the other's stubs mid-flight.
+    #[cfg(unix)]
+    struct StubPath {
+        /// The PATH to put back: the **original** one, captured before the stub went in.
+        ///
+        /// #1057 point 5: this used to be overwritten with the JOINED value before returning, so
+        /// `Drop` restored a PATH still holding the stub directory — deleted with the temp dir, so
+        /// every later test in the binary inherited a stale entry. It is left alone now; the joined
+        /// value is only what `set_var` applies.
+        path: Option<String>,
+        shell: Option<String>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    #[cfg(unix)]
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    impl StubPath {
+        fn install(bin: &std::path::Path) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = bin.to_string_lossy().to_string();
+            let guard = Self {
+                path: std::env::var("PATH").ok(),
+                shell: std::env::var("SHELL").ok(),
+                _lock: lock,
+            };
+            let real_shell = guard.shell.clone().unwrap_or_else(|| "/bin/sh".to_string());
+            write_stub(
+                &bin.join("shell"),
+                &format!("#!/bin/sh\nPATH='{dir}':\"$PATH\" exec '{real_shell}' \"$@\"\n"),
+            );
+            // `node` answers the floor check with a modern version and DELEGATES everything else,
+            // because other tests in this binary run real `node -e` programs and would otherwise get
+            // a version string instead of their script's effect.
+            let real_node = guard.path.as_deref().and_then(|path| {
+                std::env::split_paths(path)
+                    .map(|dir| dir.join("node"))
+                    .find(|candidate| candidate.is_file())
+            });
+            let body = match real_node {
+                Some(real) => format!(
+                    "#!/bin/sh\ncase \"$1\" in -v|--version) echo {} ;; *) exec '{}' \"$@\" ;; esac\n",
+                    NODE_FLOOR_MAJOR,
+                    real.display()
+                ),
+                None => format!("#!/bin/sh\necho {}\n", NODE_FLOOR_MAJOR),
+            };
+            write_stub(&bin.join("node"), &body);
+            let joined = match &guard.path {
+                Some(real) => format!("{dir}:{real}"),
+                None => dir.clone(),
+            };
+            std::env::set_var("PATH", &joined);
+            std::env::set_var("SHELL", bin.join("shell"));
+            // NOTE: `guard.path` keeps the ORIGINAL here — see the field's doc. Re-assigning it
+            // would leave Drop restoring a PATH with the (soon deleted) stub dir still in it.
+            guard
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for StubPath {
+        fn drop(&mut self) {
+            match self.path.take() {
+                Some(path) => std::env::set_var("PATH", path),
+                None => std::env::remove_var("PATH"),
+            }
+            match self.shell.take() {
+                Some(shell) => std::env::set_var("SHELL", shell),
+                None => std::env::remove_var("SHELL"),
+            }
+        }
     }
 
     /// #849: a writer holding the stub's inode must not fail the exec, made DETERMINISTIC.
@@ -2785,6 +2986,109 @@ mod tests {
         assert!(
             source.contains("fn missing_npm_error"),
             "a missing npm is a named failure, like a missing npx (#389)"
+        );
+    }
+
+    /// #1053, the RED: a first start that is slow must SAY so and must END.
+    ///
+    /// The stub `npm` sleeps, which is what a real first install does (160 s of download was the
+    ///  measurement). Before the fix there was no line, no bound and no cancel, so the call was a
+    /// silent wait with no end. Three things are pinned at once, because they are one defect:
+    /// the person hears a line while it is still running, the call comes back on its own within the
+    /// bound, and the sentence names the bound and the way on.
+    #[cfg(all(unix, feature = "webfetch"))]
+    #[tokio::test]
+    async fn a_slow_first_start_says_so_and_ends_on_its_bound() {
+        let dir = crate::scratch::ScratchDir::scratch("jack-1053-slow");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("stub bin dir");
+        // Every npm step hangs; `npx` and `node` are present so those checks pass and the npm step
+        // is definitely the one that blocks.
+        write_stub(&bin.join("npm"), "#!/bin/sh\nsleep 8\nexit 0\n");
+        write_stub(&bin.join("npx"), "#!/bin/sh\nexit 0\n");
+        write_stub(&bin.join("node"), "#!/bin/sh\necho v22.12.0\nexit 0\n");
+        // `session_path` asks the PROFILE shell for its PATH, so the stub PATH only reaches npm
+        // through a shell that prints it.
+        write_stub(
+            &bin.join("shell"),
+            &format!("#!/bin/sh\nprintf '%s' '{}'\n", bin.display()),
+        );
+
+        let said: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let said_out = said.clone();
+        let watch = StartWatch {
+            notice: Some(std::sync::Arc::new(move |line: &str| {
+                said_out.lock().unwrap().push(line.to_string());
+            })),
+            cancelled: None,
+            bound: Duration::from_millis(1200),
+        };
+        let saved = StubPath::install(&bin);
+        let started = Instant::now();
+        let result = start(None, &[], &watch).await;
+        let waited = started.elapsed();
+        drop(saved);
+        let failure = match &result {
+            Err(err) => err.clone(),
+            Ok(_) => String::new(),
+        };
+
+        assert!(
+            waited < Duration::from_secs(6),
+            "a start that cannot finish inside its bound must come back anyway: waited {waited:?}"
+        );
+        let lines = said.lock().unwrap().clone();
+        assert!(
+            !lines.is_empty(),
+            "a slow first start must say a line while it runs, not wait in silence (#1053); \
+             it failed with: {failure}"
+        );
+        let err = result.expect_err("the stub never finishes, so the call must fail");
+        assert!(
+            err.contains("continues in the background"),
+            "the bound sentence must say the download keeps running and name the way on: {err}"
+        );
+    }
+
+    /// #1053: a cancelled turn stops the wait with its own sentence, not the bound's.
+    #[cfg(all(unix, feature = "webfetch"))]
+    #[tokio::test]
+    async fn a_cancelled_turn_stops_a_start_in_flight() {
+        let dir = crate::scratch::ScratchDir::scratch("jack-1053-cancel");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("stub bin dir");
+        write_stub(&bin.join("npm"), "#!/bin/sh\nsleep 8\nexit 0\n");
+        write_stub(&bin.join("npx"), "#!/bin/sh\nexit 0\n");
+        write_stub(&bin.join("node"), "#!/bin/sh\necho v22.12.0\nexit 0\n");
+        write_stub(
+            &bin.join("shell"),
+            &format!("#!/bin/sh\nprintf '%s' '{}'\n", bin.display()),
+        );
+
+        let watch = StartWatch {
+            notice: None,
+            // False for the first moments, then true: the poll must be READ, not merely stored.
+            cancelled: Some(std::sync::Arc::new(|| {
+                static SEEN: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 2
+            })),
+            bound: Duration::from_secs(30),
+        };
+        let saved = StubPath::install(&bin);
+        let started = Instant::now();
+        let result = start(None, &[], &watch).await;
+        let waited = started.elapsed();
+        drop(saved);
+
+        assert!(
+            waited < Duration::from_secs(6),
+            "a cancelled start must stop long before its 30 s bound: waited {waited:?}"
+        );
+        let err = result.expect_err("the start was cancelled");
+        assert!(
+            err.contains("turn was cancelled"),
+            "a stopped start must say it was stopped: {err}"
         );
     }
 
