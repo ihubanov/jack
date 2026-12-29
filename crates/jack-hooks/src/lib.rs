@@ -254,6 +254,21 @@ impl HooksConfig {
         self.0.get(event).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// The hooks of `event` whose matcher admits the payload's tool, flattened and in **configured
+    /// order** (#1056).
+    ///
+    /// The order is the config's, because both dispatch paths resolve verdicts by walking the
+    /// result slice in order — the first `Blocked` wins — so the winner must not depend on which
+    /// hook happened to finish first once they run side by side.
+    fn matching_hooks<'a>(&'a self, event: &str, payload: &Value) -> Vec<&'a Hook> {
+        let tool = payload.get("tool_name").and_then(Value::as_str);
+        self.for_event(event)
+            .iter()
+            .filter(|matcher| matcher_matches(matcher.matcher.as_deref(), tool))
+            .flat_map(|matcher| matcher.hooks.iter())
+            .collect()
+    }
+
     /// **Emit** an event on the bus: run its **command** hooks with `payload` (§3) on stdin and its
     /// **http** hooks with the same payload POSTed to their `url` (§4), fail-open (plan §5).
     ///
@@ -281,41 +296,33 @@ impl HooksConfig {
         cwd: &Path,
         transport: &dyn http::HttpTransport,
     ) -> Vec<HookOutcome> {
-        let matchers = self.for_event(event);
-        // One ordered walk over the config, dispatching each hook to ITS kind's runner, so hooks
-        // keep their configured order within an event. Running all commands and then all http
-        // would fire them out of order and (before the skip in `run_command_hooks`) report each
-        // http hook twice.
-        let mut out = Vec::new();
-        let tool = payload.get("tool_name").and_then(Value::as_str);
-        for matcher in matchers {
-            if !matcher_matches(matcher.matcher.as_deref(), tool) {
-                continue;
-            }
-            for hook in &matcher.hooks {
-                out.push(qualify(
-                    hook,
-                    if hook.kind == http::KIND {
-                        http::run_http_hook(hook, payload, transport, None)
-                    } else if hook.kind == prompt::KIND {
-                        // #572 §5 ruling 3: `emit` deliberately does NOT run a prompt hook. Its
-                        // contract is a fire-and-forget side effect, but this kind exists to produce a
-                        // **verdict**, which `emit` cannot return — running it here would spend a model
-                        // request nobody reads. It is dispatched by [`Self::decide`] instead, and the
-                        // skip says so rather than silently dropping the hook.
-                        prompt::skipped_in_emit()
-                    } else if hook.kind == agent::KIND {
-                        // Same ruling for `agent`, and a stronger version of the same waste: this kind
-                        // spends a whole tool-using sub-run. `emit` has nowhere to put its verdict, so
-                        // it is dispatched by [`Self::decide_with`] and skipped here by name.
-                        agent::skipped_in_emit()
-                    } else {
-                        run_one(hook, payload, cwd)
-                    },
-                ));
-            }
-        }
-        out
+        // #1056: one ordered pass over the config to collect the hooks that match, then those hooks
+        // run side by side and their outcomes come back in the SAME order they were configured in.
+        // Running all commands and then all http would fire them out of order and (before the skip
+        // in `run_command_hooks`) report each http hook twice.
+        let hooks = self.matching_hooks(event, payload);
+        run_together(&hooks, false, |hook| {
+            qualify(
+                hook,
+                if hook.kind == http::KIND {
+                    http::run_http_hook(hook, payload, transport, None)
+                } else if hook.kind == prompt::KIND {
+                    // #572 §5 ruling 3: `emit` deliberately does NOT run a prompt hook. Its
+                    // contract is a fire-and-forget side effect, but this kind exists to produce a
+                    // **verdict**, which `emit` cannot return — running it here would spend a model
+                    // request nobody reads. It is dispatched by [`Self::decide`] instead, and the
+                    // skip says so rather than silently dropping the hook.
+                    prompt::skipped_in_emit()
+                } else if hook.kind == agent::KIND {
+                    // Same ruling for `agent`, and a stronger version of the same waste: this kind
+                    // spends a whole tool-using sub-run. `emit` has nowhere to put its verdict, so
+                    // it is dispatched by [`Self::decide_with`] and skipped here by name.
+                    agent::skipped_in_emit()
+                } else {
+                    run_one(hook, payload, cwd)
+                },
+            )
+        })
     }
 
     /// **Decide** an event: run its `command`, `http` **and `prompt`** hooks in configured order
@@ -341,43 +348,36 @@ impl HooksConfig {
         prompt_transport: &dyn prompt::PromptTransport,
         agent_transport: &dyn agent::AgentTransport,
     ) -> Vec<HookOutcome> {
-        let matchers = self.for_event(event);
-        let mut out = Vec::new();
-        let tool = payload.get("tool_name").and_then(Value::as_str);
-        for matcher in matchers {
-            if !matcher_matches(matcher.matcher.as_deref(), tool) {
-                continue;
-            }
-            for hook in &matcher.hooks {
-                out.push(qualify(
-                    hook,
-                    if hook.kind == http::KIND {
-                        http::run_http_hook(hook, payload, http_transport, None)
-                    } else if hook.kind == prompt::KIND {
-                        prompt::run_prompt_hook(hook, payload, prompt_transport, None)
-                    } else if hook.kind == agent::KIND {
-                        // #572 §5: an `agent` hook is a tool-using **sub-run**. The driver that owns
-                        // the agent loop is supplied by the caller (it holds the provider and the tool
-                        // set); this crate only adapts it to the borrowed `Fn` shape the kind's
-                        // contract is written against. A caller with no agent loop passes
-                        // [`agent::AgentTransport`]'s refusal, which reports `Failed` (fail-open)
-                        // rather than judging the entry with a mechanism that is not what it asked
-                        // for.
-                        agent::run_agent_hook(
-                            hook,
-                            payload,
-                            &|hook, payload, timeout| {
-                                agent_transport.sub_run(hook, payload, timeout)
-                            },
-                            None,
-                        )
-                    } else {
-                        run_one(hook, payload, cwd)
-                    },
-                ));
-            }
-        }
-        out
+        // #1056: the same shape as `emit_with` — the matching hooks are collected in one ordered
+        // pass, run side by side, and their outcomes come back in configured order (a caller walks
+        // them and takes the first deny, so completion order would pick a winner at random).
+        let hooks = self.matching_hooks(event, payload);
+        run_together(&hooks, true, |hook| {
+            qualify(
+                hook,
+                if hook.kind == http::KIND {
+                    http::run_http_hook(hook, payload, http_transport, None)
+                } else if hook.kind == prompt::KIND {
+                    prompt::run_prompt_hook(hook, payload, prompt_transport, None)
+                } else if hook.kind == agent::KIND {
+                    // #572 §5: an `agent` hook is a tool-using **sub-run**. The driver that owns
+                    // the agent loop is supplied by the caller (it holds the provider and the tool
+                    // set); this crate only adapts it to the borrowed `Fn` shape the kind's
+                    // contract is written against. A caller with no agent loop passes
+                    // [`agent::AgentTransport`]'s refusal, which reports `Failed` (fail-open)
+                    // rather than judging the entry with a mechanism that is not what it asked
+                    // for.
+                    agent::run_agent_hook(
+                        hook,
+                        payload,
+                        &|hook, payload, timeout| agent_transport.sub_run(hook, payload, timeout),
+                        None,
+                    )
+                } else {
+                    run_one(hook, payload, cwd)
+                },
+            )
+        })
     }
 
     /// [`Self::decide_with`] over the built-in HTTP transport.
@@ -1127,6 +1127,181 @@ fn short(command: &str) -> String {
 /// Longest command excerpt [`short`] keeps.
 const SHORT_COMMAND_CHARS: usize = 120;
 
+/// Run `hooks` **at the same time** and return their outcomes in **configured order** (#1056).
+///
+/// The walk used to run one hook after the other, and the cost was the SUM: 12 `PreToolUse` hooks
+/// on a lane measured 3.2 s in sum and the tool call took about that long, so every small command
+/// (`grep`, `ls`, `cat`) cost 3 to 5 s against 0.03 s for the same command in a shell — a session
+/// with 1000 commands lost an hour. Nothing in a hook's contract needs the hook before it to have
+/// finished: each one reads the same payload on stdin and writes its own verdict.
+///
+/// **Order is kept** because a caller resolves the verdicts by walking them (`Blocked` before
+/// `Approved`, first deny wins), and a result set in completion order would make the winning deny
+/// depend on which script happened to run faster. Each hook keeps **its own** timeout, enforced
+/// inside its runner, so a slow hook bounds itself and never the whole event.
+///
+/// **What a hook may no longer assume.** The outcomes keep their configured order, but two hooks of
+/// the SAME event no longer *finish* one after the other: a `SessionStart` hook that prepares a file
+/// for the next hook of that event can be read before it has written it. The format promises this
+/// — its documentation says the matching hooks of an event "run in parallel" — so hooks of one
+/// event must stand on their own. Width is bounded and a hook's clock starts when it starts, the
+/// same way, so at most `available_parallelism` hooks of the event are in flight at once.
+///
+/// **A lost verdict is a lost deny.** Before #1056 a hook runner panicked on the caller's own
+/// thread, so the panic unwound out of `pre_tool_use_gate`, out of `run_tool_guarded` and past the
+/// tool: nothing caught it between the gate and the call (`catch_unwind` appears in `jack-core` for
+/// the sufficiency judge only), so the tool did **not** run. On the gate path that must keep
+/// holding — a forbidden command must not execute because a script panicked — so an empty slot is a
+/// [`HookOutcome::Blocked`] there, named after the hook. Every other event is a side effect whose
+/// panic may pass, and stays [`HookOutcome::Failed`].
+/// The two ways a hook comes back with no verdict of its own.
+///
+/// **`rust_panic`** is a hook whose runner unwound, caught by [`drain_queue`] around that ONE hook.
+/// **The empty slot** is the last net under it: a slot no worker ever filled, so the honest word is
+/// "never ran" rather than "panicked" — after the catch in the worker the only way to strand a hook
+/// is the inline path or width 1 dying before it is reached.
+///
+/// On the gate path both deny; a forbidden command must not execute because a script broke. Every
+/// other event is a side effect whose panic may pass, and stays [`HookOutcome::Failed`].
+fn lost_slot(hook: &Hook, deny: bool, rust_panic: bool) -> HookOutcome {
+    let what = if rust_panic { "panicked" } else { "never ran" };
+    if deny {
+        HookOutcome::Blocked {
+            reason: format!(
+                "hook `{}` {what} while judging; the call is refused rather than run unguarded",
+                hook_name(hook)
+            ),
+            hook: Some(hook_name(hook)),
+        }
+    } else {
+        HookOutcome::Failed {
+            reason: format!("hook `{}` {what} (fail-open: continuing)", hook_name(hook)),
+        }
+    }
+}
+
+/// Run the hooks **side by side**, at most [`width`](run_together_with) at a time.
+fn run_together<F>(hooks: &[&Hook], deny_on_panic: bool, per_hook: F) -> Vec<HookOutcome>
+where
+    F: Fn(&Hook) -> HookOutcome + Sync + Send,
+{
+    let width = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    run_together_with(
+        hooks,
+        deny_on_panic,
+        width,
+        spawn_inline_on_refusal,
+        &per_hook,
+    )
+}
+
+/// How a scoped worker is started. A **function** rather than `Scope::spawn` so a test can supply a
+/// spawner that always refuses and drive the inline path.
+type ScopedSpawn = for<'s, 'e> fn(
+    &'s std::thread::Scope<'s, 'e>,
+    Box<dyn FnMut() + Send + 's>,
+) -> Option<std::thread::ScopedJoinHandle<'s, ()>>;
+
+/// Start `work` on its own thread, `None` when the system gives none.
+fn spawn_inline_on_refusal<'s, 'e>(
+    scope: &'s std::thread::Scope<'s, 'e>,
+    work: Box<dyn FnMut() + Send + 's>,
+) -> Option<std::thread::ScopedJoinHandle<'s, ()>> {
+    std::thread::Builder::new().spawn_scoped(scope, work).ok()
+}
+
+/// Run `hooks` at most `width` at a time, keeping their outcomes in **configured order**.
+///
+/// **Width is bounded by the machine** ([`available_parallelism`]). Serially every hook had the
+/// machine to itself; twelve Python starts at once on a laptop that is 95 % busy then compete, and
+/// a hook that comes back at its 10 s timeout is read as "fail-open: continuing" when what ran out
+/// was the machine, not the hook. The queue also makes the bound honest: a hook's clock starts when
+/// **it** starts, never while it waits for a worker.
+///
+/// **No thread to be had is not a failure.** `Scope::spawn` panics when the system refuses one —
+/// inside the gate, on a lane already at its thread limit — so the workers are started through
+/// [`std::thread::Builder::spawn_scoped`], whose `Err` runs the remaining queue inline on the
+/// calling thread. The verdicts are then serial, which is what the event cost before, rather than a
+/// session falling over.
+fn run_together_with<F>(
+    hooks: &[&Hook],
+    deny_on_panic: bool,
+    width: usize,
+    spawn: ScopedSpawn,
+    per_hook: &F,
+) -> Vec<HookOutcome>
+where
+    F: Fn(&Hook) -> HookOutcome + Sync + Send,
+{
+    let mut slots: Vec<Option<HookOutcome>> = Vec::new();
+    slots.resize_with(hooks.len(), || None);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next_cursor = &next;
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, HookOutcome)>();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        while handles.len() < width.min(hooks.len()) {
+            let tx = tx.clone();
+            let work =
+                Box::new(move || drain_queue(hooks, next_cursor, per_hook, deny_on_panic, &tx));
+            match spawn(scope, work) {
+                Some(handle) => handles.push(handle),
+                None => break,
+            }
+        }
+        // The system gave no thread at all: the queue runs here, serially — what the event cost
+        // before — rather than the gate giving up its verdict.
+        if handles.is_empty() {
+            drain_queue(hooks, next_cursor, per_hook, deny_on_panic, &tx);
+        }
+        // Everything a worker could send has been sent once its copy of the sender is gone, so
+        // this ends; a worker still in flight has already taken its hook from the queue.
+        drop(tx);
+        for (index, outcome) in rx.iter() {
+            slots[index] = Some(outcome);
+        }
+        // Joined, not merely dropped: a dropped scoped handle re-panics at scope end instead of
+        // leaving the slot empty, and the whole point is that an empty slot becomes the verdict.
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+    hooks
+        .iter()
+        .zip(slots)
+        .map(|(hook, slot)| slot.unwrap_or_else(|| lost_slot(hook, deny_on_panic, false)))
+        .collect()
+}
+
+/// Take hooks from the shared cursor until it is empty. Several workers share one cursor, so a
+/// refused spawn costs width and nothing else.
+///
+/// **A panic is one hook's, not the worker's.** `per_hook` runs under
+/// [`std::panic::catch_unwind`]: unwound, it would end the worker and — on the inline path, and at
+/// width 1, where the worker IS the caller — strand every hook behind it with no verdict at all,
+/// and the empty-slot net would then call the healthy ones "panicked" too. Caught, the panicking
+/// hook takes its own verdict ([`lost_slot`]) and the worker carries on with the next.
+fn drain_queue<F>(
+    hooks: &[&Hook],
+    next: &std::sync::atomic::AtomicUsize,
+    per_hook: &F,
+    deny_on_panic: bool,
+    tx: &std::sync::mpsc::Sender<(usize, HookOutcome)>,
+) where
+    F: Fn(&Hook) -> HookOutcome + Sync + Send,
+{
+    loop {
+        let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let Some(hook) = hooks.get(index) else { return };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| per_hook(hook)))
+            .unwrap_or_else(|_| lost_slot(hook, deny_on_panic, true));
+        // A closed receiver only means the walk is over and its verdict cannot matter.
+        let _ = tx.send((index, outcome));
+    }
+}
+
 /// Run a single hook entry with its configured timeout.
 fn run_one(hook: &Hook, payload: &Value, cwd: &Path) -> HookOutcome {
     run_one_with_timeout(
@@ -1404,6 +1579,28 @@ mod tests {
         let d = std::env::temp_dir().join(format!("jack-hooks-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&d);
         d
+    }
+
+    /// Two transports that answer nothing, for the tests that only care about `command` hooks.
+    struct NoPrompt;
+
+    impl prompt::PromptTransport for NoPrompt {
+        fn judge(&self, _s: &str, _u: &str, _t: Duration) -> Result<String, String> {
+            Err("no model".into())
+        }
+    }
+
+    struct NoAgent;
+
+    impl agent::AgentTransport for NoAgent {
+        fn sub_run(
+            &self,
+            _hook: &Hook,
+            _payload: &Value,
+            _timeout: Duration,
+        ) -> Result<Option<agent::AgentVerdict>, String> {
+            Err("no agent loop".into())
+        }
     }
 
     #[test]
@@ -2244,6 +2441,342 @@ mod tests {
             serde_json::from_str(std::fs::read_to_string(&out_file).unwrap().trim()).unwrap();
         assert_eq!(back["hook_event_name"], "SubagentStart");
         assert_eq!(back["agent_type"], "general-purpose");
+    }
+
+    /// #1056: hooks of one event run **side by side** — judged by a handshake, not by the clock.
+    ///
+    /// Measured on a lane: 12 `PreToolUse` hooks summed 3.2 s, so every `grep`/`ls`/`cat` cost 3 to
+    /// 5 s against 0.03 s in a shell. A wall-clock bound is exactly the kind #953 is removing, so
+    /// each hook writes its own file and waits for the **other's**: that ends only if both are
+    /// running at once, and on the serial walk the first one hangs into its 10 s bound (RED).
+    #[test]
+    fn hooks_of_one_event_run_side_by_side() {
+        let dir = tmp();
+        for name in ["hs-a", "hs-b"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        let cfg: HooksConfig = serde_json::from_value(json!({
+            "PreToolUse": [ { "hooks": [
+                { "type": "command", "timeout": 10,
+                  "command": "touch hs-a; until [ -f hs-b ]; do sleep 0.05; done; echo one" },
+                { "type": "command", "timeout": 10,
+                  "command": "touch hs-b; until [ -f hs-a ]; do sleep 0.05; done; echo two" }
+            ] } ]
+        }))
+        .unwrap();
+        let outcomes = cfg.emit(PRE_TOOL_USE, &json!({}), &dir);
+        assert_eq!(
+            outcomes,
+            vec![
+                HookOutcome::Ok {
+                    stdout: "one\n".into()
+                },
+                HookOutcome::Ok {
+                    stdout: "two\n".into()
+                },
+            ],
+            "both hooks see each other's file: neither timed out waiting"
+        );
+    }
+
+    /// The order rule by handshake: the FIRST configured hook completes last, because it waits for
+    /// the second hook's file before it prints. A completion-ordered result set would come back
+    /// `[second, first]`, and that is what the first deny would win by.
+    #[test]
+    fn the_configured_order_holds_even_when_the_first_finishes_last() {
+        let dir = tmp();
+        for name in ["ord-a", "ord-b"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        let cfg: HooksConfig = serde_json::from_value(json!({
+            "PreToolUse": [ { "hooks": [
+                { "type": "command", "timeout": 10,
+                  "command": "until [ -f ord-b ]; do sleep 0.05; done; echo first" },
+                { "type": "command", "timeout": 10, "command": "touch ord-b; echo second" }
+            ] } ]
+        }))
+        .unwrap();
+        let outcomes = cfg.emit(PRE_TOOL_USE, &json!({}), &dir);
+        assert_eq!(
+            outcomes,
+            vec![
+                HookOutcome::Ok {
+                    stdout: "first\n".into()
+                },
+                HookOutcome::Ok {
+                    stdout: "second\n".into()
+                },
+            ],
+            "the first configured hook stays first although it finished last"
+        );
+    }
+
+    /// The system refusing a thread is not a lost verdict. `Scope::spawn` would have panicked —
+    /// on a lane at its thread limit, inside the gate — so a refused spawn runs the queue inline on
+    /// the calling thread and every verdict is still produced.
+    #[test]
+    fn a_refused_thread_still_produces_every_verdict() {
+        fn no_threads<'s, 'e>(
+            _scope: &'s std::thread::Scope<'s, 'e>,
+            _work: Box<dyn FnMut() + Send + 's>,
+        ) -> Option<std::thread::ScopedJoinHandle<'s, ()>> {
+            None
+        }
+        let dir = tmp();
+        let hooks = [
+            Hook {
+                kind: "command".into(),
+                command: Some("echo one".into()),
+                url: None,
+                headers: None,
+                prompt: None,
+                timeout: Some(10),
+                probe_paths: Vec::new(),
+                plugin: None,
+            },
+            Hook {
+                kind: "command".into(),
+                command: Some("echo two".into()),
+                url: None,
+                headers: None,
+                prompt: None,
+                timeout: Some(10),
+                probe_paths: Vec::new(),
+                plugin: None,
+            },
+        ];
+        let refs: Vec<&Hook> = hooks.iter().collect();
+        let outcomes = run_together_with(&refs, true, 8, no_threads, &|hook| {
+            run_one(hook, &json!({}), &dir)
+        });
+        assert_eq!(
+            outcomes,
+            vec![
+                HookOutcome::Ok {
+                    stdout: "one\n".into()
+                },
+                HookOutcome::Ok {
+                    stdout: "two\n".into()
+                },
+            ],
+            "the inline fallback ran both, in order"
+        );
+    }
+
+    /// A panicking runner is a lost verdict, so it must not be a lost DENY on the gate path. The
+    /// panic is caught around THAT hook, so its own slot becomes a [`HookOutcome::Blocked`] naming
+    /// it, and the walk carries on. Every other event is a side effect, so there it stays
+    /// [`HookOutcome::Failed`] (fail-open).
+    #[test]
+    fn a_panicking_runner_denies_on_the_gate_path_and_fails_elsewhere() {
+        let mk = |command: &str| Hook {
+            kind: "command".into(),
+            command: Some(command.to_owned()),
+            url: None,
+            headers: None,
+            prompt: None,
+            timeout: Some(10),
+            probe_paths: Vec::new(),
+            plugin: None,
+        };
+        // The first hook's runner falls over; the second still answers, so the slot is the only
+        // thing missing and the outcome proves what the walk did with it.
+        let hooks = [mk("boom"), mk("fine")];
+        let refs: Vec<&Hook> = hooks.iter().collect();
+        let panicky = |hook: &Hook| -> HookOutcome {
+            if hook.command.as_deref() == Some("boom") {
+                panic!("the runner fell over");
+            }
+            HookOutcome::Ok {
+                stdout: "fine\n".into(),
+            }
+        };
+
+        // Gate path: the lost slot is a deny that names its hook (`command` here: a bare word has
+        // no path to name it by, so the kind is the fallback).
+        let gate = run_together_with(&refs, true, 8, spawn_inline_on_refusal, &panicky);
+        assert!(
+            matches!(&gate[0], HookOutcome::Blocked { reason, hook }
+                if reason.contains("panicked") && hook.is_some()),
+            "a panicking judge must deny the call, named: {gate:?}"
+        );
+        assert!(
+            matches!(&gate[1], HookOutcome::Ok { .. }),
+            "the other hook still answered: {gate:?}"
+        );
+
+        // Any other event: the same lost slot fails open instead.
+        let side = run_together_with(&refs, false, 8, spawn_inline_on_refusal, &panicky);
+        assert!(
+            matches!(&side[0], HookOutcome::Failed { reason } if reason.contains("panicked")),
+            "a side-effect event fails open: {side:?}"
+        );
+    }
+
+    /// Width 1: ONE worker takes them one at a time, so an unwound panic would end the only worker
+    /// and strand the four behind it with no verdict at all — and the empty-slot net would then
+    /// call the healthy ones "panicked" too. Caught around the hook, the panic is slot 0's own deny
+    /// and all four others still run and carry their own verdicts.
+    #[test]
+    fn a_panic_at_width_one_strands_no_later_hook() {
+        let hooks: Vec<Hook> = ["boom", "b", "c", "d", "e"]
+            .iter()
+            .map(|c| Hook {
+                kind: "command".into(),
+                command: Some((*c).to_owned()),
+                url: None,
+                headers: None,
+                prompt: None,
+                timeout: Some(10),
+                probe_paths: Vec::new(),
+                plugin: None,
+            })
+            .collect();
+        let refs: Vec<&Hook> = hooks.iter().collect();
+        let ran = std::sync::Mutex::new(Vec::<String>::new());
+        let per_hook = |hook: &Hook| -> HookOutcome {
+            let command = hook.command.clone().unwrap();
+            ran.lock().unwrap().push(command.clone());
+            if command == "boom" {
+                panic!("the runner fell over");
+            }
+            HookOutcome::Ok {
+                stdout: format!("{command}\n"),
+            }
+        };
+
+        let gate = run_together_with(&refs, true, 1, spawn_inline_on_refusal, &per_hook);
+        assert!(
+            matches!(&gate[0], HookOutcome::Blocked { reason, .. } if reason.contains("panicked")),
+            "the panicking hook denies, as its OWN slot: {gate:?}"
+        );
+        for (index, name) in ["b", "c", "d", "e"].iter().enumerate() {
+            assert!(
+                matches!(&gate[index + 1], HookOutcome::Ok { stdout }
+                    if stdout == &format!("{name}\n")),
+                "hook {name} carries its OWN verdict, not a 'panicked' one: {gate:?}"
+            );
+        }
+        assert_eq!(
+            ran.lock().unwrap().len(),
+            5,
+            "every hook ran, the four behind the panic included"
+        );
+    }
+
+    /// A spawner that refuses every thread AND a first runner that panics: the inline path must not
+    /// let the panic unwind out of `run_together_with`, and must reach the same verdicts.
+    #[test]
+    fn a_refused_thread_and_a_panic_still_produce_every_other_verdict() {
+        fn no_threads<'s, 'e>(
+            _scope: &'s std::thread::Scope<'s, 'e>,
+            _work: Box<dyn FnMut() + Send + 's>,
+        ) -> Option<std::thread::ScopedJoinHandle<'s, ()>> {
+            None
+        }
+        let hooks: Vec<Hook> = ["boom", "b", "c", "d", "e"]
+            .iter()
+            .map(|c| Hook {
+                kind: "command".into(),
+                command: Some((*c).to_owned()),
+                url: None,
+                headers: None,
+                prompt: None,
+                timeout: Some(10),
+                probe_paths: Vec::new(),
+                plugin: None,
+            })
+            .collect();
+        let refs: Vec<&Hook> = hooks.iter().collect();
+        let per_hook = |hook: &Hook| -> HookOutcome {
+            let command = hook.command.clone().unwrap();
+            if command == "boom" {
+                panic!("the runner fell over inline");
+            }
+            HookOutcome::Ok {
+                stdout: format!("{command}\n"),
+            }
+        };
+
+        let gate = run_together_with(&refs, true, 1, no_threads, &per_hook);
+        assert!(
+            matches!(&gate[0], HookOutcome::Blocked { .. }),
+            "the caller's own thread survives the panic: {gate:?}"
+        );
+        for (index, name) in ["b", "c", "d", "e"].iter().enumerate() {
+            assert!(
+                matches!(&gate[index + 1], HookOutcome::Ok { stdout } if stdout == &format!("{name}\n")),
+                "hook {name} still ran inline after the panic: {gate:?}"
+            );
+        }
+    }
+
+    /// The same walk on a side-effect event: the lost slot fails open, and the later hooks still run
+    /// rather than being stranded behind it.
+    #[test]
+    fn a_side_effect_event_still_runs_the_hooks_behind_a_panic() {
+        let hooks: Vec<Hook> = ["boom", "b", "c"]
+            .iter()
+            .map(|c| Hook {
+                kind: "command".into(),
+                command: Some((*c).to_owned()),
+                url: None,
+                headers: None,
+                prompt: None,
+                timeout: Some(10),
+                probe_paths: Vec::new(),
+                plugin: None,
+            })
+            .collect();
+        let refs: Vec<&Hook> = hooks.iter().collect();
+        let ran = std::sync::Mutex::new(Vec::<String>::new());
+        let per_hook = |hook: &Hook| -> HookOutcome {
+            let command = hook.command.clone().unwrap();
+            ran.lock().unwrap().push(command.clone());
+            if command == "boom" {
+                panic!("the runner fell over");
+            }
+            HookOutcome::Ok {
+                stdout: format!("{command}\n"),
+            }
+        };
+
+        let side = run_together_with(&refs, false, 1, spawn_inline_on_refusal, &per_hook);
+        assert!(
+            matches!(&side[0], HookOutcome::Failed { reason } if reason.contains("panicked")),
+            "a side-effect event fails open: {side:?}"
+        );
+        for (index, name) in ["b", "c"].iter().enumerate() {
+            assert!(
+                matches!(&side[index + 1], HookOutcome::Ok { stdout } if stdout == &format!("{name}\n")),
+                "hook {name} still ran: {side:?}"
+            );
+        }
+        assert_eq!(ran.lock().unwrap().len(), 3, "all three ran");
+    }
+
+    /// The same rule on the verdict path, where order decides the ANSWER: the first configured deny
+    /// wins even when it finishes last. It sleeps 400 ms against its neighbour's zero, so completion
+    /// order would put the second reason first.
+    #[test]
+    fn the_first_configured_deny_wins_even_when_it_finishes_last() {
+        let dir = tmp();
+        let cfg: HooksConfig = serde_json::from_value(json!({
+            "PreToolUse": [ { "hooks": [
+                { "type": "command", "command": "sleep 0.4; echo '{\"decision\":\"block\",\"reason\":\"first says no\"}'", "timeout": 10 },
+                { "type": "command", "command": "echo '{\"decision\":\"block\",\"reason\":\"second says no\"}'", "timeout": 10 }
+            ] } ]
+        }))
+        .unwrap();
+        let outcomes = cfg.decide(PRE_TOOL_USE, &json!({}), &dir, &NoPrompt, &NoAgent);
+        let reasons: Vec<&str> = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                HookOutcome::Blocked { reason, .. } => Some(reason.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, vec!["first says no", "second says no"]);
     }
 
     /// #283: the emitted `PostToolUse.tool_response` for a Bash call is the structured outcome
