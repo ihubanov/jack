@@ -444,10 +444,7 @@ mod tests {
 
     /// Serialises the env-var writes (`JACK_CONFIG_DIR`) these tests share.
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-        static GUARD: Mutex<()> = Mutex::new(());
-        GUARD
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::plugin_cmd::tests::process_lock()
     }
 
     /// A fresh config home under the test temp dir, unique per test name, with the work directory

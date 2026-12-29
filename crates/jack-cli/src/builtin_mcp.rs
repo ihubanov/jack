@@ -1554,9 +1554,12 @@ mod tests {
     use super::*;
     use jack_tools::Tool;
 
-    /// Serialises every case that reads or writes `VERSION_ENV`. Tests in one binary run in
-    /// parallel, so without this the two spec cases race on a process-global.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// #953: the binary's shared process lock. `VERSION_ENV`, `MCP_PROBE_LOG`, `BOUND_MS_ENV` and
+    /// the config home are all process-global, and a lock private to this module only ever
+    /// serialised this module against itself.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::plugin_cmd::tests::process_lock()
+    }
 
     /// #82: exactly the `playwright_*` family gets the implicit session. A session tool must not
     /// (the implicit create would answer an explicit `create_session` with a second one), and a
@@ -1598,9 +1601,7 @@ mod tests {
     /// while `@latest` re-resolves the tag on each start.
     #[test]
     fn the_launch_floats_on_latest() {
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         let manifest: Value = serde_json::from_str(SQUIRE_MANIFEST).unwrap();
         assert!(manifest.get("version").is_none(), "no invented version");
         std::env::remove_var(VERSION_ENV);
@@ -1633,9 +1634,7 @@ mod tests {
     /// one observes the other's value — a flaky failure that looks like a logic bug.
     #[test]
     fn the_version_override_pins_a_release() {
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         std::env::set_var(VERSION_ENV, "1.31.2");
         assert_eq!(resolved_pin().as_deref(), Some("1.31.2"));
         assert_eq!(launch_spec(), "@sniffski/squire@1.31.2");
@@ -1675,9 +1674,7 @@ mod tests {
         );
 
         // A scoped env carrying NO pin must not inherit the process one.
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         std::env::set_var(VERSION_ENV, "1.31.2");
         let mut path_only = std::collections::BTreeMap::new();
         path_only.insert("PATH".to_string(), "/usr/bin".to_string());
@@ -1893,6 +1890,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
+        let _guard = env_lock();
         std::env::set_var("MCP_PROBE_LOG", &log);
         let inits = || {
             std::fs::read_to_string(&log)
@@ -2703,9 +2701,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             eprintln!("SKIP (#1057): no node on this runner");
             return;
         };
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         std::env::set_var(jack_tools::start_watch::BOUND_MS_ENV, "1000");
 
         let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));
@@ -2751,9 +2747,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             eprintln!("SKIP (#1057): no node on this runner");
             return;
         };
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         std::env::set_var(jack_tools::start_watch::BOUND_MS_ENV, "1000");
 
         let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));
@@ -2792,9 +2786,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             eprintln!("SKIP (#1057): no node on this runner");
             return;
         };
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = env_lock();
         std::env::set_var(jack_tools::start_watch::BOUND_MS_ENV, "1000");
 
         let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));

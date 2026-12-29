@@ -29621,6 +29621,9 @@ mod tests {
     /// why the sweep count — not `pending` — is what this asserts.
     #[tokio::test]
     async fn a_round_that_sweeps_an_expired_lease_puts_the_sweep_count_on_the_line() {
+        // #953: the same process cell every other row here moves, under the SAME lock, so the read
+        // of `saved` and the write below cannot interleave with a neighbour's.
+        let _serial = pool_lock();
         let saved: Vec<(String, Option<String>)> = ["JACK_GRAPH", "JACK_GRAPH_MAX_WORKERS"]
             .iter()
             .map(|key| (key.to_string(), std::env::var(key).ok()))

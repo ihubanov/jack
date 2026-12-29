@@ -1266,8 +1266,6 @@ pub(crate) mod tests {
 
     /// One process-wide lock for this module's env-mutating tests.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::plugin_cmd::tests::process_lock()
     }
 }

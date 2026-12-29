@@ -14931,6 +14931,7 @@ mod tests {
         tasks: &jack_core::TaskRegistry,
         journal: Option<&jack_graph::Journal>,
     ) -> jack_graph::workers::StopFacts {
+        let _serial = jack_graph::workers::test_serial();
         let ui = RecordingUi::default();
         let monitors = crate::monitor_relay::MonitorRelay::new(
             &std::env::temp_dir().join("jack-1044-scratch"),

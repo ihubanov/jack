@@ -8492,10 +8492,9 @@ mod engine_tests {
     /// Serializes the tests that touch process-global env (`JACK_PERM_DENY` / `JACK_PERM_ASK`).
     /// `env` is process-wide and the harness runs tests on parallel threads, so without this a
     /// sibling's `set_var` leaks into a test that asserts *no* rule is in force.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// #953: the binary's shared process lock.
     fn env_guard() -> std::sync::MutexGuard<'static, ()> {
-        ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+        crate::plugin_cmd::tests::process_lock()
     }
 
     /// #699 note 2 follow-up: the SHIPPED DEFAULT of `JACK_SETTLE_CAP_SECS` is the 300 s stall
