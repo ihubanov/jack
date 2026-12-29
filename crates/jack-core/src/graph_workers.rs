@@ -171,6 +171,10 @@ fn is_dispatchable(graph: &Graph, id: &str) -> bool {
 /// * a row that is not dispatchable but not settled (`running`, `paused`, `blocked`) is not taken,
 ///   but it still holds its place, so the walk stops there. That is rule 3: a row moved to the
 ///   background is still running, which is exactly why it must not lose its place.
+/// * a row the lead is HOLDING (#1059) is not in `ready`, so it is not taken either — but a hold is
+///   not a finish, so it keeps its place exactly like the row above: whatever the plan put behind it
+///   waits for the lead's own close. (A held READER still bands with its neighbours, as any reader
+///   does, so an unrelated row beside it is not lost to the hold.)
 ///
 /// A row whose process is *gone* is the deadlock to watch. It cannot hold for ever because it is
 /// parked `Paused` and the resume path re-opens it ([`crate::graph_workers`] callers, #970's `^K`
@@ -248,6 +252,69 @@ fn stale_filtered(graph: &Graph, ready: Vec<String>) -> Vec<String> {
     ready.into_iter().filter(|id| !stale.contains(id)).collect()
 }
 
+/// **#1059**: hold back the `ready` rows whose own text contains a command the LEAD has already run
+/// successfully in this turn, and drop them from the frontier.
+///
+/// The defect, with no sentence to the model: the lead writes its rows and runs the commands itself
+/// in the same reply, the row stays `Open` in the journal, and the pool then claims it and pays a
+/// helper to run the byte-identical line again. #953 measured that as its largest single cause.
+///
+/// **A hold is not a settle.** The row is NOT marked `Done` and no evidence is written, because code
+/// cannot tell from prose whether the row wants more than its command: `Add a row for X and run
+/// `cargo test -p y`` is as settled by the lead's run of `cargo test -p y` as `run `cargo test -p y``
+/// is, and only the lead knows which it wrote. So the row is left to the LEAD, who ran it and closes
+/// it by its own `TodoWrite`, or does the rest of it. The end-of-turn open-row check is what keeps it
+/// from being forgotten — [`crate::done_rows::unstarted_rows`] still lists a held row, because an
+/// open row is exactly what it lists.
+///
+/// Narrow by construction, and each narrowing is one of the issue's controls:
+///
+/// * only a command the row's text CONTAINS, whole, on a word border at both ends — no backticks
+///   needed ([`crate::claims::held_by_lead`]), and containment alone is not equality, so a row
+///   naming `cargo test -p jack` is not held by `cargo test -p jack-perm`;
+/// * only a call at least two words long, never an echo and never a failed one — those bars are
+///   [`crate::claims::LeadCommand::from_calls`]'s;
+/// * only a FRESH one — a write after the call may have invalidated what it showed, so the row is
+///   offered to a helper as before (#1039's look);
+/// * the row's own TEXT is read, never the call's output, so a `cat` of a script holding the line
+///   settles nothing on its own.
+///
+/// A row the lead is holding itself is INCLUDED, not skipped: `ready_subtasks` excludes only terminal
+/// states, so a row the lead set `in_progress` (journalled `Running`) is offered and claimed again.
+/// That is the second half of the defect, and where the lead has already run the command it is held
+/// here like any other.
+fn held_by_the_lead(
+    graph: &Graph,
+    ready: Vec<String>,
+    commands: &[crate::claims::LeadCommand],
+) -> Vec<String> {
+    if commands.is_empty() {
+        return ready;
+    }
+    let held = held_rows(graph, &ready, commands);
+    ready.into_iter().filter(|id| !held.contains(id)).collect()
+}
+
+/// The held rows themselves, not the frontier with them taken out.
+///
+/// A held row is NOT a finished one, so the round walk needs no notion of a hold at all: the row stays
+/// in its place as any open row does, and the walk stops on it wherever it would stop on an open row.
+/// That is the barrier, and it is why nothing behind a held row starts while the lead still has it.
+fn held_rows(
+    graph: &Graph,
+    ready: &[String],
+    commands: &[crate::claims::LeadCommand],
+) -> Vec<String> {
+    if commands.is_empty() {
+        return Vec::new();
+    }
+    ready
+        .iter()
+        .filter(|id| crate::claims::held_by_lead(&row_text(graph, id), commands))
+        .cloned()
+        .collect()
+}
+
 /// Work every ready subtask in `journal`'s graph, one round at a time, with a pool sized per round
 /// by [`safe_round`] and bounded by the operator's cap (#609).
 ///
@@ -275,7 +342,7 @@ pub fn run_ready<F>(
 where
     F: Fn(&str) -> Result<Spent, Failure> + Sync,
 {
-    run_ready_with_cancel(journal, claims_dir, execute, None, None)
+    run_ready_with_cancel(journal, claims_dir, execute, None, None, &[])
 }
 
 /// #744: [`run_ready`] with a cancel flag the caller can set to stop the pool claiming new rows.
@@ -290,6 +357,10 @@ fn run_ready_with_cancel<F>(
     cancel: Option<&AtomicBool>,
     // #953: the stop cell the round's workers ask — the agent's own, or `None` for the process one.
     hold: Option<&jack_graph::workers::PoolHold>,
+    // #1059: the lead's own commands this turn, in the short shape the hold rule reads — NOT the
+    // calls themselves, whose input and output texts are megabytes since #1055. Empty for a caller
+    // with no lead (`run_ready`), which holds nothing.
+    lead: &[crate::claims::LeadCommand],
 ) -> Result<RunReport, PoolError>
 where
     F: Fn(&str) -> Result<Spent, Failure> + Sync,
@@ -301,7 +372,14 @@ where
     // trusted to have been applied at the arrival because the pool is also reached on turns that
     // never run the planner seam (a resumed session's first request returns before it, by design)
     // and against graphs whose brief was written by an older build.
-    let ready = stale_filtered(&graph, ready_subtasks(&graph));
+    let mut ready = stale_filtered(&graph, ready_subtasks(&graph));
+    // #1059: the ONE place the pool picks its next rows, and the last point before a helper is paid.
+    // A row carrying a command the lead already ran in this turn is held here and never offered. The
+    // row is NOT settled — it stays open and to the lead (see `held_by_the_lead`); the pool's own
+    // frontier is all that changes, so there is no second filter to keep in step and no state to undo
+    // if the lead does more.
+    let held = held_rows(&graph, &ready, lead);
+    ready.retain(|id| !held.contains(id));
     // Nothing ready is not a failure, and it is not worth standing up a pool to prove it: the
     // scope, the sweep and the worker threads all cost more than the answer.
     if ready.is_empty() {
@@ -333,7 +411,8 @@ where
     // (the round is built off a fresh one so a claim sweep in between cannot make it stale), and a
     // filter applied to the first but not this one would be an empty guard: the rows the early
     // return excluded would come straight back and the round would be built from them.
-    let ready_now = stale_filtered(&graph, ready_subtasks(&graph));
+    let fresh = ready_subtasks(&graph);
+    let ready_now = stale_filtered(&graph, held_by_the_lead(&graph, fresh, lead));
     let round = safe_round(&graph, &ready_now);
     let total = if round.is_empty() {
         // Every ready row is already held by another worker; the frontier waits, it is not lost.
@@ -2084,6 +2163,10 @@ pub fn spawn_graph_workers(
     claims_dir: PathBuf,
     execute: GraphExecute,
     hold: Option<std::sync::Arc<jack_graph::workers::PoolHold>>,
+    // #1059: the lead's commands so far, OWNED because the round runs on its own thread — and short,
+    // because a `ToolCall` carries megabytes of input and output since #1055 and the rule opens
+    // neither. Built once by the caller from the turn's call log.
+    lead: Vec<crate::claims::LeadCommand>,
 ) -> BackgroundRound {
     let captured_origin = jack_perm::peer_origin::capture();
     let state = std::sync::Arc::new(RoundState {
@@ -2104,6 +2187,7 @@ pub fn spawn_graph_workers(
             Some(cancel),
             captured_origin,
             hold.as_deref(),
+            &lead,
         )
         .ok();
         *thread_state
@@ -2148,7 +2232,7 @@ pub fn run_graph_workers(
     // because that is where the turn's real scope is installed. `run_graph_workers` is synchronous,
     // so its caller is the thread that holds it.
     let captured = jack_perm::peer_origin::capture();
-    run_graph_workers_with_cancel(journal, claims_dir, execute, None, captured, None)
+    run_graph_workers_with_cancel(journal, claims_dir, execute, None, captured, None, &[])
 }
 
 /// #953: [`run_graph_workers`] asking `hold` for the stop instead of the process-wide cell. The
@@ -2160,9 +2244,19 @@ pub fn run_graph_workers_held(
     execute: impl Fn(&str, &str, Option<Vec<String>>, Option<crate::agents::Isolation>) -> SubtaskRun
         + Sync,
     hold: &jack_graph::workers::PoolHold,
+    // #1059: the lead's own commands, so a row the lead already ran is held instead of dispatched.
+    lead: &[crate::claims::LeadCommand],
 ) -> Result<RunReport, PoolError> {
     let captured = jack_perm::peer_origin::capture();
-    run_graph_workers_with_cancel(journal, claims_dir, execute, None, captured, Some(hold))
+    run_graph_workers_with_cancel(
+        journal,
+        claims_dir,
+        execute,
+        None,
+        captured,
+        Some(hold),
+        lead,
+    )
 }
 
 /// #744: [`run_graph_workers`] with a cancel flag the round's owner can set to stop new claims.
@@ -2188,6 +2282,9 @@ pub(crate) fn run_graph_workers_with_cancel(
     )>,
     // #953: the stop cell the round's workers ask — the agent's own, or `None` for the process one.
     hold: Option<&jack_graph::workers::PoolHold>,
+    // #1059: the lead's own commands, so a row whose command the lead already ran is held rather
+    // than dispatched a second time.
+    lead: &[crate::claims::LeadCommand],
 ) -> Result<RunReport, PoolError> {
     let claims_dir: PathBuf = claims_dir.into();
     // #609: the width is decided per frontier inside `run_ready` (`safe_round`), never here.
@@ -2407,6 +2504,7 @@ pub(crate) fn run_graph_workers_with_cancel(
         },
         cancel,
         hold,
+        lead,
     )?;
     report.reasons = reasons.into_inner().unwrap_or_default();
     Ok(report)
@@ -2415,6 +2513,7 @@ pub(crate) fn run_graph_workers_with_cancel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verify::ToolCall;
     use jack_graph::{EdgeKind, GraphEvent, NodeState};
 
     /// **#956 (1)**: the harvest keeps a run's own output and drops what merely RESTATES it — an
@@ -4680,6 +4779,459 @@ mod tests {
         assert!(
             kept.contains("lowercased"),
             "and the report itself is kept: {kept:?}"
+        );
+    }
+
+    /// **#1059, the RED row**: a row whose named command the lead ALREADY ran in this turn is not
+    /// handed to a helper. The lead writes its rows and runs the commands itself in the same reply;
+    /// the row stayed `Open`, the pool claimed it, and a helper paid a whole nested run to print the
+    /// same thing again. #953 measured that as its largest single cause.
+    ///
+    /// The control is the row beside it: a row naming a command the lead did NOT run is dispatched
+    /// exactly as before, so the fix cannot be "settle everything". Both rows declare an empty write
+    /// set — they are readers in no order, so the held one is no barrier to the other and the control
+    /// measures the hold alone. A hold that DOES hold back an ordered row is its own test.
+    #[test]
+    fn a_row_the_lead_already_ran_is_held_and_not_dispatched() {
+        let dir = scratch("done-is-done");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (id, text) in [
+            ("done", "run `cargo test -p jack-perm` and report"),
+            ("undone", "run `cargo test -p jack-core` and report"),
+        ] {
+            journal
+                .append(&GraphEvent::Node {
+                    id: id.into(),
+                    kind: NodeKind::Subtask,
+                    ts: 1,
+                    fields: json!({ "summary": text, "write_set": [] }),
+                })
+                .expect("append");
+        }
+
+        let lead = crate::claims::LeadCommand::from_calls(&[ToolCall::new(
+            "Bash",
+            false,
+            "test result: ok. 12 passed",
+        )
+        .with_input(r#"{"command":"cargo test -p jack-perm"}"#)
+        .with_effect(0, false)]);
+
+        let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let report = run_ready_with_cancel(
+            &journal,
+            dir.join("claims"),
+            |id| {
+                seen.lock().expect("lock").push(id.to_string());
+                Ok(Spent::default())
+            },
+            None,
+            None,
+            &lead,
+        )
+        .expect("no store fault");
+
+        assert_eq!(
+            seen.into_inner().expect("lock"),
+            vec!["undone".to_string()],
+            "only the row the lead has not run is dispatched"
+        );
+        assert_eq!(report.claimed, 1, "and one row was claimed");
+        // A HOLD, not a settle: the row is never claimed, so it keeps the state it had — untouched
+        // (`None` for a fresh row, never `Done`) — and carries no evidence, because code cannot tell
+        // from prose whether the row wants more than its command. The lead closed nothing here, so
+        // nothing may be closed for it.
+        assert_ne!(
+            journal.replay().expect("replay").state("done"),
+            Some(NodeState::Done),
+            "the held row is not settled by the pool, left to the lead"
+        );
+        let written = journal
+            .replay()
+            .expect("replay")
+            .nodes()
+            .filter(|node| node.kind == NodeKind::Observation)
+            .count();
+        assert_eq!(written, 0, "the pool writes no evidence for a hold");
+        // But the open-row check still SEES it, which is what keeps a held row from being forgotten.
+        assert!(
+            crate::done_rows::unstarted_rows(&journal.replay().expect("replay"), None)
+                .contains(&"done".to_string()),
+            "the end-of-turn open-row check still lists the held row"
+        );
+    }
+
+    /// **The barrier row**: a hold is NOT a finish, so a row the plan put AFTER the held one waits for
+    /// it. The lead wrote its rows and ran the first command itself in the same reply — but the second
+    /// row's work still rests on the first one's, and starting it now spends the order the plan had.
+    /// Nothing is dispatched and nothing spins; once the lead closes the first row its own way, the
+    /// second is offered at the next loop top. That is the whole of the rule: a held row holds its
+    /// place exactly as any other open row does.
+    #[test]
+    fn a_held_row_still_holds_the_row_the_plan_put_behind_it() {
+        let dir = scratch("done-is-done-barrier");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (id, ts, text) in [
+            (
+                "migration",
+                1,
+                "Add the migration and run `cargo test -p jack-store`",
+            ),
+            ("deploy", 2, "Deploy it once the test is green"),
+        ] {
+            journal
+                .append(&GraphEvent::Node {
+                    id: id.into(),
+                    kind: NodeKind::Subtask,
+                    ts,
+                    fields: json!({ "priority": 1, "summary": text }),
+                })
+                .expect("append");
+        }
+        let lead = crate::claims::LeadCommand::from_calls(&[ToolCall::new(
+            "Bash",
+            false,
+            "test result: ok",
+        )
+        .with_input(r#"{"command":"cargo test -p jack-store"}"#)
+        .with_effect(0, false)]);
+
+        let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let report = run_ready_with_cancel(
+            &journal,
+            dir.join("claims"),
+            |id| {
+                seen.lock().expect("lock").push(id.to_string());
+                Ok(Spent::default())
+            },
+            None,
+            None,
+            &lead,
+        )
+        .expect("no store fault");
+
+        assert!(
+            seen.into_inner().expect("lock").is_empty(),
+            "the row behind a held one must not start while the first is still open"
+        );
+        assert_eq!(report.claimed, 0, "and nothing is claimed");
+        assert_eq!(
+            report.pending, 2,
+            "an empty round, but both rows are still open — the call returns, it does not spin"
+        );
+        assert_ne!(
+            journal.replay().expect("replay").state("migration"),
+            Some(NodeState::Done),
+            "the held row is left open for the lead to close"
+        );
+
+        // The lead closes it its own way (its `TodoWrite`), and the barrier lifts at the next loop
+        // top: the row the plan put behind it is offered now.
+        journal
+            .append(&GraphEvent::State {
+                id: "migration".into(),
+                state: NodeState::Done,
+                ts: 3,
+            })
+            .expect("close");
+        let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        run_ready_with_cancel(
+            &journal,
+            dir.join("claims"),
+            |id| {
+                seen.lock().expect("lock").push(id.to_string());
+                Ok(Spent::default())
+            },
+            None,
+            None,
+            &lead,
+        )
+        .expect("no store fault");
+        assert_eq!(
+            seen.into_inner().expect("lock"),
+            vec!["deploy".to_string()],
+            "once the lead has closed the held row, the row behind it starts"
+        );
+    }
+
+    /// The other side of the barrier: two rows the plan put in no order — both readers, an empty
+    /// `files: []` — never needed each other, so holding one must not cost the other its turn. A
+    /// barrier here would be a wait with nothing behind it.
+    #[test]
+    fn a_held_reader_still_offers_the_unrelated_row_beside_it() {
+        let dir = scratch("done-is-done-unrelated");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (id, ts, text) in [
+            ("read-done", 1, "run `cargo test -p jack-store` and report"),
+            (
+                "read-open",
+                2,
+                "read the deploy script and say what it does",
+            ),
+        ] {
+            journal
+                .append(&GraphEvent::Node {
+                    id: id.into(),
+                    kind: NodeKind::Subtask,
+                    ts,
+                    fields: json!({ "priority": 1, "write_set": [], "summary": text }),
+                })
+                .expect("append");
+        }
+        let lead = crate::claims::LeadCommand::from_calls(&[ToolCall::new(
+            "Bash",
+            false,
+            "test result: ok",
+        )
+        .with_input(r#"{"command":"cargo test -p jack-store"}"#)
+        .with_effect(0, false)]);
+
+        let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let report = run_ready_with_cancel(
+            &journal,
+            dir.join("claims"),
+            |id| {
+                seen.lock().expect("lock").push(id.to_string());
+                Ok(Spent::default())
+            },
+            None,
+            None,
+            &lead,
+        )
+        .expect("no store fault");
+
+        assert_eq!(
+            seen.into_inner().expect("lock"),
+            vec!["read-open".to_string()],
+            "the unrelated reader is still offered, the held one is not"
+        );
+        assert_eq!(report.claimed, 1, "and it is claimed");
+    }
+
+    /// #1059's controls, one narrowing each, and the DISPATCHED IDS ARE ASSERTED EXACTLY — the old
+    /// "not Done, or dispatched" disjunction passed on a row nobody touched, and `other-flag` in the
+    /// loop never matched the row's real id `other-command`, so that row's arm was dead.
+    ///
+    /// Three of these are the false holds the backtick rule made (all from the supervisor's count):
+    /// (a) it took ANY span, so `grep -n run_pool` "settled" a row that named only `run_pool` and
+    /// nothing was fixed; (b) containment is not equality, so a row naming `cargo test -p jack` was
+    /// settled by the lead's `cargo test -p jack-perm`; (c) a row that wants MORE than its command
+    /// (`Add a row for X and run …`) is held by the command alone — accepted here, because the rule
+    /// has no way to know the rest of the work exists.
+    ///
+    /// The staleness control is its own test: a write anywhere after a match invalidates EVERY match.
+    #[test]
+    fn a_row_is_held_by_the_leads_own_command_on_a_word_border() {
+        let dir = scratch("done-is-done-controls");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (id, text) in [
+            ("held", "run `cargo test -p jack-perm` and report"),
+            ("echoed", "run `cargo test -p jack-echo` and report"),
+            ("failed", "run `cargo test -p jack-fail` and report"),
+            ("other-command", "run `cargo test -p jack-other` and report"),
+            ("unnamed", "check whether the permission model is coherent"),
+            // (a) the row names a SPAN, not a command: the lead's grep is not the fix.
+            ("any-span", "Fix `run_pool` in agent.rs"),
+            // (b) the row's command is not the lead's longer one.
+            ("narrower", "run `cargo test -p jack` and report"),
+            // (c) the row wants more than its command — held all the same, and left open.
+            (
+                "and-more",
+                "Add a row for X and run `cargo test -p jack-flags --all-features`",
+            ),
+        ] {
+            journal
+                .append(&GraphEvent::Node {
+                    id: id.into(),
+                    kind: NodeKind::Subtask,
+                    ts: 1,
+                    // A held row is a BARRIER, so the two held rows are given the tail of the plan:
+                    // the walk must reach the rows this test is about before it stops on them.
+                    fields: json!({
+                        "summary": text,
+                        "priority": if matches!(id, "held" | "and-more") { 9 } else { 1 },
+                    }),
+                })
+                .expect("append");
+        }
+
+        let lead = crate::claims::LeadCommand::from_calls(&[
+            // held: equal, successful, nothing written after
+            ToolCall::new("Bash", false, "12 passed")
+                .with_input(r#"{"command":"cargo test -p jack-perm"}"#)
+                .with_effect(0, false),
+            // NOT held: an echo only prints the text it was handed
+            ToolCall::new("Bash", false, "hello")
+                .with_input(r#"{"command":"echo cargo test -p jack-echo"}"#)
+                .with_effect(1, false),
+            // NOT held: the call failed
+            ToolCall::new("Bash", true, "error[E0433]")
+                .with_input(r#"{"command":"cargo test -p jack-fail"}"#)
+                .with_effect(2, false),
+            // (a) NOT held — the row names only `run_pool`, the call is `grep -n run_pool`
+            ToolCall::new("Bash", false, "src/agent.rs:12: fn run_pool()")
+                .with_input(r#"{"command":"grep -n run_pool"}"#)
+                .with_effect(3, false),
+            // (b) NOT held — `jack` is a prefix of `jack-perm`, not a word border
+            ToolCall::new("Bash", false, "12 passed")
+                .with_input(r#"{"command":"cargo test -p jack-perm"}"#)
+                .with_effect(4, false),
+            // (c) HELD — the row contains this whole command, on borders
+            ToolCall::new("Bash", false, "12 passed")
+                .with_input(r#"{"command":"cargo test -p jack-flags --all-features"}"#)
+                .with_effect(5, false),
+        ]);
+
+        let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        // One round per call and a row declaring nothing runs alone (#973), so walk the plan the way
+        // a caller does — until the pool offers nothing. A dispatched row comes back `Done` from the
+        // stub, so each call makes progress and the walk ends.
+        for _ in 0..12 {
+            let report = run_ready_with_cancel(
+                &journal,
+                dir.join("claims"),
+                |id| {
+                    seen.lock().expect("lock").push(id.to_string());
+                    Ok(Spent::default())
+                },
+                None,
+                None,
+                &lead,
+            )
+            .expect("no store fault");
+            if report.claimed == 0 {
+                break;
+            }
+        }
+
+        let mut dispatched = seen.into_inner().expect("lock");
+        dispatched.sort();
+        assert_eq!(
+            dispatched,
+            vec![
+                "any-span".to_string(),
+                "echoed".to_string(),
+                "failed".to_string(),
+                "narrower".to_string(),
+                "other-command".to_string(),
+                "unnamed".to_string(),
+            ],
+            "exactly the rows the lead's commands do not cover are handed out"
+        );
+        for id in ["held", "and-more"] {
+            assert_ne!(
+                journal.replay().expect("replay").state(id),
+                Some(NodeState::Done),
+                "{id} is held: not settled and never dispatched"
+            );
+        }
+        // …and the end-of-turn open-row check still names both, which is the whole reason a hold is
+        // safe: a held row is left to the lead, not dropped on the floor.
+        let open = crate::done_rows::unstarted_rows(&journal.replay().expect("replay"), None);
+        for id in ["held", "and-more"] {
+            assert!(
+                open.contains(&id.to_string()),
+                "{id} is still seen: {open:?}"
+            );
+        }
+    }
+
+    /// A run in which ONLY held rows are left must come back at once, with nothing claimed, no
+    /// worker paid, and nothing left for the caller to come back for — and the row still there. The
+    /// hold is applied before `ready.is_empty()` is
+    /// answered, so an all-held frontier is the same early return as an empty one; were it applied
+    /// after, the pool would stand up a round for a frontier it then offers nothing from.
+    ///
+    /// The row is spelled WITHOUT backticks, which is the point of the rule: the journal's rows name
+    /// commands in prose, and a backtick is on 24 of the 380 that name a `python3 -c`.
+    #[test]
+    fn a_run_with_only_held_rows_returns_without_a_worker_or_a_spin() {
+        let dir = scratch("done-is-done-all-held");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "held".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: json!({ "summary": "run cargo test -p jack-perm and report" }),
+            })
+            .expect("append");
+
+        let lead =
+            crate::claims::LeadCommand::from_calls(&[ToolCall::new("Bash", false, "12 passed")
+                .with_input(r#"{"command":"cargo test -p jack-perm"}"#)
+                .with_effect(0, false)]);
+
+        let ran: Mutex<usize> = Mutex::new(0);
+        let report = run_ready_with_cancel(
+            &journal,
+            dir.join("claims"),
+            |_id| {
+                *ran.lock().expect("lock") += 1;
+                Ok(Spent::default())
+            },
+            None,
+            None,
+            &lead,
+        )
+        .expect("no store fault");
+
+        assert_eq!(report.claimed, 0, "nothing was offered");
+        // 0 is the early return's answer, not a claim that the plan is finished: this run ends before
+        // the count, which is what makes an all-held frontier cost no pool at all. The row is still
+        // open and still listed by `unstarted_rows` (asserted below), so nothing is lost by it.
+        assert_eq!(report.pending, 0, "and the run ends before it counts");
+        assert_eq!(*ran.lock().expect("lock"), 0, "and no worker was paid");
+        assert_ne!(
+            journal.replay().expect("replay").state("held"),
+            Some(NodeState::Done),
+            "the row is untouched by the pool, for the lead to close"
+        );
+    }
+
+    /// The freshness half (#1039's rule): a call that WROTE after the match may have invalidated
+    /// what the match showed, so the row is offered to a helper after all.
+    #[test]
+    fn a_write_after_the_leads_call_makes_the_row_work_again() {
+        let dir = scratch("done-is-done-stale");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "row".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: json!({ "summary": "run `cargo test -p jack-stale` and report" }),
+            })
+            .expect("append");
+
+        let lead = crate::claims::LeadCommand::from_calls(&[
+            ToolCall::new("Bash", false, "12 passed")
+                .with_input(r#"{"command":"cargo test -p jack-stale"}"#)
+                .with_effect(0, false),
+            // …and then something wrote, so the green result above is no longer proof.
+            ToolCall::new("Bash", false, "ok")
+                .with_input(r#"{"command":"cargo fmt"}"#)
+                .with_effect(1, true),
+        ]);
+
+        let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        run_ready_with_cancel(
+            &journal,
+            dir.join("claims"),
+            |id| {
+                seen.lock().expect("lock").push(id.to_string());
+                Ok(Spent::default())
+            },
+            None,
+            None,
+            &lead,
+        )
+        .expect("no store fault");
+
+        assert_eq!(
+            seen.into_inner().expect("lock"),
+            vec!["row".to_string()],
+            "a stale match is dispatched, not held"
         );
     }
 

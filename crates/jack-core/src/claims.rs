@@ -1008,6 +1008,118 @@ fn ran(command: &str, used: &Witness) -> bool {
                 !prints_its_own_text(&call.input_full) && squash(&call.input_full).contains(&wanted)
             }))
 }
+/// **#1059**: one command the lead really ran this turn, in the shape the hold rule reads.
+///
+/// Built ONCE per turn from the lead's calls and handed to the pool, rather than handing the calls
+/// themselves: since #1055 a [`crate::verify::ToolCall`] carries the full input AND output text (up
+/// to 16 MiB in the log), so `lead.to_vec()` to a spawned round copies megabytes the rule never
+/// opens. Nothing here reads an output — the rule is about what the ROW says, not what the call
+/// printed.
+///
+/// Only a call that ran something can hold a row, so `echo` and a failed call never become one. Both
+/// bars are the ones the claim check already sets: [`prints_its_own_text`] refuses the call that only
+/// repeated the text it was given, and `failed` refuses the one that broke.
+#[derive(Clone, Debug)]
+pub struct LeadCommand {
+    /// The command, squashed, with the scaffolding a lead adds around a real command taken off: a
+    /// leading `cd <dir> &&` and a trailing `2>&1`, `| tail -n …`, `| head -n …`. What is left must
+    /// still be two words, so a bare `ls` or a lone `cd x` holds nothing.
+    pub command: String,
+    /// Whether the lead WROTE after this call. #1039's freshness look: the work that came after may
+    /// have invalidated what the call showed, so the row is not held and a helper may take it.
+    pub stale: bool,
+}
+
+impl LeadCommand {
+    /// The lead's own successful, non-print `Bash` calls, as the rule reads them, with the freshness
+    /// flag already decided. `calls` is the turn's call log in order.
+    #[must_use]
+    pub fn from_calls(calls: &[crate::verify::ToolCall]) -> Vec<Self> {
+        calls
+            .iter()
+            .enumerate()
+            .filter(|(_, call)| !call.failed && call.name == "Bash")
+            .filter_map(|(at, call)| {
+                // `input_full`, not `input`: #1055 capped the latter for the judge, and a command
+                // long enough to be cut would be held (and matched) in its truncated form.
+                let typed = serde_json::from_str::<serde_json::Value>(&call.input_full)
+                    .ok()
+                    .and_then(|input| input.get("command")?.as_str().map(str::to_string))
+                    .unwrap_or_else(|| call.input_full.clone());
+                let command = bare_command(&typed);
+                // At least two words: a one-word row ("`ls`") says nothing about WHICH run it means,
+                // and the lead's `ls` would hold every row that happens to mention one.
+                if command.split(' ').count() < 2 || prints_its_own_text(&command) {
+                    return None;
+                }
+                Some(Self {
+                    command,
+                    stale: calls[at + 1..].iter().any(|next| next.wrote),
+                })
+            })
+            .collect()
+    }
+}
+
+/// A command with the wrapping a lead puts around it taken off, squashed — or empty where nothing is
+/// left. Only the two wrappers the issue names are read: a leading `cd <dir> &&` (the lead stepping
+/// out of the tree) and a trailing `2>&1` / `| tail -n …` / `| head -n …` (the lead bounding output).
+fn bare_command(command: &str) -> String {
+    let mut text = squash(command);
+    if let Some(rest) = text.strip_prefix("cd ") {
+        if let Some((_, tail)) = rest.split_once(" && ") {
+            text = tail.to_string();
+        }
+    }
+    for cut in [" 2>&1", " | tail", " | head"] {
+        if let Some(head) = text.split(cut).next().filter(|head| *head != text) {
+            text = head.to_string();
+        }
+    }
+    text
+}
+
+/// Whether `text` carries `command` as a whole phrase — on a word border at both ends, never as the
+/// inside of a longer word. Backticks, quotes and punctuation are borders; `-`, `_`, `.`, `/` and
+/// `=` are not, so `cargo test -p jack` is not held by a row naming `cargo test -p jack-perm`.
+/// #1059's control (b): containment alone is not equality.
+fn holds_command(text: &str, command: &str) -> bool {
+    fn word(c: char) -> bool {
+        c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '=')
+    }
+    let mut from = 0;
+    while let Some(at) = text[from..].find(command) {
+        let start = from + at;
+        let end = start + command.len();
+        let opens = text[..start].chars().next_back().is_none_or(|c| !word(c));
+        let closes = text[end..].chars().next().is_none_or(|c| !word(c));
+        if opens && closes {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// **#1059**: whether this row's own text contains the whole of a command the lead really ran this
+/// turn — the rule the pool holds a row by.
+///
+/// The direction is the other way round from the claim check ([`ran`]): there a quoted line must be
+/// found in a call, here the row must carry the CALL's command. That is what lets a row be held
+/// without backticks — measured over the journals of the two small jobs, 380 rows name `python3 -c`
+/// in their content and only 24 carry a backtick — while a row naming a symbol (`Fix run_pool in
+/// agent.rs`) is still not held by the lead's `grep -n run_pool`.
+///
+/// A hold is not a settle. Code cannot tell from prose whether a row wants more than its command, so
+/// the row is left OPEN and to the lead: it ran it and closes it by its own `TodoWrite`, or does the
+/// rest. The turn-end open-row check is what keeps it from being forgotten.
+#[must_use]
+pub fn held_by_lead(row: &str, commands: &[LeadCommand]) -> bool {
+    let text = squash(row);
+    commands
+        .iter()
+        .any(|command| !command.stale && holds_command(&text, &command.command))
+}
 
 /// **#1030 (2/4)**: whether some not print-only call PRINTED this line.
 ///
@@ -1162,7 +1274,8 @@ fn states_own_failure(span: &str) -> bool {
     })
 }
 
-fn squash(text: &str) -> String {
+// Whitespace-normalise, so two spellings of one command compare equal.
+pub(crate) fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1233,7 +1346,7 @@ fn reports_failure_near(reply: &str, start: usize, end: usize) -> bool {
 
 // Byte ranges of every backtick-quoted span. A backtick is ASCII, so the offsets are char
 // boundaries and the slices are safe.
-fn backticked(text: &str) -> Vec<(usize, usize)> {
+pub(crate) fn backticked(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut open: Option<usize> = None;
     for (index, byte) in text.bytes().enumerate() {

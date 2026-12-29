@@ -6660,7 +6660,10 @@ impl Agent {
     /// #609: the report's **measured** `max_width_used` is tallied into [`Self::max_width_used`], so
     /// a benchmark can tell a plan that really ran wide from one that was merely allowed to. It is
     /// the peak the pool observed, never the width it was asked for.
-    fn run_graph_pool(&self) -> Option<jack_graph::workers::RunReport> {
+    fn run_graph_pool(
+        &self,
+        lead: &[crate::claims::LeadCommand],
+    ) -> Option<jack_graph::workers::RunReport> {
         // The pilot's cheap gate, checked FIRST: at `1` the pilot is off and no pool can run, so
         // the arming below is never reached. This is not the width — the width is per-frontier and
         // decided inside `run_ready` (`planned_width`), and a frontier at width one still runs its
@@ -6688,6 +6691,7 @@ impl Agent {
             claims.clone(),
             execute.as_ref(),
             self.hold(),
+            lead,
         )
         .ok();
         self.note_pool_report(report.as_ref());
@@ -6742,7 +6746,10 @@ impl Agent {
     ///
     /// Returns `None` unless [`Self::pool_armed`], which keeps the default path byte-identical: no
     /// thread is spawned at all when the pilot is off or the width is one.
-    fn spawn_graph_pool(&self) -> Option<crate::graph_workers::BackgroundRound> {
+    fn spawn_graph_pool(
+        &self,
+        lead: &[crate::claims::LeadCommand],
+    ) -> Option<crate::graph_workers::BackgroundRound> {
         if !self.pool_armed() {
             return None;
         }
@@ -6759,6 +6766,8 @@ impl Agent {
             claims.clone(),
             std::sync::Arc::clone(execute),
             self.hold.clone(),
+            // #1059: owned, because the round outlives this frame on its own thread.
+            lead.to_vec(),
         ))
     }
 
@@ -6777,12 +6786,13 @@ impl Agent {
     async fn await_graph_pool(
         &self,
         slot: &mut PoolRoundSlot<'_>,
+        lead: &[crate::claims::LeadCommand],
     ) -> Option<jack_graph::workers::RunReport> {
         // No queued-prompt channel armed: there is nothing that could wake this wait, so the
         // synchronous path the loop always took stays exactly as it was — no thread spawned, no
         // `poll_fn` on the default lane. This is the default lane and it is unchanged by #744.
         if self.prompts.is_none() {
-            return self.run_graph_pool();
+            return self.run_graph_pool(lead);
         }
         // #932 security F1: the stop gate HERE too, before a round is spawned. The synchronous path
         // gates inside `run_graph_pool`, and this path only falls back to it when no queue is armed
@@ -6794,7 +6804,7 @@ impl Agent {
             return None;
         }
         if slot.pending.is_none() {
-            slot.pending = self.spawn_graph_pool();
+            slot.pending = self.spawn_graph_pool(lead);
         }
         let round = slot.pending.as_ref()?;
         enum Wake {
@@ -9157,14 +9167,19 @@ impl Agent {
                 if pooled_ready {
                     pool_round.arm(observer, frontier as usize);
                 }
-                // #744: this used to be `self.run_graph_pool()`, which blocked the turn thread for
+                // #744: this used to be `self.run_graph_pool(&[])`, which blocked the turn thread for
                 // the whole round. The round now runs on its own OS thread and this await YIELDS the
                 // moment a queued operator prompt is pending, so the loop reaches
                 // `peek_queued_prompts` (and the model call) while the subtasks are still running.
                 // `None` here means "yielded, not finished": the slot still holds the handle and a
                 // later iteration resumes the wait. A round that really is over arrives as
                 // `Some(report)` (or `None` when the pool is not armed at all).
-                let pooled = self.await_graph_pool(&mut pool_round).await;
+                //
+                // #1059: rebuilt from the turn's call log per iteration, because the log is what
+                // GROWS — and SHORT, so the pool never sees the megabytes of input and output a
+                // `ToolCall` carries since #1055.
+                let lead_commands = crate::claims::LeadCommand::from_calls(&used);
+                let pooled = self.await_graph_pool(&mut pool_round, &lead_commands).await;
                 // The wait stays armed while the round is still running behind a yield: the
                 // subtasks ARE still running, and clearing the row would show the parent as working
                 // on its own while it is really only waiting on them again. `clear` pairs with the
@@ -14227,7 +14242,8 @@ impl Agent {
                 && self.stopped_end_reason().is_none()
                 && !crate::verify::is_waiting_turn(&turn_text(&turn.blocks))
             {
-                let pooled = self.await_graph_pool(&mut pool_round).await;
+                let lead_commands = crate::claims::LeadCommand::from_calls(&used);
+                let pooled = self.await_graph_pool(&mut pool_round, &lead_commands).await;
                 // Same pairing as the loop top: the wait row comes down when the round really is
                 // over, and stays up while it is still running behind a yield.
                 if pool_round.pending.is_none() {
@@ -29358,7 +29374,7 @@ mod tests {
         let log = crate::test_support::install_debug_sink();
         let before = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
 
-        let report = agent.run_graph_pool().expect("the pool is armed");
+        let report = agent.run_graph_pool(&[]).expect("the pool is armed");
         assert_eq!(
             (report.claimed, report.already_claimed),
             (0, 1),
@@ -29484,7 +29500,7 @@ mod tests {
         let log = crate::test_support::install_debug_sink();
         let before = std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0);
 
-        let report = agent.run_graph_pool().expect("the pool is armed");
+        let report = agent.run_graph_pool(&[]).expect("the pool is armed");
         assert_eq!(
             (report.claimed, report.swept),
             (0, 1),
@@ -30010,7 +30026,7 @@ mod tests {
         queue.enqueue(prompt.clone());
 
         assert!(
-            agent.run_graph_pool().is_none(),
+            agent.run_graph_pool(&[]).is_none(),
             "a queued but UNREAD message must not start a row"
         );
         assert!(
@@ -30033,13 +30049,13 @@ mod tests {
         );
         // Reading is not answering (#932 review): the stop still holds until the lead plans.
         assert!(
-            agent.run_graph_pool().is_none(),
+            agent.run_graph_pool(&[]).is_none(),
             "a read message on its own still dispatches nothing"
         );
         let report = {
             lead_plan_act();
             agent
-                .run_graph_pool()
+                .run_graph_pool(&[])
                 .expect("the lead's plan act, on a read message, lifts the stop")
         };
         assert_eq!(
@@ -30071,7 +30087,7 @@ mod tests {
         let prompt = QueuedPrompt::operator("do Y instead");
         queue.enqueue(prompt.clone());
         assert!(
-            agent.run_graph_pool().is_none(),
+            agent.run_graph_pool(&[]).is_none(),
             "still unread at this point"
         );
 
@@ -30081,12 +30097,12 @@ mod tests {
 
         // The read alone is not enough: the seam still refuses until the lead plans.
         assert!(
-            agent.run_graph_pool().is_none(),
+            agent.run_graph_pool(&[]).is_none(),
             "an opened operator turn is only the READ"
         );
         lead_plan_act();
         let report = agent
-            .run_graph_pool()
+            .run_graph_pool(&[])
             .expect("the operator's own turn, plus the lead's plan, lifts it");
         assert_eq!(report.claimed, 1, "the stopped row is dispatched");
         assert!(!jack_graph::workers::pool_is_stopped());
@@ -30114,7 +30130,7 @@ mod tests {
         agent.peek_queued_prompts(None, &mut messages, &mut surfaced);
 
         assert!(
-            agent.run_graph_pool().is_none(),
+            agent.run_graph_pool(&[]).is_none(),
             "a peer message must not lift the operator's stop"
         );
         assert!(jack_graph::workers::pool_is_stopped());
@@ -30126,7 +30142,7 @@ mod tests {
         queue.note_operator_turn_open(opened.seq());
         lead_plan_act();
         assert!(
-            agent.run_graph_pool().is_some(),
+            agent.run_graph_pool(&[]).is_some(),
             "the operator's turn lifts it"
         );
 
@@ -30176,12 +30192,12 @@ mod tests {
         );
         // The read alone lifts nothing (#932 review): the lead must also plan.
         assert!(
-            agent.run_graph_pool().is_none(),
+            agent.run_graph_pool(&[]).is_none(),
             "read, but not yet planned"
         );
         lead_plan_act();
         let report = agent
-            .run_graph_pool()
+            .run_graph_pool(&[])
             .expect("the operator's words, read in this turn, plus the plan, lift it");
         assert_eq!(report.claimed, 1, "the stopped row is dispatched");
 
@@ -30212,7 +30228,7 @@ mod tests {
         assert!(!messages.is_empty(), "the child did fold the words");
 
         assert!(
-            lead.run_graph_pool().is_none(),
+            lead.run_graph_pool(&[]).is_none(),
             "a child's fold is not the lead having read it"
         );
         assert!(jack_graph::workers::pool_is_stopped());
@@ -30237,11 +30253,11 @@ mod tests {
         );
         // The read alone lifts nothing (#932 review): the lead must also plan.
         assert!(
-            lead.run_graph_pool().is_none(),
+            lead.run_graph_pool(&[]).is_none(),
             "the lead has read, but not yet planned"
         );
         lead_plan_act();
-        lead.run_graph_pool();
+        lead.run_graph_pool(&[]);
         assert!(
             !jack_graph::workers::pool_is_stopped(),
             "the lead's own plan act lifts the stop, whatever the round claims"
@@ -31522,7 +31538,7 @@ mod tests {
         jack_graph::workers::stop_pool(queued_seq_now());
 
         assert!(
-            agent.run_graph_pool().is_none(),
+            agent.run_graph_pool(&[]).is_none(),
             "without a message there is nothing to lift the stop, so no row may start"
         );
         assert!(
@@ -31547,7 +31563,7 @@ mod tests {
         jack_graph::workers::clear_pool();
 
         assert!(
-            agent.run_graph_pool().is_none(),
+            agent.run_graph_pool(&[]).is_none(),
             "a clear alone must not restart the pool the operator stopped"
         );
         assert!(
@@ -31570,12 +31586,12 @@ mod tests {
 
         jack_graph::workers::stop_pool(queued_seq_now());
         assert!(
-            agent.run_graph_pool().is_none(),
+            agent.run_graph_pool(&[]).is_none(),
             "stopped, so nothing starts"
         );
 
         jack_graph::workers::resume_pool();
-        let report = agent.run_graph_pool().expect("the lifted pool runs");
+        let report = agent.run_graph_pool(&[]).expect("the lifted pool runs");
         assert_eq!(report.claimed, 1, "the row it was working is still there");
         assert_eq!(report.done, 1);
 
@@ -31617,7 +31633,7 @@ mod tests {
         jack_graph::workers::clear_pool();
 
         assert!(
-            agent.run_graph_pool().is_none(),
+            agent.run_graph_pool(&[]).is_none(),
             "the cleared, stopped pool starts nothing"
         );
         assert_ne!(
