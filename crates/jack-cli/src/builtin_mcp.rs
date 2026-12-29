@@ -284,7 +284,16 @@ fn version_key(version: &str) -> Vec<u32> {
 /// on the owner's measurement (157 s on the operator's laptop). The usual stdio connect is ~120 s,
 /// which is not enough, so the budget here is well clear of the worst case or a slow first run
 /// reads as a hang.
-const FIRST_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+///
+/// #1057 point 1: **one** number for the whole start, shared with the WebSearch path
+/// ([`jack_tools::start_watch::START_BOUND`]). Two different figures for the same download — 120 in
+/// the PR text, 180 in the code — was the bug the reviewer caught. The handshake itself is bounded
+/// separately and shorter below: by the time it runs the process is up.
+const FIRST_CALL_TIMEOUT: std::time::Duration = jack_tools::start_watch::START_BOUND;
+
+/// How often the start's watch is read between steps (#1057): short enough that ctrl+k/Esc and the
+/// bound land promptly, long enough not to spin.
+const START_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The same notice for an explicit spec (the fallback retry names the version it is installing).
 fn install_notice(spec: &str) -> String {
@@ -836,6 +845,54 @@ pub(crate) fn setting(layers: &jack_config::SettingsLayers) -> Setting {
     Setting::Default
 }
 
+/// The word a browser tool's description starts with (#1057 point 4).
+///
+/// Three of about 95 runs called a browser tool on a job with no browser — `list_sessions`, because
+/// the lead was looking for its helpers. Nothing in the server's own text says the tool needs a
+/// browser: `Navigate the AI's currently active tab to a URL` names a tab, and `List all active
+/// Appium sessions` names Appium and then the WRONG family. `find_tools` scores a query against
+/// name plus the first sentence of the description, so "browser" only reaches a tool that has the
+/// word — and these do not.
+///
+/// Prefixed at the wrapper ([`browser_prefixed`]) rather than in the server, so it costs nothing
+/// upstream and applies to both paths: the checked-in manifest, and the connected server's own
+/// roster that replaces it. The word leads, so it also leads the one-line summary `find_tools`
+/// shows.
+///
+/// EVERY tool of this server, not only `playwright_*`: the one that was wrongly chosen,
+/// `list_sessions`, is an `Appium`-named tool, and the session tools are exactly the ones a lead
+/// looks for when it means "my helpers". Marking only the `playwright_` family would have left the
+/// recorded miss unmarked.
+const BROWSER_PREFIX: &str = jack_tools::BROWSER_MARKER;
+
+/// What a session tool's own words leave open, appended to its description (#1057 point 4).
+///
+/// The word "sessions" is ambiguous in this session: Jack has helpers (agents, tasks) of its own.
+/// `list_sessions` lists NEITHER — it lists the browser and phone sessions this server drives.
+/// The first attempt said "Jack's own helper sessions: agent, task, helper", which made a lead
+/// expect its helpers and then read a roster of browser sessions. This says the opposite, plainly.
+///
+/// Appended rather than prefixed: the word "browser" must keep leading, because that is what the
+/// caller needs to know before spending a call on this server.
+const SESSION_TAIL: &str = " (browser and phone sessions, not Jack's own helpers)";
+
+/// The same description with [`BROWSER_PREFIX`] in front, for a tool of this server.
+///
+/// Idempotent: a description that already leads with the word is left alone, and [`SESSION_TAIL`]
+/// is tagged onto a session tool once, by checking for it.
+fn browser_prefixed(name: &str, description: String) -> String {
+    let prefixed = if description.starts_with(BROWSER_PREFIX) {
+        description
+    } else {
+        format!("{BROWSER_PREFIX}{description}")
+    };
+    if name.contains("session") && !prefixed.ends_with(SESSION_TAIL) {
+        format!("{prefixed}{SESSION_TAIL}")
+    } else {
+        prefixed
+    }
+}
+
 /// The shipped Squire built-in: the browser-driving face of the operator's MCP server.
 ///
 /// The manifest hand-picks the browser tools. The live server advertises more (device management,
@@ -852,9 +909,11 @@ pub(crate) fn squire() -> Builtin {
             tools
                 .iter()
                 .filter_map(|tool| {
+                    let name = format!("mcp__{SQUIRE}__{}", tool.get("name")?.as_str()?);
+                    let description = tool.get("description")?.as_str()?.to_string();
                     Some(ToolDefinition {
-                        name: format!("mcp__{SQUIRE}__{}", tool.get("name")?.as_str()?),
-                        description: tool.get("description")?.as_str()?.to_string(),
+                        description: browser_prefixed(&name, description),
+                        name,
                         input_schema: tool.get("inputSchema").cloned()?,
                     })
                 })
@@ -892,6 +951,18 @@ pub(crate) struct Lazy {
     /// a caller that pins a fake home here cannot end up scanning one home and launching from
     /// another.
     env: std::collections::BTreeMap<String, String>,
+    /// When the CURRENT start began, or `None` when nothing is starting (#1057 point 2).
+    ///
+    /// The bound is spent once, by the call that began the start. A call arriving while it is still
+    /// going is told "still starting" at once instead of sitting through a second bound — the stand
+    /// #1050 records is a 130 s wait, and repeating it is the defect, not the cure.
+    ///
+    /// It is a TIMESTAMP and not a flag so it cannot wedge: a start that died with its call is taken
+    /// over by the next call once [`jack_tools::start_watch::START_BOUND`] has passed since it began.
+    starting: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The switches of the call that is asking: where a slow start may be announced, and what can
+    /// stop it. Armed per call by [`Lazy::watch_start`], read by [`Lazy::tool`].
+    watch: std::sync::Mutex<jack_tools::start_watch::StartWatch>,
 }
 
 impl Lazy {
@@ -903,6 +974,8 @@ impl Lazy {
             session: tokio::sync::OnceCell::new(),
             connected_defs: std::sync::OnceLock::new(),
             env: Default::default(),
+            starting: Default::default(),
+            watch: Default::default(),
         }
     }
 
@@ -1055,183 +1128,313 @@ impl Lazy {
     ///
     /// The spawn/handshake failure, verbatim, so the tool result names the real cause (a missing
     /// `npx` reads as such rather than as an empty tool list).
-    pub(crate) async fn tool(&self, wire_name: &str) -> Result<&McpTool, String> {
-        let name = self.builtin.name.clone();
-        let session = self
-            .session
-            .get_or_init(|| async {
-                // The floor, the last-good bookkeeping and the npm lookup all belong to the `npx`
-                // launch. A configured server (a stub, a probe, an operator override) has no
-                // upstream release to float on, so none of it applies: the retry would replay a
-                // failure the server cannot fix, and the lookup would spawn `npm` from a process
-                // that has nothing to do with this server.
-                let floats = launches_through_npx(&self.builtin.config);
-                if floats {
-                    ensure_node_floor_env(&self.env).map_err(|err| {
-                        format!("built-in MCP server `{name}` could not start: {err}")
-                    })?;
-                }
-                let (spec, version) = self.spec_and_version();
-                let pinned = resolved_pin_in(&self.env).is_some();
-                // #389: resolve the release npm would serve and verify its tarball against npm's
-                // recorded `dist.integrity` BEFORE `npx` runs anything. Only the `npx` launch has a
-                // registry release to verify — a configured server (a stub, a probe, an override)
-                // runs whatever binary it was given.
-                let mut launch_spec = spec.clone();
-                // #315: which release actually came up. A pin names itself; a floating tag does
-                // NOT, because the server's `serverInfo.version` is hardcoded — so the number has
-                // to come from npm, which is exactly what the #389 check just asked it for.
-                let mut resolved: Option<String> = if floats && pinned {
-                    Some(version.clone())
-                } else {
-                    None
-                };
-                // Whether npm could not be asked at all (absent, offline). Only then may the #842
-                // cached copy stand in; a reachable npm whose answer is WRONG is a hard refusal
-                // below, never a fallback to the cache.
-                let mut npm_unreachable = false;
-                if floats {
-                    match check_release(&spec, &self.env)? {
-                        ReleaseCheck::Verified(release) => {
-                            if !pinned {
-                                if let Some(notice) =
-                                    version_change_notice(last_good().as_deref(), &release.version)
-                                {
-                                    emit_notice(&notice);
-                                }
-                            }
-                            // Launch the EXACT release that was verified, not the floating tag:
-                            // `npx -y @latest` would re-resolve the tag and could install a
-                            // different version than the one whose bytes Jack just checked.
-                            launch_spec = format!("{SQUIRE_PACKAGE}@{}", release.version);
-                            resolved = Some(release.version);
-                        }
-                        ReleaseCheck::Unreachable(detail) => {
-                            if pinned {
-                                // Ruling 6: a pin is the operator's explicit escape hatch. If the
-                                // registry cannot be reached to verify it, warn and launch it —
-                                // a missing entry must not block an explicitly pinned release.
-                                emit_notice(&format!(
-                                    "warning: could not verify Squire {spec} against npm ({detail}); \
-                                     launching the pinned release unverified"
-                                ));
-                            } else {
-                                npm_unreachable = true;
-                            }
-                        }
-                    }
-                }
-                // #842: the operator's own cache already holds a Squire, so a cold start with npm
-                // unreachable launches that instead of waiting minutes for npm. Only for the
-                // floating tag, and only when npm could NOT be asked — when npm answers, the #389
-                // check above already ran (and refused a mismatch), so the cache is never a way
-                // around it.
-                let cached = if floats && !pinned && npm_unreachable {
-                    cached_copy_with_env(&self.env)
-                } else {
-                    None
-                };
-                let mut session = match &cached {
-                    Some((cached_version, entry)) => {
-                        emit_notice(&format!(
-                            "using Squire {cached_version} from the local cache; npm is not \
-                             contacted"
-                        ));
-                        let launched = self.connect_entry(entry, &name).await;
-                        if launched.is_ok() {
-                            resolved = Some(cached_version.clone());
-                        }
-                        launched
-                    }
-                    None => {
-                        // Every install of a new release looks like a hang for its first minute, so
-                        // the notice is owed only to the launch that can actually install — which
-                        // is exactly the launch the cache missed.
-                        //
-                        // #746: this is the exact call that painted over the composer row. It is the
-                        // first Squire call of a session, so it lands with the TUI already drawing —
-                        // `emit_notice` hands the line to the renderer as a transcript note whenever
-                        // one is installed, and keeps the stderr write for headless runs.
-                        if floats {
-                            emit_notice(&install_notice(&launch_spec));
-                        }
-                        self.connect_with(launch_spec.clone(), &name).await
-                    }
-                };
-                if floats && session.is_err() && !pinned {
-                    if let Some(fallback) = last_good() {
-                        let fallback_spec = format!("{SQUIRE_PACKAGE}@{fallback}");
-                        // #389: the last-known-good fallback is a release too, so it is verified
-                        // before it runs — an unverified copy is never launched, on any path. A
-                        // registry that cannot be asked keeps the offline fallback working.
-                        let permitted = matches!(
-                            check_release(&fallback_spec, &self.env),
-                            Ok(ReleaseCheck::Verified(_) | ReleaseCheck::Unreachable(_))
-                        );
-                        if permitted {
-                            // #746: mid-turn, like the install notice above — same surface.
-                            emit_notice(&format!(
-                                "warning: Squire {SQUIRE_TAG} did not start; retrying the last \
-                                 version that worked ({fallback})"
-                            ));
-                            session = self.connect_with(fallback_spec, &name).await;
-                            if session.is_ok() {
-                                resolved = Some(fallback.clone());
-                                jack_provider::debug::log(&format!(
-                                    "jack-squire: {SQUIRE_TAG} failed to start; fell back to \
-                                     last-known-good {fallback}"
-                                ));
-                            }
-                        }
-                    }
-                }
-                let session = session?;
-                if let Some(version) = resolved.clone() {
-                    remember_last_good(&version);
-                }
-                // Requirement 3: the connected server's roster wins over the checked-in manifest,
-                // so a release newer than the manifest still offers its new tools. An empty
-                // answer keeps the manifest — a server that advertises nothing has nothing better
-                // to offer, and losing every descriptor would be the worse failure.
-                let advertised: Vec<ToolDefinition> = session
-                    .tools
-                    .iter()
-                    .map(|tool| ToolDefinition {
-                        name: tool.name().to_string(),
-                        description: tool.description().to_string(),
-                        input_schema: tool.schema(),
-                    })
-                    .collect();
-                if !advertised.is_empty() {
-                    self.connected_defs.set(advertised).ok();
-                }
-                // #315: the resolved release is what the operator asked to see under `--debug`.
-                // `spec` alone says `@latest`, which names the TAG and not the version in use.
-                //
-                // #389: the version is now resolved UP FRONT (the integrity check asked npm), so
-                // "unresolved" means npm could not be asked — not a queued lookup.
-                let unresolved = if floats {
-                    "unresolved (npm could not be asked)"
-                } else {
-                    "n/a (not an npx launch: no upstream release)"
-                };
-                jack_provider::debug::log(&format!(
-                    "jack-squire: launched spec={launch_spec} version={} pinned={pinned} \
-                     tools_advertised={} fallback_roster={}",
-                    resolved.as_deref().unwrap_or(unresolved),
-                    session.tools.len(),
-                    self.builtin.defs.len()
-                ));
-                Ok(session)
-            })
-            .await;
-        let session = session.as_ref().map_err(Clone::clone)?;
+    pub(crate) async fn tool(
+        self: &std::sync::Arc<Self>,
+        wire_name: &str,
+    ) -> Result<&McpTool, String> {
+        if self.session.get().is_none() {
+            self.start_bounded().await?;
+        }
+        // #1057 point 2: a start that ran out of its bound returns without a session (it is still
+        // running underneath), so the call is told at once rather than waiting a second bound.
+        let Some(started) = self.session.get() else {
+            return Err(jack_tools::start_watch::still_starting_error(&format!(
+                "built-in MCP server `{}`",
+                self.builtin.name
+            )));
+        };
+        let session = started.as_ref().map_err(Clone::clone)?;
         session.tool(wire_name).ok_or_else(|| {
             format!(
                 "built-in MCP server `{}` does not advertise `{wire_name}`",
                 self.builtin.name
             )
         })
+    }
+
+    /// Arm this call's start watch: where a slow start may be announced, and what can stop it
+    /// (#1057 point 1).
+    ///
+    /// Taken from the CALL's context, so ctrl+k/Esc and the operator's notice channel reach the
+    /// wait the call is about to have, and never a later call's.
+    fn watch_start(&self, ctx: &jack_tools::ToolContext) {
+        *self.watch.lock().unwrap_or_else(|err| err.into_inner()) =
+            jack_tools::start_watch::StartWatch {
+                notice: ctx.output.clone(),
+                cancelled: ctx.cancelled.clone(),
+                bound: jack_tools::start_watch::start_bound(),
+            };
+    }
+
+    /// Start the server under the call's watch: bounded, stoppable, and owned by ONE call.
+    ///
+    /// The bound is spent once. A call that arrives while another start is still running is told
+    /// "still starting" at once — the same three minutes must not be paid twice for one download.
+    /// The timestamp heals a start whose call died: once twice [`jack_tools::start_watch::START_BOUND`]
+    /// has passed since it began, the next call takes over rather than reading a wedged flag. Twice,
+    /// and not once: the call that spent the bound has already told the lead the server is still
+    /// starting, so the very next call must NOT buy a second full wait — that would be the same
+    /// three minutes twice over, which is exactly the stand #1050 records.
+    async fn start_bounded(self: &std::sync::Arc<Self>) -> Result<(), String> {
+        let name = self.builtin.name.clone();
+        let subject = format!("built-in MCP server `{name}`");
+        let watch = self
+            .watch
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        let bound = watch.bound;
+        // How long a start may keep a later call off before it is assumed dead with its caller.
+        let heal_after = bound.saturating_mul(2);
+        {
+            let mut slot = self.starting.lock().unwrap_or_else(|err| err.into_inner());
+            match *slot {
+                Some(began) if began.elapsed() < heal_after => {
+                    jack_provider::debug::log(&format!(
+                        "jack-squire: already starting ({} ms in), not waiting again",
+                        began.elapsed().as_millis()
+                    ));
+                    return Err(jack_tools::start_watch::still_starting_error(&subject));
+                }
+                _ => *slot = Some(std::time::Instant::now()),
+            }
+        }
+        let began = std::time::Instant::now();
+        // Detached ON PURPOSE: the start must outlive the call that gave up on it, and store its own
+        // answer when it gets one. Killed with the call, "still starting" would be a claim about a
+        // process nobody is driving any more — and the download would only resume on the next call,
+        // which is the stand #1050 records.
+        let this = std::sync::Arc::clone(self);
+        let task_watch = watch.clone();
+        let (done, finished) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let out = this.start_watched(&task_watch).await;
+            // A real failure is cached, so the next call reports it instead of paying the wait
+            // again. A start that ran out of time is NOT the failure the server has: it keeps
+            // running and lands here instead, so the next call finds a session (or a real error) —
+            // never a replayed bound sentence.
+            let _ = this.session.set(out);
+            *this.starting.lock().unwrap_or_else(|err| err.into_inner()) = None;
+            let _ = done.send(());
+        });
+        // The slow line: at half the bound, capped, so a shortened bound still gets it early.
+        let slow_at = jack_tools::start_watch::SLOW_START_LINE_AT
+            .min(bound / 2)
+            .max(std::time::Duration::from_millis(1));
+        let mut said_slow = false;
+        let mut finished = finished;
+        loop {
+            if watch.stopped() {
+                // The task carries on underneath and stores the answer; this call stops waiting.
+                return Err(jack_tools::start_watch::start_cancelled_error(&subject));
+            }
+            if began.elapsed() >= bound {
+                return Err(jack_tools::start_watch::start_bound_error(&subject, bound));
+            }
+            if !said_slow && began.elapsed() >= slow_at {
+                said_slow = true;
+                watch.say(jack_tools::start_watch::SLOW_START_NOTICE);
+            }
+            tokio::select! {
+                _ = &mut finished => return Ok(()),
+                () = tokio::time::sleep(START_POLL_INTERVAL) => {}
+            }
+        }
+    }
+
+    /// The start itself, with each blocking step logged and moved off the polling thread.
+    async fn start_watched(
+        &self,
+        watch: &jack_tools::start_watch::StartWatch,
+    ) -> Result<ServerSession, String> {
+        let name = self.builtin.name.clone();
+        // The floor, the last-good bookkeeping and the npm lookup all belong to the `npx` launch. A
+        // configured server (a stub, a probe, an operator override) has no upstream release to
+        // float on, so none of it applies: the retry would replay a failure the server cannot fix,
+        // and the lookup would spawn `npm` from a process that has nothing to do with this server.
+        let floats = launches_through_npx(&self.builtin.config);
+        let (spec, version) = self.spec_and_version();
+        let pinned = resolved_pin_in(&self.env).is_some();
+        // A first run is announced AT ONCE (point 1): the wait is then a download, and a download
+        // nobody announced reads as the hang #1050 records. Only when nothing is cached — and
+        // BEFORE the node floor, which is itself a child process and on a cold machine the first
+        // thing that can be slow (#1057 point 3).
+        if floats && jack_tools::start_watch::never_installed_env(&self.env) {
+            watch.say(&jack_tools::start_watch::first_install_notice(&spec));
+        }
+        if floats {
+            // #1057 point 3: the `node --version` probe is a child and blocks its thread, so on this
+            // path — where there is no npm folder to blame — nothing used to bound it. Moved off the
+            // polling thread so the watch can still fire, and logged like the npm steps so a slow
+            // start says where it is.
+            jack_provider::debug::log("jack-squire: node floor check begin");
+            let floor_started = std::time::Instant::now();
+            let env = self.env.clone();
+            tokio::task::spawn_blocking(move || ensure_node_floor_env(&env))
+                .await
+                .map_err(|err| format!("built-in MCP server `{name}` could not start: {err}"))?
+                .map_err(|err| format!("built-in MCP server `{name}` could not start: {err}"))?;
+            jack_provider::debug::log(&format!(
+                "jack-squire: node floor check took {} ms",
+                floor_started.elapsed().as_millis()
+            ));
+        }
+        // #389: resolve the release npm would serve and verify its tarball against npm's recorded
+        // `dist.integrity` BEFORE `npx` runs anything. Only the `npx` launch has a registry release
+        // to verify — a configured server runs whatever binary it was given.
+        let mut launch_spec = spec.clone();
+        // #315: which release actually came up. A pin names itself; a floating tag does NOT, because
+        // the server's `serverInfo.version` is hardcoded — so the number has to come from npm,
+        // which is exactly what the #389 check just asked it for.
+        let mut resolved: Option<String> = if floats && pinned {
+            Some(version.clone())
+        } else {
+            None
+        };
+        // Whether npm could not be asked at all (absent, offline). Only then may the #842 cached
+        // copy stand in; a reachable npm whose answer is WRONG is a hard refusal below, never a
+        // fallback to the cache.
+        let mut npm_unreachable = false;
+        if floats {
+            let check = tokio::task::spawn_blocking({
+                let spec = spec.clone();
+                let env = self.env.clone();
+                move || check_release(&spec, &env)
+            })
+            .await
+            .map_err(|err| format!("built-in MCP server `{name}` could not start: {err}"))?;
+            match check? {
+                ReleaseCheck::Verified(release) => {
+                    if !pinned {
+                        if let Some(notice) =
+                            version_change_notice(last_good().as_deref(), &release.version)
+                        {
+                            emit_notice(&notice);
+                        }
+                    }
+                    // Launch the EXACT release that was verified, not the floating tag:
+                    // `npx -y @latest` would re-resolve the tag and could install a different
+                    // version than the one whose bytes Jack just checked.
+                    launch_spec = format!("{SQUIRE_PACKAGE}@{}", release.version);
+                    resolved = Some(release.version);
+                }
+                ReleaseCheck::Unreachable(detail) => {
+                    if pinned {
+                        // Ruling 6: a pin is the operator's explicit escape hatch. If the registry
+                        // cannot be reached to verify it, warn and launch it — a missing entry must
+                        // not block an explicitly pinned release.
+                        emit_notice(&format!(
+                            "warning: could not verify Squire {spec} against npm ({detail}); \
+                             launching the pinned release unverified"
+                        ));
+                    } else {
+                        npm_unreachable = true;
+                    }
+                }
+            }
+        }
+        // #842: the operator's own cache already holds a Squire, so a cold start with npm
+        // unreachable launches that instead of waiting minutes for npm. Only for the
+        // floating tag, and only when npm could NOT be asked — when npm answers, the #389
+        // check above already ran (and refused a mismatch), so the cache is never a way
+        // around it.
+        let cached = if floats && !pinned && npm_unreachable {
+            cached_copy_with_env(&self.env)
+        } else {
+            None
+        };
+        let mut session = match &cached {
+            Some((cached_version, entry)) => {
+                emit_notice(&format!(
+                    "using Squire {cached_version} from the local cache; npm is not \
+                             contacted"
+                ));
+                let launched = self.connect_entry(entry, &name).await;
+                if launched.is_ok() {
+                    resolved = Some(cached_version.clone());
+                }
+                launched
+            }
+            None => {
+                // Every install of a new release looks like a hang for its first minute, so
+                // the notice is owed only to the launch that can actually install — which
+                // is exactly the launch the cache missed.
+                //
+                // #746: this is the exact call that painted over the composer row. It is the
+                // first Squire call of a session, so it lands with the TUI already drawing —
+                // `emit_notice` hands the line to the renderer as a transcript note whenever
+                // one is installed, and keeps the stderr write for headless runs.
+                if floats {
+                    emit_notice(&install_notice(&launch_spec));
+                }
+                self.connect_with(launch_spec.clone(), &name).await
+            }
+        };
+        if floats && session.is_err() && !pinned {
+            if let Some(fallback) = last_good() {
+                let fallback_spec = format!("{SQUIRE_PACKAGE}@{fallback}");
+                // #389: the last-known-good fallback is a release too, so it is verified
+                // before it runs — an unverified copy is never launched, on any path. A
+                // registry that cannot be asked keeps the offline fallback working.
+                let permitted = matches!(
+                    check_release(&fallback_spec, &self.env),
+                    Ok(ReleaseCheck::Verified(_) | ReleaseCheck::Unreachable(_))
+                );
+                if permitted {
+                    // #746: mid-turn, like the install notice above — same surface.
+                    emit_notice(&format!(
+                        "warning: Squire {SQUIRE_TAG} did not start; retrying the last \
+                                 version that worked ({fallback})"
+                    ));
+                    session = self.connect_with(fallback_spec, &name).await;
+                    if session.is_ok() {
+                        resolved = Some(fallback.clone());
+                        jack_provider::debug::log(&format!(
+                            "jack-squire: {SQUIRE_TAG} failed to start; fell back to \
+                                     last-known-good {fallback}"
+                        ));
+                    }
+                }
+            }
+        }
+        let session = session?;
+        if let Some(version) = resolved.clone() {
+            remember_last_good(&version);
+        }
+        // Requirement 3: the connected server's roster wins over the checked-in manifest,
+        // so a release newer than the manifest still offers its new tools. An empty
+        // answer keeps the manifest — a server that advertises nothing has nothing better
+        // to offer, and losing every descriptor would be the worse failure.
+        let advertised: Vec<ToolDefinition> = session
+            .tools
+            .iter()
+            .map(|tool| ToolDefinition {
+                name: tool.name().to_string(),
+                description: browser_prefixed(tool.name(), tool.description().to_string()),
+                input_schema: tool.schema(),
+            })
+            .collect();
+        if !advertised.is_empty() {
+            self.connected_defs.set(advertised).ok();
+        }
+        // #315: the resolved release is what the operator asked to see under `--debug`.
+        // `spec` alone says `@latest`, which names the TAG and not the version in use.
+        //
+        // #389: the version is now resolved UP FRONT (the integrity check asked npm), so
+        // "unresolved" means npm could not be asked — not a queued lookup.
+        let unresolved = if floats {
+            "unresolved (npm could not be asked)"
+        } else {
+            "n/a (not an npx launch: no upstream release)"
+        };
+        jack_provider::debug::log(&format!(
+            "jack-squire: launched spec={launch_spec} version={} pinned={pinned} \
+                     tools_advertised={} fallback_roster={}",
+            resolved.as_deref().unwrap_or(unresolved),
+            session.tools.len(),
+            self.builtin.defs.len()
+        ));
+        Ok(session)
     }
 
     /// The tool for `wire_name`, running the call and, when the tool needs one, creating the
@@ -1252,11 +1455,14 @@ impl Lazy {
     /// "No active sessions found." answer is the condition. Best-effort — a probe that fails, or a
     /// create that fails, leaves the call to report its own error exactly as before.
     pub(crate) async fn call_with_session(
-        &self,
+        self: &std::sync::Arc<Self>,
         wire_name: &str,
         input: &Value,
         ctx: &jack_tools::ToolContext,
     ) -> Result<jack_tools::Outcome, String> {
+        // #1057: armed from THIS call's context before anything waits, so ctrl+k/Esc and the
+        // operator's notice line belong to the wait this call is about to have.
+        self.watch_start(ctx);
         let mcp = self.tool(wire_name).await?;
         let created = self.create_session_if_none(wire_name, ctx).await;
         let mut out = mcp.call(input.clone(), ctx).await;
@@ -1607,7 +1813,7 @@ mod tests {
     /// Ownership is prefix-based: a same-named foreign server must not be captured.
     #[test]
     fn owns_only_its_own_wire_prefix() {
-        let lazy = Lazy::new(squire());
+        let lazy = std::sync::Arc::new(Lazy::new(squire()));
         assert!(lazy.owns("mcp__squire__playwright_navigate"));
         assert!(!lazy.owns("mcp__squireling__playwright_navigate"));
         assert!(!lazy.owns("mcp__other__squire"));
@@ -1708,7 +1914,7 @@ mod tests {
             },
             defs: Vec::new(),
         };
-        let lazy = Lazy::new(builtin);
+        let lazy = std::sync::Arc::new(Lazy::new(builtin));
         assert!(
             !log.exists(),
             "constructing the built-in must start nothing"
@@ -1838,7 +2044,7 @@ mod tests {
 
         // Bound, not inline: `tool` borrows the `Lazy`, and an inline `Lazy::new(..)` would be
         // dropped while that borrow is still live.
-        let lazy = Lazy::new(squire()).with_env(env);
+        let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));
         let out = lazy.tool("mcp__squire__probe_echo").await;
 
         let tool = out.expect("a cached Squire starts with no npm on PATH at all");
@@ -1917,7 +2123,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
     /// not poison the session's other tools.
     #[tokio::test]
     async fn a_failed_start_is_a_named_error() {
-        let lazy = Lazy::new(Builtin {
+        let lazy = std::sync::Arc::new(Lazy::new(Builtin {
             name: SQUIRE.to_string(),
             config: McpServerConfig {
                 name: SQUIRE.to_string(),
@@ -1928,7 +2134,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
                 },
             },
             defs: Vec::new(),
-        });
+        }));
         let err = lazy
             .tool("mcp__squire__anything")
             .await
@@ -2166,7 +2372,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             eprintln!("SKIP (#389): no node on this runner");
             return;
         };
-        let lazy = Lazy::new(squire()).with_env(env);
+        let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));
         let out = lazy.tool("mcp__squire__probe_echo").await;
         let argv = read_log(&scratch.join("npm-argv.log"));
 
@@ -2201,7 +2407,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             eprintln!("SKIP (#389): no node on this runner");
             return;
         };
-        let lazy = Lazy::new(squire()).with_env(env);
+        let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));
         let err = lazy
             .tool("mcp__squire__probe_echo")
             .await
@@ -2255,7 +2461,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
         .unwrap();
         std::fs::write(root.join("dist/index.js"), STUB_SQUIRE_JS).unwrap();
 
-        let lazy = Lazy::new(squire()).with_env(env);
+        let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));
         let out = lazy.tool("mcp__squire__probe_echo").await;
         let err = out
             .err()
@@ -2337,7 +2543,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             instructions: String::new(),
             transport: transport.clone(),
         };
-        let lazy = Lazy::new(Builtin {
+        let lazy = std::sync::Arc::new(Lazy::new(Builtin {
             name: SQUIRE.to_string(),
             config: McpServerConfig {
                 name: SQUIRE.to_string(),
@@ -2348,7 +2554,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
                 },
             },
             defs: Vec::new(),
-        });
+        }));
         // Private to this module, so the fake session is injected rather than spawned.
         // Not `.expect()`: `set`'s error type is `ServerSession`, which is not `Debug`.
         assert!(
@@ -2392,6 +2598,382 @@ require("readline").createInterface({ input: process.stdin }).on("line", (line) 
             "#834: headless is the default and is sent explicitly, never left to Squire"
         );
         assert_eq!(args["platform"], "web");
+    }
+
+    // ---- #1057: this is the start that twice stood still — 130 s on `list_sessions` with no line
+    // ---- and no end. These cases drive the REAL launch path with stubs that sleep, so nothing
+    // ---- here reaches a registry.
+
+    /// A sandbox whose stubs stall instead of answering: `npm` sleeps in every command
+    /// (`npm_sleeps`), and/or the `node --version` floor probe sleeps (`node_sleeps`). The second
+    /// is the wait #1057 point 3 names — it is a child process with no npm folder to blame.
+    fn slow_sandbox(
+        tag: &str,
+        npm_sleeps: bool,
+        node_sleeps: bool,
+    ) -> Option<(
+        std::path::PathBuf,
+        std::collections::BTreeMap<String, String>,
+    )> {
+        let node = real_node()?;
+        let scratch = std::env::temp_dir().join(format!(
+            "jack-1057-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin = scratch.join("bin");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let fake = scratch.join("stub-squire.js");
+        std::fs::write(&fake, STUB_SQUIRE_JS).unwrap();
+
+        // The sleeping arm still has to ANSWER, and late: `sleep` then the version, so the floor
+        // probe is a wait that eventually succeeds — a silent stub would be an error, not a stall.
+        let floor = if node_sleeps {
+            "sleep 30; echo v22.12.0".to_string()
+        } else {
+            "echo v22.12.0".to_string()
+        };
+        write_exec(
+            &bin.join("node"),
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then {floor}; exit 0; fi\nexec {node} \"$@\"\n"
+            ),
+        );
+        let npm = if npm_sleeps {
+            "#!/bin/sh\nsleep 30\nexit 0\n".to_string()
+        } else {
+            "#!/bin/sh\nexit 0\n".to_string()
+        };
+        write_exec(&bin.join("npm"), &npm);
+        write_exec(
+            &bin.join("npx"),
+            &format!("#!/bin/sh\nexec {node} '{}'\n", fake.display()),
+        );
+
+        // The stubs come FIRST, but the real PATH stays behind them: `sleep` lives out there, and a
+        // stub dir alone made a sleeper exit at once with no output — which reads as "npm answered
+        // nonsense" rather than as the hang these cases are about.
+        let behind = std::env::var("PATH").unwrap_or_default();
+        let env: std::collections::BTreeMap<String, String> = [
+            (
+                "PATH".to_string(),
+                format!("{}:{behind}", bin.to_string_lossy()),
+            ),
+            ("HOME".to_string(), scratch.to_string_lossy().into_owned()),
+        ]
+        .into_iter()
+        .collect();
+        Some((scratch, env))
+    }
+
+    /// A call context that captures the operator's line and nothing else.
+    fn slow_ctx(
+        scratch: &std::path::Path,
+        said: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        cancelled: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> jack_tools::ToolContext {
+        jack_tools::ToolContext {
+            workspace_root: scratch.to_path_buf(),
+            cwd: scratch.to_path_buf(),
+            call_id: "1057".into(),
+            allowed_roots: Vec::new(),
+            output: Some(std::sync::Arc::new(move |line: &str| {
+                said.lock().unwrap().push(line.to_string());
+            })),
+            background: None,
+            interviewer: None,
+            cancelled,
+            scratch_tmpdir: None,
+            shim_path: None,
+        }
+    }
+
+    /// Point 1, the recorded stand: nothing is installed, so the wait is a download — the line is
+    /// owed AT ONCE, and the call still ends at ONE bound with a sentence the model can act on.
+    ///
+    /// RED on main: there is no line and no bound at all, so this sleeps the stub's 30 s.
+    #[tokio::test]
+    // The process-global bound is serialised on `ENV_LOCK` on purpose, and held across the wait.
+    #[allow(clippy::await_holding_lock)]
+    async fn a_first_run_says_so_at_once_and_ends_at_the_bound() {
+        let Some((scratch, env)) = slow_sandbox("first-line", true, false) else {
+            eprintln!("SKIP (#1057): no node on this runner");
+            return;
+        };
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var(jack_tools::start_watch::BOUND_MS_ENV, "1000");
+
+        let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));
+        let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let ctx = slow_ctx(&scratch, said.clone(), None);
+        lazy.watch_start(&ctx);
+
+        let began = std::time::Instant::now();
+        let call = lazy.tool("mcp__squire__list_sessions").await;
+        let elapsed = began.elapsed();
+        let err = call
+            .err()
+            .expect("a start that never finishes must end the call");
+
+        assert!(
+            said.lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains("first time")),
+            "the first-run download must be announced at once; said: {:?}",
+            said.lock().unwrap()
+        );
+        assert!(
+            err.contains("did not finish starting within 1s"),
+            "the bound must name ONE number and stop the wait: {err}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the call must end at the bound, not at the stub's own 30 s; took {elapsed:?}"
+        );
+        std::env::remove_var(jack_tools::start_watch::BOUND_MS_ENV);
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// Point 2, and the one the lead actually feels: the bound is spent ONCE. The very next call
+    /// must be told the server is still starting instead of waiting the whole bound again.
+    ///
+    /// RED on main: the second call waits again, which is the same three minutes twice.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn the_next_call_is_told_it_is_still_starting_at_once() {
+        let Some((scratch, env)) = slow_sandbox("still-starting", true, false) else {
+            eprintln!("SKIP (#1057): no node on this runner");
+            return;
+        };
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var(jack_tools::start_watch::BOUND_MS_ENV, "1000");
+
+        let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));
+        let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        lazy.watch_start(&slow_ctx(&scratch, said, None));
+        let first = lazy.tool("mcp__squire__list_sessions").await;
+        assert!(first.is_err(), "the first call must spend the bound");
+
+        let began = std::time::Instant::now();
+        let second = lazy.tool("mcp__squire__list_sessions").await;
+        let elapsed = began.elapsed();
+        let err = second
+            .err()
+            .expect("a start still running must not hand over a tool");
+        assert!(
+            err.contains("still starting"),
+            "the second call must be told at once: {err}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(400),
+            "the second call must not pay the bound again; took {elapsed:?}"
+        );
+        std::env::remove_var(jack_tools::start_watch::BOUND_MS_ENV);
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// Point 3: before any npm step there is a child — the `node --version` floor probe. In the
+    /// first stand no npm folder existed at all, so this is where the wait really was. It must be
+    /// off the polling thread and inside the SAME bound.
+    ///
+    /// RED on main: the probe blocks the thread on the way in, so nothing can fire.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_start_stalled_in_the_node_floor_is_bounded_too() {
+        let Some((scratch, env)) = slow_sandbox("node-floor", false, true) else {
+            eprintln!("SKIP (#1057): no node on this runner");
+            return;
+        };
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::env::set_var(jack_tools::start_watch::BOUND_MS_ENV, "1000");
+
+        let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));
+        let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        lazy.watch_start(&slow_ctx(&scratch, said, None));
+        let began = std::time::Instant::now();
+        let err = lazy
+            .tool("mcp__squire__list_sessions")
+            .await
+            .err()
+            .expect("a floor that never answers must still end the call");
+        let elapsed = began.elapsed();
+        assert!(
+            err.contains("did not finish starting within 1s"),
+            "the floor wait sits under the same bound: {err}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the floor must not hold the thread past the bound; took {elapsed:?}"
+        );
+        std::env::remove_var(jack_tools::start_watch::BOUND_MS_ENV);
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// Point 1: ctrl+k / Esc ends the wait, and says so in its own words rather than as a timeout.
+    #[tokio::test]
+    async fn ctrl_k_ends_the_wait_with_its_own_sentence() {
+        let Some((scratch, env)) = slow_sandbox("cancel", true, false) else {
+            eprintln!("SKIP (#1057): no node on this runner");
+            return;
+        };
+        let lazy = std::sync::Arc::new(Lazy::new(squire()).with_env(env));
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopper = {
+            let flag = flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = {
+            let flag = flag.clone();
+            std::sync::Arc::new(move || flag.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        lazy.watch_start(&slow_ctx(&scratch, said, Some(cancelled)));
+
+        let began = std::time::Instant::now();
+        let err = lazy
+            .tool("mcp__squire__list_sessions")
+            .await
+            .err()
+            .expect("a cancelled wait must end the call");
+        let elapsed = began.elapsed();
+        stopper.join().ok();
+        assert!(
+            err.contains("stopped starting because the turn was cancelled"),
+            "a stopped start must say it was stopped: {err}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "the wait must end soon after the key; took {elapsed:?}"
+        );
+        std::fs::remove_dir_all(&scratch).ok();
+    }
+
+    /// Point 2, the row TURNED ROUND: for the lead's own words the real stage-1 ranker offers no
+    /// `mcp__squire__` tool at all, and for browser words it does.
+    ///
+    /// The first attempt got this backwards. It made `list_sessions` reachable for "helper" by
+    /// appending "Jack's own helper sessions: agent, task, helper" — so a lead asking for its
+    /// helpers was handed a roster of BROWSER sessions and spent a call learning that. The tool is
+    /// reachable for browser words; the helper words belong to `find_agents` and the task board.
+    ///
+    /// Measured against the real ranker over a pool that also holds ordinary tools, because the
+    /// noise rule is what a one-server pool cannot show.
+    #[test]
+    fn plain_words_do_not_offer_a_browser_tool_and_browser_words_do() {
+        use jack_tools::{DeferredTool, Relevance, TokenOverlap};
+        let mut pool: Vec<DeferredTool> = squire()
+            .defs
+            .iter()
+            .map(|def| DeferredTool::from_parts(&def.name, &def.description, &def.input_schema))
+            .collect();
+        for other in [
+            ("Bash", "Run a shell command in the project."),
+            ("Read", "Read a file from disk."),
+            ("Edit", "Replace a string in a file."),
+            ("Grep", "Search files for a pattern."),
+            ("WebSearch", "Search the web and read the results."),
+            ("TaskOutput", "Read a background task's output."),
+        ] {
+            pool.push(DeferredTool::from_parts(other.0, other.1, &Value::Null));
+        }
+        let top_five = |query: &str| -> Vec<String> {
+            TokenOverlap
+                .rank(query, &pool)
+                .unwrap_or_default()
+                .iter()
+                .take(5)
+                .map(|(idx, _)| pool[*idx].name.clone())
+                .collect()
+        };
+
+        for query in ["task", "agent", "helper", "my helpers", "sage task board"] {
+            let top = top_five(query);
+            assert!(
+                !top.iter().any(|name| name.starts_with("mcp__squire__")),
+                "`{query}` is not a browser question, so no browser tool may be offered; top five: \
+                 {top:?}"
+            );
+        }
+
+        for query in ["browser session", "open a web page", "phone"] {
+            let top = top_five(query);
+            assert!(
+                top.iter().any(|name| name.starts_with("mcp__squire__")),
+                "`{query}` names a browser or a phone, so the tool must be offered; top five: \
+                 {top:?}"
+            );
+        }
+
+        // Named outright, a tool is still reachable with no browser word in the query.
+        let by_name = top_five("mcp__squire__list_sessions");
+        assert_eq!(
+            by_name.first().map(String::as_str),
+            Some("mcp__squire__list_sessions"),
+            "a named tool must not be filtered away; top five: {by_name:?}"
+        );
+    }
+
+    /// Point 4, the wrong choice: `list_sessions` was called on a job with no browser because its
+    /// own text says "Appium sessions" and never the word browser. The wrapper now leads every tool
+    /// of this server with the word, so `find_tools` can reach it for "browser".
+    ///
+    /// It is the MANIFEST the lead is offered before any connection, so the assertion runs on the
+    /// descriptors exactly as they are handed over.
+    #[test]
+    fn every_offered_tool_leads_with_the_browser_word() {
+        let builtin = squire();
+        let sessions = builtin
+            .defs
+            .iter()
+            .find(|def| def.name == "mcp__squire__list_sessions")
+            .expect("the recorded tool is in the shipped roster");
+        assert!(
+            sessions.description.starts_with("Browser: "),
+            "the tool that was wrongly called must say what it needs: {}",
+            sessions.description
+        );
+        assert!(
+            sessions.description.contains("Appium sessions"),
+            "the server's own words stay, only prefixed: {}",
+            sessions.description
+        );
+        // #1057 point 1: and it says what it is NOT. The first tail claimed these were "Jack's own
+        // helper sessions", so a lead looking for its helpers read a browser roster.
+        assert!(
+            sessions.description.contains("not Jack's own helpers"),
+            "a session tool must say which session it means: {}",
+            sessions.description
+        );
+        for def in &builtin.defs {
+            assert!(
+                def.description.starts_with("Browser: "),
+                "{} is offered unmarked, so `find_tools` cannot find it by the word: {}",
+                def.name,
+                def.description
+            );
+        }
+        // Idempotent: a re-wrapped description is not prefixed twice, and the session tail is not
+        // appended twice either.
+        assert_eq!(
+            browser_prefixed("x", browser_prefixed("x", "List tabs.".to_string())),
+            "Browser: List tabs."
+        );
+        let session_name = "mcp__squire__list_sessions";
+        let once = browser_prefixed(session_name, "List all sessions.".to_string());
+        assert_eq!(browser_prefixed(session_name, once.clone()), once);
     }
 }
 

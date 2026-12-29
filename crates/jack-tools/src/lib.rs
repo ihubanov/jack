@@ -816,6 +816,10 @@ mod browser_display;
 // `-D warnings` as dead code.
 #[cfg(any(feature = "webfetch", test))]
 mod headless_signals;
+// #1057: the one bound on a slow start, and the switches that end it. UNGATED on purpose — the
+// built-in `mcp__squire__*` server is in `jack-cli`, which does not enable `webfetch`, and both
+// paths to the browser helper must share this answer rather than carry a copy each.
+pub mod start_watch;
 // #555: the DEFAULT browser host — a Squire Jack starts on this machine, with no tunnel and no
 // config. The remote endpoint stays an option (`JACK_SQUIRE_ENDPOINT`); the fleet host is only the
 // live test host that exercises it. Gated with `browser_display`: it starts one and owns it.
@@ -938,7 +942,7 @@ pub use deferred::{
     capability_key, cosine, eager_spec_matches, eager_spec_prefix, DeferredPolicy,
     DeferredRegistry, DeferredState, DeferredTool, Embedder, FindTools, Framing, Gate,
     GateCandidate, GateContext, LoadReport, LoadTrace, Relevance, Selection, TokenOverlap,
-    EAGER_CORE, FIND_TOOLS, GATE_THRESHOLD, SHORTLIST, STUB_SUMMARY_CHARS,
+    BROWSER_MARKER, EAGER_CORE, FIND_TOOLS, GATE_THRESHOLD, SHORTLIST, STUB_SUMMARY_CHARS,
 };
 pub use description::{
     Dedicated, DescriptionEnv, ENTER_WORKTREE_DESCRIPTION, EXIT_WORKTREE_DESCRIPTION,
