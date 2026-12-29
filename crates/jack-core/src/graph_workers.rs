@@ -819,7 +819,8 @@ pub struct ChildEvidence {
 /// `echo "3 passed"` typed the line and a heredoc note spelled it, so neither is a run's output;
 /// [`crate::claims::prints_its_own_text`] is the same test the lead's own calls are held to, applied
 /// to the child's input. A failed call contributes nothing to EITHER half: a red line cannot settle a
-/// green claim, and a command that exited nonzero did not stand (`claims::ran`).
+/// green claim, and a command that exited nonzero did not stand (`claims::ran`). Nor does an `echo`
+/// contribute either half — its words are the child's own, so quoting them proves nothing.
 #[must_use]
 pub fn printed_evidence(messages: &[jack_provider::Message]) -> ChildEvidence {
     use jack_provider::ContentBlock;
@@ -866,15 +867,24 @@ pub fn printed_evidence(messages: &[jack_provider::Message]) -> ChildEvidence {
                 content,
                 is_error,
                 ..
-            } if !is_error => Some((tool_use_id, content)),
+            } => Some((tool_use_id, content, !is_error)),
             _ => None,
         })
         .collect();
-    for (tool_use_id, content) in blocks.into_iter().rev() {
+    for (tool_use_id, content, ok) in blocks.into_iter().rev() {
         let Some((name, text, command)) = commands.get(tool_use_id.as_str()) else {
             continue;
         };
+        // A red line cannot settle a green claim, and the check has no idea the call failed —
+        // `haystack()` joins commands and lines, `ran()` accepts any hit in it, and the hand-off
+        // call is not itself failed. So a failed command would let `cargo test -p x passed` stand
+        // on a helper's RED run.
+        if !ok {
+            continue;
+        }
         // The print test reads the PATH text as well, so a `Read`'s or `Grep`'s lines still count.
+        // And an `echo` is the child's own words, so neither half may be taken from it — otherwise
+        // `12 passed` stands on a helper's `echo "12 passed"` (#1081).
         if crate::claims::prints_its_own_text(text) {
             continue;
         }
@@ -1826,15 +1836,6 @@ fn append_observation_with(
             map.insert(
                 CHILD_LINES_OUTCOME_KEY.to_string(),
                 serde_json::json!(child_lines),
-            );
-        }
-    }
-    // #1069 (2): the commands behind those lines, same absent-rather-than-empty rule.
-    if !child_commands.is_empty() {
-        if let Some(map) = fields.as_object_mut() {
-            map.insert(
-                CHILD_COMMANDS_OUTCOME_KEY.to_string(),
-                serde_json::json!(child_commands),
             );
         }
     }

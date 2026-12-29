@@ -5007,6 +5007,9 @@ impl<F: ChildAgentFactory> SubagentSpawner for SubagentRunner<F> {
             None => None,
         };
         let mut child = self.factory.build(&spec);
+        // #1098: the row this run just registered is the identity the press folds a command by
+        // (`TaskEntry::id`) — a uuid, NOT the `subagent-N` display name the log prints.
+        child.caller_row = Some(agent_id.clone());
         if let Some(token) = &cancel {
             child = child.with_cancel(token.clone());
         }
@@ -5560,7 +5563,9 @@ impl<F: ChildAgentFactory> SubagentRunner<F> {
         // #303 S1: a background child is RUNNING until the dispatcher's completion reports it; the
         // registry entry is carried on the job so the join can close it.
         self.register_task(&handle.id, &spec, agent_type, true);
-        let child = self.factory.build(&spec);
+        let mut child = self.factory.build(&spec);
+        // #1098: same as the foreground path — the registry row is what the press matches by.
+        child.caller_row = Some(handle.id.clone());
         let dispatched = dispatcher.dispatch(BackgroundJob {
             handle: handle.clone(),
             child,

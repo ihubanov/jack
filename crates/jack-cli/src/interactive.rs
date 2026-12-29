@@ -9573,16 +9573,37 @@ async fn stop_running_agents(
     let held: Vec<jack_tools::active_waits::HeldWait> = Vec::new();
     // A HELPER's own foreground command is a group in that same table, and the helper already owns a
     // row above, carrying the command its activity named — so the group is the SAME run and must not
-    // appear a second time beside it, nor be lost by skipping the helper. Matching the two by command
-    // TEXT went wrong whenever the activity and the table disagreed, so the pairing is by PROCESS:
-    // the shell's parent is the helper, and its parent's group is the helper's own wait group.
+    // appear a second time beside it, nor be lost by skipping the helper.
+    //
+    // #1098: the pairing is by CALLER ID, carried in the entry where the call starts. Matching by
+    // command TEXT went wrong whenever the activity and the table disagreed, and the previous
+    // process-parent pairing never matched at all: a helper runs INSIDE Jack, so its shell's parent
+    // is Jack and Jack's group is in no `agent` wait — the helper's command was listed a second time
+    // beside its own row, and the operator was told of a copy that never ran. `foreground_owner` is
+    // kept as the second answer for a shell started outside this seam.
     let owned: Vec<u32> = held
         .iter()
         .filter(|wait| wait.kind == "agent")
         .filter_map(|wait| wait.group)
         .collect();
-    for (group, command, secs) in &live_foreground {
+    // The ids that still have a row in THIS snapshot. A caller whose row is gone (it ended while its
+    // command lived) owns nothing, and its command must then be named rather than dropped.
+    let rows: std::collections::HashSet<&str> = snapshot
+        .iter()
+        .filter(|entry| entry.status.is_live() && !entry.is_monitor())
+        .map(|entry| entry.id.as_str())
+        .collect();
+    for (group, command, secs, caller) in &live_foreground {
         // The helper's own run: its row above is the one entry, and it already carries the command.
+        // #1098: matched on the ROW id — the second half of the caller — because `rows` holds
+        // `entry.id` (a uuid). The first half is the `subagent-N` display name, which appears in no
+        // snapshot, so comparing that one left every helper's command listed twice.
+        if caller
+            .as_ref()
+            .is_some_and(|(_, row)| rows.contains(row.as_str()))
+        {
+            continue;
+        }
         if jack_tools::foreground_owner(*group).is_some_and(|owner| owned.contains(&owner)) {
             continue;
         }
@@ -15086,6 +15107,323 @@ mod tests {
             "only the unstarted row is never-started: {facts:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A REAL helper — an in-process `Bash` call, exactly as the pool starts one — is ONE entry
+    /// for its command, never its row plus a second copy of the same command (#1098).
+    ///
+    /// The helper runs **inside** Jack, so the parent of its shell is Jack and Jack's group is in
+    /// no `agent` wait: the `/proc` pairing never matches, the row above carries the command AND
+    /// the foreground table carries it again with a different clock, and the operator was told of
+    /// "a second copy" that never ran. `a_worked_row_is_ended_with_its_command_and_an_unstarted_row
+    /// _never_started` tracks no shell at all, so it cannot see this.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_helper_command_is_one_entry_and_not_a_second_copy() {
+        let _serial = stop_serial();
+        jack_tools::active_waits::reset_for_test();
+        let dir = std::env::temp_dir().join(format!("jack-1098-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("the scratch dir can be made");
+        let ctx = ToolContext {
+            workspace_root: dir.clone(),
+            cwd: dir.clone(),
+            call_id: "call-1098".to_string(),
+            allowed_roots: Vec::new(),
+            output: None,
+            background: None,
+            interviewer: None,
+            cancelled: None,
+            scratch_tmpdir: None,
+            shim_path: None,
+        };
+        // No dispatcher: the call stays in the foreground and fills the table the press reads.
+        let bash = jack_tools::Bash::with_dispatch(false);
+        let call = tokio::spawn(async move {
+            // The scope `Agent::run_tool_cancellable` opens around every call — the seam this row
+            // is about, entered here the same way so the shell is stamped with its caller.
+            let _caller = jack_tools::tool_caller::enter(Some("child-1"), Some("child-1"));
+            let _ = bash
+                .call(serde_json::json!({ "command": "sleep 300" }), &ctx)
+                .await;
+        });
+        // The shell is tracked AFTER the fork, so the press must not run before it is in the table.
+        for _ in 0..400 {
+            if !jack_tools::live_foreground().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            !jack_tools::live_foreground().is_empty(),
+            "the helper's shell is running and tracked"
+        );
+        let tasks = jack_core::TaskRegistry::new();
+        tasks.register_as("child-1", a_task("child-1", "Job 1", "Bash sleep 300"));
+
+        let facts = press(&tasks, None).await;
+        call.abort();
+
+        let named: Vec<_> = facts
+            .ended
+            .iter()
+            .filter(|run| run.command.as_deref() == Some("sleep 300"))
+            .collect();
+        assert_eq!(
+            named.len(),
+            1,
+            "one command of one helper is ONE entry: {facts:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #1098: the REAL thing — a helper spawned through the factory and runner the product uses,
+    /// running a real `Bash`, registered by the runner itself — must be folded by the id the press
+    /// actually keeps.
+    ///
+    /// The rows above write `child-1` by hand on BOTH sides, so they agree with themselves and stay
+    /// green over the defect: the scope published `config.agent_id` (`subagent-N`, the name `--debug`
+    /// prints, subagents.rs) while the snapshot is keyed by the registry entry the runner minted
+    /// (`entry.id`, a uuid). Nothing matched, so the helper's command was named a second time beside
+    /// its own row. `spun` starts the helper and returns once its shell is in the table.
+    async fn spun(
+        tasks: &Arc<jack_core::TaskRegistry>,
+        ws: &std::path::Path,
+        agent_call: bool,
+    ) -> tokio::task::JoinHandle<String> {
+        let provider = Arc::new(
+            StubProvider::new(Quirks::VANILLA)
+                .with_script(vec![
+                    Event::ToolCallDelta {
+                        id: "c1".into(),
+                        name: Some("Bash".into()),
+                        // The guard refuses a bare long sleep in a helper (no background
+                        // dispatcher); its own escape marker keeps this a real foreground shell.
+                        arguments_json: serde_json::json!({
+                            "command": "touch runner-marker; sleep 300 # jack:allow-shell"
+                        })
+                        .to_string(),
+                    },
+                    Event::MessageStop {
+                        stop_reason: jack_provider::StopReason::ToolUse,
+                    },
+                ])
+                .with_script(vec![
+                    Event::TextDelta { text: "ran".into() },
+                    Event::MessageStop {
+                        stop_reason: jack_provider::StopReason::EndTurn,
+                    },
+                ]),
+        );
+        let factory = crate::subagents::test_child_factory(
+            Arc::clone(&provider) as Arc<dyn jack_provider::Provider>,
+            ws,
+        );
+        let probe = Arc::clone(&provider);
+        let spawner =
+            Arc::new(jack_core::SubagentRunner::new(factory).with_task_registry(Arc::clone(tasks)));
+        // The input is the `Agent` call's own, so both spawn paths start from what the model writes.
+        let input = serde_json::json!({
+            "description": "Job 1",
+            "prompt": "run the sleep",
+        });
+        let spec = jack_core::agents::SubagentSpec::from_input(&input).expect("the spec parses");
+        let call = tokio::spawn(async move {
+            let out = if agent_call {
+                // The lead's `Agent` call: the runner intercepts it and spawns from the same spec.
+                let runner = jack_core::agents::AgentToolRunner::only(spawner);
+                jack_core::ToolRunner::run(&runner, "c1", "Agent", &input).await
+            } else {
+                use jack_core::SubagentSpawner;
+                // The pool's way: the scheduler working a row calls `spawn` directly.
+                spawner.spawn(spec).await
+            };
+            format!("is_error={} content={}", out.is_error, out.content)
+        });
+        // Wait for the row the runner registers AND a live shell. `live_foreground()` is
+        // process-global, so under a parallel run a neighbour's shell makes it non-empty at the
+        // first instant; polling only that breaks out before this child has even answered, and the
+        // snapshot assert below then finds no row — and, returning before `press`, leaks a live
+        // shell into every test that follows.
+        for _ in 0..400 {
+            if !tasks.snapshot().is_empty() && !jack_tools::live_foreground().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        if jack_tools::live_foreground().is_empty() {
+            let snap = tasks.snapshot();
+            let marker = ws.join("runner-marker").exists();
+            let reqs = probe.requests().len();
+            let said: String = probe
+                .requests()
+                .last()
+                .map(|r| {
+                    r.messages
+                        .iter()
+                        .flat_map(|m| m.content.iter())
+                        .filter_map(|b| match b {
+                            jack_provider::ContentBlock::ToolResult { content, .. } => {
+                                Some(content.to_string())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                })
+                .unwrap_or_default();
+            let why = call.await.expect("the spawn task did not panic");
+            panic!(
+                "no shell was tracked; marker={marker}; requests={reqs}; bash said: {said}; \
+                 spawn answered: {why}; rows: {snap:?}"
+            );
+        }
+        call
+    }
+
+    async fn one_entry_for_a_real_helper(agent_call: bool) {
+        let _serial = stop_serial();
+        jack_tools::active_waits::reset_for_test();
+        let ws = std::env::temp_dir().join(format!(
+            "jack-1098r-{}-{}",
+            std::process::id(),
+            if agent_call { "agent" } else { "pool" }
+        ));
+        std::fs::create_dir_all(&ws).expect("the scratch tree is made");
+        let tasks = Arc::new(jack_core::TaskRegistry::new());
+
+        let call = spun(&tasks, &ws, agent_call).await;
+        // The row the REAL runner registered — no id written by hand anywhere in this row.
+        assert_eq!(
+            tasks.snapshot().len(),
+            1,
+            "the runner registers the helper: {:?}",
+            tasks.snapshot()
+        );
+        // The two sides the fold compares, printed on a RED so the mismatch is readable: the ROW
+        // id the snapshot is keyed by, and the `(agent, row)` the scope stamped on the call. Sampled
+        // BEFORE the press, which ends the shell and empties the table.
+        let row_ids: Vec<String> = tasks.snapshot().iter().map(|e| e.id.clone()).collect();
+        let stamped: Vec<String> = jack_tools::live_foreground()
+            .iter()
+            .map(|(_, _, _, caller)| format!("{caller:?}"))
+            .collect();
+        let facts = press(&tasks, None).await;
+        call.abort();
+
+        let named: Vec<_> = facts
+            .ended
+            .iter()
+            .filter(|run| {
+                run.command
+                    .as_deref()
+                    .is_some_and(|cmd| cmd.contains("sleep 300"))
+            })
+            .collect();
+        assert_eq!(
+            named.len(),
+            1,
+            "one command of one helper is ONE entry (agent_call={agent_call}): rows={row_ids:?} \
+             stamped={stamped:?} facts={facts:?}"
+        );
+        // And it is the helper's OWN row that carries it — not a copy standing beside one.
+        assert_eq!(
+            named[0].title, "Job 1",
+            "the command rides the helper's row (agent_call={agent_call}): {facts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// The pool's row: the scheduler spawns the helper itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_real_helpers_command_is_one_entry_at_the_press() {
+        one_entry_for_a_real_helper(false).await;
+    }
+
+    /// The lead's `Agent` call: same helper, spawned through the tool the model calls.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_real_helpers_command_is_one_entry_through_the_agent_call() {
+        one_entry_for_a_real_helper(true).await;
+    }
+
+    /// Two helpers running the SAME command text are still TWO entries — the fold is by caller, so
+    /// identical text cannot merge them. The lead's own command, in the same table, stays a third.
+    #[tokio::test]
+    async fn two_helpers_with_one_command_are_two_entries() {
+        let _serial = stop_serial();
+        jack_tools::active_waits::reset_for_test();
+        let tasks = jack_core::TaskRegistry::new();
+        tasks.register_as("child-1", a_task("child-1", "Job 1", "Bash sleep 300"));
+        tasks.register_as("child-2", a_task("child-2", "Job 2", "Bash sleep 300"));
+        jack_tools::track_foreground_by(999_901, "sleep 300", Some("child-1"), Some("child-1"));
+        jack_tools::track_foreground_by(999_902, "sleep 300", Some("child-2"), Some("child-2"));
+        // The lead's own call: no caller id, no row — it must never be swallowed by the fold.
+        jack_tools::track_foreground(999_903, "make check");
+
+        let facts = press(&tasks, None).await;
+        for group in [999_901, 999_902, 999_903] {
+            jack_tools::forget_foreground(group);
+        }
+
+        let titles: Vec<_> = facts.ended.iter().map(|run| run.title.as_str()).collect();
+        assert_eq!(
+            titles.iter().filter(|title| **title == "Job 1").count(),
+            1,
+            "each helper is named once, by its row: {facts:?}"
+        );
+        assert_eq!(
+            titles.iter().filter(|title| **title == "Job 2").count(),
+            1,
+            "the second helper is named too, though its text is identical: {facts:?}"
+        );
+        assert_eq!(
+            titles
+                .iter()
+                .filter(|title| **title == "make check")
+                .count(),
+            1,
+            "the lead's own command is named once: {facts:?}"
+        );
+        assert_eq!(
+            facts.ended.len(),
+            3,
+            "two helpers and the lead's command are three entries: {facts:?}"
+        );
+    }
+
+    /// A helper that ENDED while its command still lives owns no row, so its command must be named
+    /// rather than dropped — the fold skips a caller only while that caller's row is in the snapshot.
+    #[tokio::test]
+    async fn a_command_of_a_helper_with_no_row_left_is_still_named() {
+        let _serial = stop_serial();
+        jack_tools::active_waits::reset_for_test();
+        let tasks = jack_core::TaskRegistry::new();
+        tasks.register_as("child-1", a_task("child-1", "Job 1", "Bash sleep 300"));
+        jack_tools::track_foreground_by(999_911, "sleep 300", Some("child-1"), Some("child-1"));
+        // The row is GONE (the helper ended); its command is still in the table.
+        jack_tools::track_foreground_by(
+            999_912,
+            "sleep 300",
+            Some("gone-child"),
+            Some("gone-child"),
+        );
+
+        let facts = press(&tasks, None).await;
+        jack_tools::forget_foreground(999_911);
+        jack_tools::forget_foreground(999_912);
+
+        assert_eq!(
+            facts.ended.len(),
+            2,
+            "the row and the orphaned command are both named: {facts:?}"
+        );
+        assert_eq!(
+            facts
+                .ended
+                .iter()
+                .filter(|run| run.title == "sleep 300")
+                .count(),
+            1,
+            "the orphaned command is named on its own: {facts:?}"
+        );
     }
 
     /// A refused cancel is a run that was ALREADY ENDING: `ended`, never `not_started`.
