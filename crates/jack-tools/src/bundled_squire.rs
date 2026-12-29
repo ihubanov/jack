@@ -361,16 +361,47 @@ pub fn child_died_error(endpoint: &str, status: &str, stderr_tail: &str) -> Stri
     )
 }
 
-/// The environment the child is spawned with.
+/// The two environment values a start resolves from, carried as a VALUE (#1077).
 ///
-/// **The session's own `PATH`, not a fixed or login-shell one (#907).** The reported machine had a
-/// session PATH resolving Node 26 (nvm) while a default PATH resolved `/usr/local/bin/node` at
-/// v20.15, so a launcher that resolves Node its own way starts the child on the wrong one. Asking
-/// the profile shell is what makes this the *same* PATH the Bash tool and the Squire stdio MCP use,
-/// which the issue measures as working in the very same session.
+/// `start` read both off the process environment, so a test could only steer it with
+/// `std::env::set_var` — process-wide, and read by every other row in the binary while it lasted.
+/// A row that started a command in that window inherited the stub shell, and when the guard went
+/// away it also deleted the directory holding it: the other row was left pointing at a shell that
+/// no longer existed (`bash::tests::an_ordinary_loud_command_is_never_called_partial`, run 243,
+/// `/bin/sh: cannot open …/bin/shell`).
+///
+/// Production reads the same two values it always did ([`StartEnv::from_process`]); a test hands
+/// its own in and leaves the process environment alone.
 #[cfg(feature = "webfetch")]
-fn session_path() -> Option<String> {
-    session_path_with(&crate::bash::profile_shell())
+#[derive(Debug, Clone, Default)]
+pub struct StartEnv {
+    /// The profile shell to ask for the session `PATH`; `None` uses the process `$SHELL`.
+    pub shell: Option<String>,
+    /// A `PATH` to fall back on when no shell can be asked at all.
+    pub path: Option<String>,
+}
+
+#[cfg(feature = "webfetch")]
+impl StartEnv {
+    /// The process environment — what a real launch uses.
+    #[must_use]
+    pub fn from_process() -> Self {
+        Self {
+            shell: std::env::var("SHELL").ok(),
+            path: std::env::var("PATH").ok(),
+        }
+    }
+}
+
+/// [`session_path`] for a caller with its own shell instead of the process `$SHELL`.
+#[cfg(feature = "webfetch")]
+fn session_path_from(env: &StartEnv) -> Option<String> {
+    session_path_with(
+        &env.shell
+            .clone()
+            .filter(|shell| !shell.trim().is_empty())
+            .unwrap_or_else(crate::bash::profile_shell),
+    )
 }
 
 /// The PATH probe for `shell`, in its **own session** (#493).
@@ -410,7 +441,7 @@ fn session_path_with(shell: &str) -> Option<String> {
 /// caller reports "too old" rather than "missing".
 #[cfg(feature = "webfetch")]
 fn node_version_on(path: Option<&str>) -> Option<String> {
-    let mut command = Command::new("node");
+    let mut command = Command::new(program_on(path, &["node", "node.exe"]));
     command
         .arg("--version")
         .stdin(Stdio::null())
@@ -834,9 +865,19 @@ fn resolve_release(version: Option<&str>, path: Option<&str>) -> Result<SquireRe
 /// `node`/`npx` applies to the verifier too.
 #[cfg(feature = "webfetch")]
 fn npm_program(path: Option<&str>) -> String {
+    program_on(path, &["npm", "npm.cmd", "npm.exe"])
+}
+
+/// `name` resolved to an absolute path on `path`, or the bare name when `path` names none (#1077).
+///
+/// The child is spawned with `PATH` set to the probed session PATH, but `Command::new` resolves the
+/// PROGRAM on the process PATH — so without this a test that never touches the process environment
+/// would still be handed whichever `node`/`npx` the operator's own PATH resolves first.
+#[cfg(feature = "webfetch")]
+fn program_on(path: Option<&str>, names: &[&str]) -> String {
     if let Some(path) = path {
         for dir in std::env::split_paths(path) {
-            for name in ["npm", "npm.cmd", "npm.exe"] {
+            for name in names {
                 let candidate = dir.join(name);
                 if candidate.is_file() {
                     return candidate.to_string_lossy().into_owned();
@@ -844,7 +885,7 @@ fn npm_program(path: Option<&str>) -> String {
             }
         }
     }
-    "npm".to_string()
+    names.first().copied().unwrap_or_default().to_string()
 }
 
 /// Run `npm` on the session PATH with the child-env scrub applied (#389).
@@ -970,8 +1011,19 @@ pub async fn start(
     taken: &[u16],
     watch: &StartWatch,
 ) -> Result<BundledSquire, String> {
+    start_in(&StartEnv::from_process(), version, taken, watch).await
+}
+
+/// [`start`] with the environment carried as a VALUE instead of read from the process (#1077).
+#[cfg(feature = "webfetch")]
+pub async fn start_in(
+    env: &StartEnv,
+    version: Option<&str>,
+    taken: &[u16],
+    watch: &StartWatch,
+) -> Result<BundledSquire, String> {
     let started = Instant::now();
-    let work = start_guarded(version, taken, watch);
+    let work = start_guarded(env, version, taken, watch);
     tokio::pin!(work);
     // Half the bound, capped at [`SLOW_START_LINE_AT`]: a shipped bound gets the fixed second, and
     // a test that shortens the bound still gets its line proportionally early rather than never.
@@ -1000,6 +1052,7 @@ pub async fn start(
 /// The start itself, with its steps logged and told (#1053 points 1 and 2).
 #[cfg(feature = "webfetch")]
 async fn start_guarded(
+    env: &StartEnv,
     version: Option<&str>,
     taken: &[u16],
     watch: &StartWatch,
@@ -1017,7 +1070,7 @@ async fn start_guarded(
     // itself (#907): probing one PATH and spawning with another is exactly how a present Node 26
     // became a `/usr/local/bin/node` v20 child. Falls back to the process PATH when the profile
     // shell cannot be asked.
-    let path = session_path().or_else(|| std::env::var("PATH").ok());
+    let path = session_path_from(env).or_else(|| env.path.clone());
     // The operator stopgap (#907): a Squire already answering on the probed port — the documented
     // workaround is a user unit there — is used as it is, rather than starting a second one and
     // colliding on the same port.
@@ -1120,7 +1173,7 @@ async fn start_guarded(
     announce_version_change(&release.version);
     let tmpdir = squire_tmpdir_from_env().ok_or_else(no_squire_tmpdir_error)?;
     ensure_squire_tmpdir(&tmpdir)?;
-    let mut command = Command::new("npx");
+    let mut command = Command::new(program_on(path.as_deref(), &["npx", "npx.cmd", "npx.exe"]));
     // #389: spawn the EXACT release whose tarball was just verified, never the floating tag. The
     // `@latest` spec would be resolved a second time BY `npx`, so the child could install a
     // different release from the one whose bytes Jack checked — a TOCTOU gap between the check and
@@ -1339,48 +1392,33 @@ mod tests {
         std::fs::rename(&tmp, path).expect("stub is visible atomically");
     }
 
-    /// Point the process at a stub bin dir for the life of the guard (#1053).
+    /// Build the stub bin dir and hand the environment back for `start_in` (#1077).
     ///
     /// `start` asks the PROFILE shell for its PATH and runs `npm` from that answer, so a test that
-    /// only set `PATH` would still be handed the operator's real npm off their own `.zshrc`. Two
-    /// things are therefore arranged, and both are why this is a guard and not two bare `set_var`s:
+    /// only built stubs and passed `PATH` would still be handed the operator's real npm off their
+    /// own `.zshrc`. Two things are therefore arranged:
     ///
     /// - `PATH` is the stub dir PREPENDED to the real one, so `Xvfb` and `sleep` still resolve and
     ///   the start does not refuse early on the missing display; and
-    /// - `SHELL` becomes a stub shell that prepends the same dir and **execs the real shell**, so a
-    ///   probe sees the stubs while every other user of `$SHELL` — the many `bash`/`monitor`/
-    ///   `watch_output` tests in this binary — keeps a real shell instead of getting whatever the
-    ///   probe needed printed at it.
+    /// - `SHELL` becomes a stub shell that prepends the same dir and **execs the real shell**.
     ///
-    /// `set_var` is process-wide, so the two tests also serialise on [`ENV_LOCK`]: without it each
-    /// would restore the other's stubs mid-flight.
+    /// **Neither is `set_var` any more.** The values ride to the one child as a [`StartEnv`], so a
+    /// row starting a command in another module keeps the process environment it always had — which
+    /// is exactly the flake #1053/#1057 left behind: the guard's `drop` deleted the directory and
+    /// `remove_var`'d, and a `bash` row that started a command in that window was left pointing at
+    /// a shell that no longer existed (`/bin/sh: cannot open …/bin/shell: No such file`).
     #[cfg(unix)]
-    struct StubPath {
-        /// The PATH to put back: the **original** one, captured before the stub went in.
-        ///
-        /// #1057 point 5: this used to be overwritten with the JOINED value before returning, so
-        /// `Drop` restored a PATH still holding the stub directory — deleted with the temp dir, so
-        /// every later test in the binary inherited a stale entry. It is left alone now; the joined
-        /// value is only what `set_var` applies.
-        path: Option<String>,
-        shell: Option<String>,
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
+    struct StubEnv(StartEnv);
 
     #[cfg(unix)]
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[cfg(unix)]
-    impl StubPath {
+    impl StubEnv {
         fn install(bin: &std::path::Path) -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let dir = bin.to_string_lossy().to_string();
-            let guard = Self {
-                path: std::env::var("PATH").ok(),
-                shell: std::env::var("SHELL").ok(),
-                _lock: lock,
-            };
-            let real_shell = guard.shell.clone().unwrap_or_else(|| "/bin/sh".to_string());
+            let process = StartEnv::from_process();
+            let real_shell = process
+                .shell
+                .clone()
+                .unwrap_or_else(|| "/bin/sh".to_string());
             write_stub(
                 &bin.join("shell"),
                 &format!("#!/bin/sh\nPATH='{dir}':\"$PATH\" exec '{real_shell}' \"$@\"\n"),
@@ -1388,7 +1426,7 @@ mod tests {
             // `node` answers the floor check with a modern version and DELEGATES everything else,
             // because other tests in this binary run real `node -e` programs and would otherwise get
             // a version string instead of their script's effect.
-            let real_node = guard.path.as_deref().and_then(|path| {
+            let real_node = process.path.as_deref().and_then(|path| {
                 std::env::split_paths(path)
                     .map(|dir| dir.join("node"))
                     .find(|candidate| candidate.is_file())
@@ -1402,29 +1440,20 @@ mod tests {
                 None => format!("#!/bin/sh\necho {}\n", NODE_FLOOR_MAJOR),
             };
             write_stub(&bin.join("node"), &body);
-            let joined = match &guard.path {
+            let joined = match &process.path {
                 Some(real) => format!("{dir}:{real}"),
                 None => dir.clone(),
             };
-            std::env::set_var("PATH", &joined);
-            std::env::set_var("SHELL", bin.join("shell"));
-            // NOTE: `guard.path` keeps the ORIGINAL here — see the field's doc. Re-assigning it
-            // would leave Drop restoring a PATH with the (soon deleted) stub dir still in it.
-            guard
+            Self(StartEnv {
+                shell: Some(bin.join("shell").to_string_lossy().into_owned()),
+                path: Some(joined),
+            })
         }
-    }
 
-    #[cfg(unix)]
-    impl Drop for StubPath {
-        fn drop(&mut self) {
-            match self.path.take() {
-                Some(path) => std::env::set_var("PATH", path),
-                None => std::env::remove_var("PATH"),
-            }
-            match self.shell.take() {
-                Some(shell) => std::env::set_var("SHELL", shell),
-                None => std::env::remove_var("SHELL"),
-            }
+        /// The value `start_in` takes. The stub dir still exists: the caller drops this (and the
+        /// directory with it) only after the run, which is why the `bash` rows no longer care.
+        fn env(&self) -> StartEnv {
+            self.0.clone()
         }
     }
 
@@ -3023,9 +3052,9 @@ mod tests {
             cancelled: None,
             bound: Duration::from_millis(1200),
         };
-        let saved = StubPath::install(&bin);
+        let saved = StubEnv::install(&bin);
         let started = Instant::now();
-        let result = start(None, &[], &watch).await;
+        let result = start_in(&saved.env(), None, &[], &watch).await;
         let waited = started.elapsed();
         drop(saved);
         let failure = match &result {
@@ -3075,9 +3104,9 @@ mod tests {
             })),
             bound: Duration::from_secs(30),
         };
-        let saved = StubPath::install(&bin);
+        let saved = StubEnv::install(&bin);
         let started = Instant::now();
-        let result = start(None, &[], &watch).await;
+        let result = start_in(&saved.env(), None, &[], &watch).await;
         let waited = started.elapsed();
         drop(saved);
 

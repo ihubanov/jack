@@ -995,12 +995,21 @@ fn ran(command: &str, used: &Witness) -> bool {
                 // the lead wrote — a brief names the command whether or not it was ever run. Those
                 // lines are carried pre-filtered (successful, non-print calls of the child only).
                 //
-                // The EMPTY case is the same rule: no child lines (its calls all failed, or it is
-                // still running in the background) means no evidence, so a spawn is never read on
-                // its own input. `haystack()` already answers the bare name for it, and nothing in
-                // the brief can match a command. An ordinary call keeps its own input as evidence —
-                // that is where its proof is when it is the one that ran something.
-                if !call.child_lines.is_empty() || crate::dispatch::is_handoff_tool(&call.name) {
+                // #1069 (2): and by the child's own COMMANDS. A reply very often quotes the
+                // invocation (`python3 -c '…print(6*7*11)' -> 462`) rather than the line it
+                // produced, and on the lead's own calls that half is settled by `input`. Both halves
+                // are the child's and both arrive pre-filtered the same way.
+                //
+                // The EMPTY case is the same rule: no child lines and no child commands (its calls
+                // all failed, or it is still running in the background) means no evidence, so a
+                // spawn is never read on its own input. `haystack()` already answers the bare name
+                // for it, and nothing in the brief can match a command. An ordinary call keeps its
+                // own input as evidence — that is where its proof is when it is the one that ran
+                // something.
+                if !call.child_lines.is_empty()
+                    || !call.child_commands.is_empty()
+                    || crate::dispatch::is_handoff_tool(&call.name)
+                {
                     return squash(&call.haystack()).contains(&wanted);
                 }
                 // #1030: the WHOLE argument text, not the 400-char judge excerpt — a proof line
@@ -1138,7 +1147,15 @@ fn printed(line: &str, used: &Witness) -> bool {
     let wanted = squash(line);
     !wanted.is_empty()
         && used.iter().any(|call| {
-            if !call.child_lines.is_empty() || crate::dispatch::is_handoff_tool(&call.name) {
+            // #1069 (2): the commands ride with the lines, so the same gate answers both halves.
+            // `ran()` filters its own arm on `failed`, but it calls this one FIRST and unfiltered, so
+            // a red entry would otherwise settle the claim before `ran()` ever looked at the flag —
+            // and a failed command settles nothing (#1069, control 5).
+            if !call.failed
+                && (!call.child_lines.is_empty()
+                    || !call.child_commands.is_empty()
+                    || crate::dispatch::is_handoff_tool(&call.name))
+            {
                 return squash(&call.haystack()).contains(&wanted);
             }
             !prints_its_own_text(&call.input_full) && squash(&call.result_full).contains(&wanted)
@@ -1504,6 +1521,112 @@ mod tests {
             gaps("The suite ran `pytest -q`.", &[ran_it], &unstattable()).is_empty(),
             "a real call's own text is its evidence"
         );
+    }
+
+    /// **#1069 control 1**: the child SAYS it is done and names the number, but its call failed — so
+    /// `printed_lines` kept nothing and the pool entry carries no child lines. The report prose is
+    /// the child's own words and a red line cannot stand for a green claim, so it settles nothing.
+    #[test]
+    fn a_child_that_says_it_done_but_whose_call_failed_settles_nothing() {
+        // What the pool pushes when every call the child made failed: the name, and nothing else.
+        let failed_child = ToolCall::new("Agent", false, "");
+        let found = gaps(
+            "Job 1 exited 0: `test result: ok. 462`.",
+            &[failed_child],
+            &unstattable(),
+        );
+        assert_eq!(found.len(), 1, "the claim is refused: {found:?}");
+        assert_eq!(
+            found[0].claim,
+            Claim::Printed("test result: ok. 462".into())
+        );
+    }
+
+    /// **#1069 control 4**: everything a child DID print is proven, and the lead also claims a third
+    /// thing nobody ran. That one, and only that one, stays refused — the entry settles what its
+    /// lines carry, not the whole reply.
+    #[test]
+    fn a_third_number_nobody_ran_is_still_refused() {
+        let spawn = call("Agent", "", false, false)
+            .with_child_lines(vec!["test result: ok. 462".to_string()]);
+        let found = gaps(
+            "Job 1 exited 0: `test result: ok. 462`. Job 2 exited 0: `test result: ok. 999`.",
+            &[spawn],
+            &unstattable(),
+        );
+        assert_eq!(found.len(), 1, "only the unbacked claim: {found:?}");
+        assert_eq!(
+            found[0].claim,
+            Claim::Printed("test result: ok. 999".into())
+        );
+    }
+
+    /// **#1069 control 2**: the child only ECHOED the command, so `prints_its_own_text` dropped it
+    /// and the entry carries lines only. The command the lead quotes was never really run.
+    #[test]
+    fn a_command_the_child_only_echoed_settles_nothing() {
+        let echoer =
+            call("Agent", "", false, false).with_child_lines(vec!["print(6*7*11)".to_string()]);
+        let found = gaps(
+            "Job 1: `python3 -c 'print(6*7*11)'` -> `462` (exit 0).",
+            &[echoer],
+            &unstattable(),
+        );
+        assert!(!found.is_empty(), "the echoing child settles nothing");
+    }
+
+    /// **#1069 control 3**: the command stands only in the BRIEF and in the row's own prose — the
+    /// child's call list has it nowhere, so the row is a plan and not a run.
+    #[test]
+    fn a_command_only_in_the_brief_is_not_a_run() {
+        let planned = call(
+            "Agent",
+            "run `python3 -c 'print(6*7*11)'` and report the number",
+            false,
+            false,
+        )
+        .with_child_lines(vec!["462".to_string()]);
+        let found = gaps(
+            "Job 1: `python3 -c 'print(6*7*11)'` -> `462` (exit 0).",
+            &[planned],
+            &unstattable(),
+        );
+        assert!(
+            !found.is_empty(),
+            "the brief naming a command is not the child running it"
+        );
+    }
+
+    /// **#1069 control 4, the near miss of run 17**: the lead writes `print(17*13*3)` and the child
+    /// ran `print(13*17*3)`. Same answer, different command — refused, and rightly, because the
+    /// commands are what the check compares.
+    #[test]
+    fn another_command_than_the_one_that_ran_is_refused() {
+        let ran_other = call("Agent", "", false, false)
+            .with_child_commands(vec!["python3 -c 'print(13*17*3)'".to_string()]);
+        let found = gaps(
+            "Job 1: `python3 -c 'print(17*13*3)'` -> `663` (exit 0).",
+            &[ran_other],
+            &unstattable(),
+        );
+        assert!(
+            !found.is_empty(),
+            "a different command is not the one that ran"
+        );
+    }
+
+    /// **#1069 control 5**: `ran()` — a FAILED command settles nothing. The entry exists but its
+    /// child call broke, so the command is quoted from a run that did not stand.
+    #[test]
+    fn a_command_from_a_failed_child_call_settles_nothing() {
+        let broke = ToolCall::new("Agent", true, "")
+            .with_child_commands(vec!["python3 -c 'print(6*7*11)'".to_string()]);
+        let found = gaps(
+            "Job 1: `python3 -c 'print(6*7*11)'` -> `462` (exit 0).",
+            &[broke],
+            &unstattable(),
+        );
+        assert!(!found.is_empty(), "a red call cannot settle a green claim");
     }
 
     /// #820: the disk settles it and the LOG CANNOT. `build_mxl.py` writes `harmony.mxl` without the

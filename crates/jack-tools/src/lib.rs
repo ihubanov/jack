@@ -925,9 +925,16 @@ pub mod workspace_scan;
 mod write;
 
 pub use ask_user_question::{Answer, AskUserQuestion, Asker, Choice, Interviewer, Question};
+// #1064 point 3: the longest one press can take to answer what it left. A request that carries the
+// stop sentence waits for the press at most this long, so its bound cannot be a guess by feeling.
+pub use bash::end_command_max;
+#[cfg(unix)]
 pub use bash::kill_foreground_children;
 #[cfg(unix)]
 pub use bash::kill_live_children;
+// #1064 point 2: a survivor list is a STATE, and the sentence is spoken a moment after the press —
+// an entry whose pid is already gone must not be called STILL RUNNING.
+pub use bash::still_alive;
 // #1044 point 1: what a press ends and how it tells whose a command is.
 pub use bash::foreground_owner;
 #[cfg(not(unix))]

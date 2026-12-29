@@ -409,6 +409,28 @@ pub fn child_lines_of(graph: &Graph, id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// **#1069 (2)**: the commands the child of `id` really ran, off the row's newest observation.
+///
+/// Read exactly like [`child_lines_of`], and from the NEWEST observation for the same reason: a row
+/// retried after a red try must hand over the try that settled it, never the failed one's commands.
+#[must_use]
+pub fn child_commands_of(graph: &Graph, id: &str) -> Vec<String> {
+    observation_of(graph, id)
+        .and_then(|node| {
+            node.fields
+                .get(crate::graph_workers::CHILD_COMMANDS_OUTCOME_KEY)
+        })
+        .and_then(serde_json::Value::as_array)
+        .map(|commands| {
+            commands
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Write the whole report beside the journal so the lead can `Read` it, and return the path.
 /// The file is named after the observation node, which the graph guarantees unique per attempt, so a
 /// retried row never overwrites the evidence of the try before it. Best-effort: a read-only journal
@@ -690,6 +712,70 @@ mod tests {
             .expect("state");
         let graph = journal.replay().expect("replay");
         (journal, graph)
+    }
+
+    /// **#1069 control 3**: the row was retried and only the FIRST, failed try stands there. A
+    /// failed try prints nothing (`printed_lines` drops `is_error` results), so it records no
+    /// `child_lines` — and a row whose only observation has none must settle nothing rather than be
+    /// read as done. The second half is the other way: a retry that DID print is the row's output.
+    #[test]
+    fn only_the_try_that_recorded_lines_settles_anything() {
+        let dir = scratch("retry");
+        let journal = Journal::new(dir.join("g.ndjson"));
+        journal
+            .append(&GraphEvent::Node {
+                id: "todo-a".into(),
+                kind: NodeKind::Subtask,
+                ts: 1,
+                fields: serde_json::json!({ "summary": "run job 1" }),
+            })
+            .expect("row");
+        journal
+            .append(&GraphEvent::Node {
+                id: "todo-a#result-failed".into(),
+                kind: NodeKind::Observation,
+                ts: 2,
+                fields: serde_json::json!({ "summary": "exited 1" }),
+            })
+            .expect("observation");
+        journal
+            .append(&GraphEvent::Edge {
+                from: "todo-a".into(),
+                to: "todo-a#result-failed".into(),
+                kind: EdgeKind::Yields,
+            })
+            .expect("edge");
+        let bare = journal.replay().expect("replay");
+        assert!(
+            child_lines_of(&bare, "todo-a").is_empty(),
+            "a failed try printed nothing, so nothing is carried"
+        );
+        // The same row, retried and this time it printed. The key comes from the const, so a rename
+        // of the field cannot pass here while the producer writes the old name.
+        let mut fields = serde_json::json!({ "summary": "exited 0" });
+        fields[crate::graph_workers::CHILD_LINES_OUTCOME_KEY] =
+            serde_json::json!(["test result: ok. 462"]);
+        journal
+            .append(&GraphEvent::Node {
+                id: "todo-a#result-ok".into(),
+                kind: NodeKind::Observation,
+                ts: 3,
+                fields,
+            })
+            .expect("observation");
+        journal
+            .append(&GraphEvent::Edge {
+                from: "todo-a".into(),
+                to: "todo-a#result-ok".into(),
+                kind: EdgeKind::Yields,
+            })
+            .expect("edge");
+        let retried = journal.replay().expect("replay");
+        assert_eq!(
+            child_lines_of(&retried, "todo-a"),
+            vec!["test result: ok. 462".to_string()],
+            "the try that printed is the row's output"
+        );
     }
 
     fn row(journal: &Journal, id: &str, ts: u64, summary: &str) {

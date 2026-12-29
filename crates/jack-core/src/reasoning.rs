@@ -4281,6 +4281,7 @@ mod done_or_continue_tests {
             id: 0,
             wrote: false,
             child_lines: Vec::new(),
+            child_commands: Vec::new(),
         };
         assert!(
             done_or_continue_criteria(&task, &[call(false)])[0].1,

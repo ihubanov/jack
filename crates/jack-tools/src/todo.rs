@@ -1203,7 +1203,7 @@ mod tests {
     async fn an_empty_list_clears_the_pool_as_well_as_the_snapshot() {
         let _cell = pool_cell().await;
         // An operator stop in force, so "the clear left it alone" is observable.
-        jack_graph::workers::stop_pool(1);
+        let _ = jack_graph::workers::stop_pool(1);
         let before = jack_graph::workers::pool_generation();
 
         let out = TodoWrite::new().call(json!({ "todos": [] }), &ctx()).await;
@@ -1231,7 +1231,7 @@ mod tests {
         let before = jack_graph::workers::pool_generation();
         // A hold in force, so "no clear happened" is observable twice over: the counter does not
         // move AND the hold is still up (only a clear releases it).
-        jack_graph::workers::stop_pool(1);
+        let _ = jack_graph::workers::stop_pool(1);
         let out = TodoWrite::new()
             .call(
                 json!({ "todos": [

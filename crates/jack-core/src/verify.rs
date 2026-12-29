@@ -578,6 +578,12 @@ pub struct ToolCall {
     /// exists: the report is prose the child wrote, and a line standing in its own prose settles
     /// nothing. Empty on every ordinary call.
     pub child_lines: Vec<String>,
+    /// **#1069 (2)**: the commands a pooled ROW's child really ran — the INPUT of its successful,
+    /// non-print `Bash` calls, bounded and pre-filtered. A reply usually quotes the invocation, not
+    /// the line it produced, and the lead has no `input` of its own for a call the pool made. Read
+    /// exactly as the lead's own successful `input` is: a quoted command is settled if a child ran
+    /// it, and a child that ran a DIFFERENT command settles nothing. Empty on every ordinary call.
+    pub child_commands: Vec<String>,
     /// **#1030**: the WHOLE result, for the claim check only — [`excerpt`](Self::excerpt) is capped
     /// at [`TOOL_EXCERPT_CHARS`] for the judge's context, and a proof line the reply quotes is
     /// usually past that cap, so matching inside the excerpt refused proof that really stood there.
@@ -627,7 +633,15 @@ impl ToolCall {
             wrote: false,
             refused: false,
             child_lines: Vec::new(),
+            child_commands: Vec::new(),
         }
+    }
+
+    /// **#1069 (2)**: attach the commands a pooled row's child really ran, bounded.
+    #[must_use]
+    pub fn with_child_commands(mut self, commands: Vec<String>) -> Self {
+        self.child_commands = commands;
+        self
     }
 
     /// #956 (1): attach the lines a pooled row's child printed, bounded.
@@ -661,8 +675,15 @@ impl ToolCall {
     /// a failure — the goal simply stays open until the row reports.
     #[must_use]
     pub fn haystack(&self) -> String {
-        if !self.child_lines.is_empty() {
-            return format!("{} {}", self.name, self.child_lines.join("\n"));
+        if !self.child_lines.is_empty() || !self.child_commands.is_empty() {
+            // #1069 (2): the commands the child RAN ride beside its lines. Both are the child's own
+            // evidence, and a claim naming the invocation is answered by either half.
+            return format!(
+                "{} {}\n{}",
+                self.name,
+                self.child_commands.join("\n"),
+                self.child_lines.join("\n")
+            );
         }
         if self.hands_off() {
             return self.name.clone();
@@ -12263,6 +12284,7 @@ mod tests {
             id,
             wrote: false,
             child_lines: Vec::new(),
+            child_commands: Vec::new(),
         };
         let error = vec![failed("no schedule 's1' — the store is empty", 0)];
 
