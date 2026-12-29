@@ -3739,6 +3739,9 @@ mod tests {
             Origin::TaskNotification,
             Origin::ToolRound,
             Origin::HarnessContinuation,
+            // #1082: a data row of the same class, so a corrections block survives a reload with
+            // its class intact and `is_order` still says no to it.
+            Origin::RecallData,
         ];
         for origin in classes {
             session.record_message(&classed(origin)).unwrap();
