@@ -1115,11 +1115,21 @@ fn ran(command: &str, used: &Witness) -> bool {
 pub struct LeadCommand {
     /// The command, squashed, with the scaffolding a lead adds around a real command taken off: a
     /// leading `cd <dir> &&` and a trailing `2>&1`, `| tail -n …`, `| head -n …`. What is left must
-    /// still be two words, so a bare `ls` or a lone `cd x` holds nothing.
+    /// still say something about WHICH run it means — two words, or one that is a path (#1132) — so
+    /// a bare `ls` or a lone `cd x` holds nothing while `./b.sh` does.
     pub command: String,
-    /// Whether the lead WROTE after this call. #1039's freshness look: the work that came after may
-    /// have invalidated what the call showed, so the row is not held and a helper may take it.
-    pub stale: bool,
+    /// What this call showed the row, and how long it stays true. #1039's freshness look: a write
+    /// AFTER the call may have invalidated what it showed — an edit between a `cargo test` and the
+    /// next one is exactly the case it was set for.
+    ///
+    /// But the next job of the SAME plan is not that case: a lead that runs `./a.sh` and then `./b.sh`
+    /// has not made `./a.sh` out of date by `./b.sh` writing a file, so `./a.sh` must still hold its
+    /// row. So the flag is not one bool but the positions of the later calls that wrote, and
+    /// [`held_by_lead_rows`] only counts one that holds no row of the plan (an Edit, or a Bash no row
+    /// names).
+    pub wrote_after: Vec<usize>,
+    /// This call's own position in the turn's call log, so a later write can be matched back to it.
+    pub at: usize,
 }
 
 impl LeadCommand {
@@ -1138,26 +1148,58 @@ impl LeadCommand {
                     .ok()
                     .and_then(|input| input.get("command")?.as_str().map(str::to_string))
                     .unwrap_or_else(|| call.input_full.clone());
-                let command = bare_command(&typed);
-                // At least two words: a one-word row ("`ls`") says nothing about WHICH run it means,
-                // and the lead's `ls` would hold every row that happens to mention one.
-                if command.split(' ').count() < 2 || prints_its_own_text(&command) {
+                let command = bare_command(&typed, &call.result_full);
+                // #1132: the two words were there for a bare `ls`, whose row says nothing about
+                // WHICH run it means. A script is the opposite case — `./b.sh` is one word and is
+                // exactly the thing with an effect (deploy, send, migrate) — so a lone word that is
+                // a PATH counts, and a bare word still does not.
+                //
+                // Joining with `&&` only: every member ran, so each one counts by the same bars
+                // (`ls -la && ./a.sh` holds the `./a.sh` row). With `;`, `||` or a pipe the
+                // right-hand side may not have run, so the whole command stays one entry, as before.
+                let members: Vec<String> = if command.contains([';', '|']) {
+                    vec![command]
+                } else {
+                    command
+                        .split(" && ")
+                        .map(str::to_string)
+                        .filter(|member| !member.is_empty())
+                        .collect()
+                };
+                let wrote_after: Vec<usize> = calls
+                    .iter()
+                    .enumerate()
+                    .skip(at + 1)
+                    .filter(|(_, next)| next.wrote)
+                    .map(|(pos, _)| pos)
+                    .collect();
+                let kept: Vec<Self> = members
+                    .into_iter()
+                    .filter(|member| member.split(' ').count() >= 2 || member.contains('/'))
+                    .filter(|member| !prints_its_own_text(member))
+                    .map(|command| Self {
+                        command,
+                        wrote_after: wrote_after.clone(),
+                        at,
+                    })
+                    .collect();
+                if kept.is_empty() {
                     return None;
                 }
-                Some(Self {
-                    command,
-                    stale: calls[at + 1..].iter().any(|next| next.wrote),
-                })
+                Some(kept)
             })
+            .flatten()
             .collect()
     }
 }
 
 /// A command with the wrapping a lead puts around it taken off, squashed — or empty where nothing is
-/// left. Only the two wrappers the issue names are read: a leading `cd <dir> &&` (the lead stepping
-/// out of the tree) and a trailing `2>&1` / `| tail -n …` / `| head -n …` (the lead bounding output).
-fn bare_command(command: &str) -> String {
+/// left. Only the wrappers the issues name are read: a leading `cd <dir> &&` (the lead stepping out of
+/// the tree), a trailing `2>&1` / `| tail -n …` / `| head -n …` (the lead bounding output), and —
+/// #1132 — a trailing `; echo "exit=$?"` status tail, but only where `output` shows the status was 0.
+fn bare_command(command: &str, output: &str) -> String {
     let mut text = squash(command);
+    text = strip_status_echo(&text, output);
     if let Some(rest) = text.strip_prefix("cd ") {
         if let Some((_, tail)) = rest.split_once(" && ") {
             text = tail.to_string();
@@ -1169,6 +1211,37 @@ fn bare_command(command: &str) -> String {
         }
     }
     text
+}
+
+/// **#1132, run 14**: the `; echo "exit=$?"` a lead appends to read a status back is not a run of its
+/// own — but the `;` it leaves behind keeps the whole command, which hides the script before it. The
+/// tail is taken off, like `2>&1`, only when the call's own `output` shows the status was 0: a
+/// non-zero one means the script before it may have stopped part-way, so nothing ran to a finish and
+/// the whole command stays one entry.
+fn strip_status_echo(command: &str, output: &str) -> String {
+    let Some((head, tail)) = command.rsplit_once(';') else {
+        return command.to_string();
+    };
+    let tail = tail.trim();
+    let printer = matches!(tail.split(' ').next(), Some("echo" | "printf"));
+    if !printer || !tail.contains("$?") || !status_was_zero(output) {
+        return command.to_string();
+    }
+    head.trim_end().to_string()
+}
+
+/// Whether the call's own output ends by reporting a status 0, read off the LAST non-empty line, in
+/// any shape a lead writes it (`exit=0`, `rc=0`, `EXIT: 0`, `=== EXIT CODE: 0 ===`). Only punctuation
+/// may follow the digit, and the digit must stand alone: `10` is not a 0, while a line reporting
+/// something else (`one done`) or one cut off (`one do`) settles nothing.
+fn status_was_zero(output: &str) -> bool {
+    let Some(last) = output.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return false;
+    };
+    let digits = last.trim_end_matches(|c: char| !c.is_ascii_digit());
+    digits
+        .strip_suffix('0')
+        .is_some_and(|before| !before.ends_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Whether `text` carries `command` as a whole phrase — on a word border at both ends, never as the
@@ -1206,11 +1279,25 @@ fn holds_command(text: &str, command: &str) -> bool {
 /// the row is left OPEN and to the lead: it ran it and closes it by its own `TodoWrite`, or does the
 /// rest. The turn-end open-row check is what keeps it from being forgotten.
 #[must_use]
-pub fn held_by_lead(row: &str, commands: &[LeadCommand]) -> bool {
+pub fn held_by_lead(row: &str, commands: &[LeadCommand], plan: &[String]) -> bool {
     let text = squash(row);
-    commands
+    // The calls that hold some OTHER row of this plan: the next job of the plan, as opposed to an
+    // edit or a stray write after a check. Only those leave an earlier call's showing still true.
+    let jobs: Vec<usize> = commands
         .iter()
-        .any(|command| !command.stale && holds_command(&text, &command.command))
+        .filter(|call| {
+            plan.iter()
+                .any(|other| holds_command(&squash(other), &call.command))
+        })
+        .map(|call| call.at)
+        .collect();
+    commands.iter().any(|command| {
+        holds_command(&text, &command.command)
+            && !command
+                .wrote_after
+                .iter()
+                .any(|later| !jobs.contains(later))
+    })
 }
 
 /// **#1030 (2/4)**: whether some not print-only call PRINTED this line.
