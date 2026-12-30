@@ -4783,6 +4783,27 @@ fn demanded_literals(text: &str) -> Vec<String> {
             push(word);
         }
     }
+    // #1132: an UNQUOTED path in a goal that also names running it — "it may be that ./a.sh was
+    // executed and its output captured". The deriver writes the command bare as often as quoted, and
+    // without this the goal held NO literal at all, so it was refused whatever the log showed. The
+    // running word is the guard that leaves a plain path goal ("src/main.rs is fixed", "/etc/x
+    // exists") exactly as it is today: those yield nothing new.
+    let running = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .any(|word| {
+            let word = word.to_ascii_lowercase();
+            word == "run" || word == "ran" || word == "runs" || word.starts_with("execut")
+        });
+    if running {
+        // `.` is NOT a separator here, or "./a.sh" would be cut at its own first character; only
+        // the punctuation a sentence can wrap a token in is.
+        for token in text.split(|c: char| c.is_whitespace() || "()[],;:\"'`".contains(c)) {
+            let token = token.trim();
+            if token.starts_with("./") || token.starts_with('/') {
+                push(token);
+            }
+        }
+    }
     found
 }
 
@@ -4987,6 +5008,17 @@ fn command_shaped(literal: &str) -> bool {
     })
 }
 
+/// **#1132**: is this literal a PATH — "./a.sh", "/usr/local/bin/x"?
+///
+/// [`command_shaped`] answers `false` for one, because every character of `./a.sh` is a plain token
+/// character. A path was therefore read as an OUTPUT word, and a pooled row was green on the
+/// helper's own brief ("run ./a.sh and report") whatever had actually run — the helper that only
+/// `cat`ed the script passed. A path is a COMMAND for the same reason a quoted invocation is: the
+/// fact is that something ran it.
+fn path_shaped(literal: &str) -> bool {
+    literal.starts_with("./") || literal.starts_with('/')
+}
+
 /// **#1019 item 3**: the literal a reply must actually CARRY, when a goal is about a command and its
 /// output.
 ///
@@ -5001,7 +5033,9 @@ fn command_shaped(literal: &str) -> bool {
 /// that was *supposed* to say a word is missing).
 fn output_demand(text: &str) -> Option<String> {
     let literals = demanded_literals(text);
-    let value = literals.iter().find(|literal| !command_shaped(literal));
+    let value = literals
+        .iter()
+        .find(|literal| !command_shaped(literal) && !path_shaped(literal));
     value.cloned().or_else(|| literals.into_iter().next())
 }
 
@@ -6276,6 +6310,103 @@ fn ran_command(call: &ToolCall) -> Option<String> {
     (!command.is_empty()).then(|| command.to_string())
 }
 
+/// #1132: did this command RUN `path` — itself, and not something that only mentions it?
+///
+/// The question is "what counts as a run", not "which readers are there", so the answer is built the
+/// other way round. Recognised starters hand over to the command after them (`bash ./a.sh`,
+/// `timeout 5 ./a.sh`); a path that is a member's own first word IS the run; everything else is not
+/// one — `cat`, `chmod +x`, `cp`, `rm`, `git add`, `echo`, `sed -i` all merely mention it.
+///
+/// Only what is KNOWN to have run can prove a run. The call ended well, so every `&&` member ran,
+/// while past a `;`, a `||` or a pipe only the first member is certain, and nothing after a
+/// backgrounding `&` is.
+///
+/// ONE function for the lead's own call and for a helper's (#1132 review): the fact is the same
+/// either way, so a lead running `bash -n ./a.sh` and a helper doing it are refused alike.
+#[must_use]
+fn runs_path(command: &str, literal: &str) -> bool {
+    /// Shells and interpreters whose own switches decide whether anything really runs.
+    const SHELLS: [&str; 6] = ["bash", "sh", "zsh", "dash", "python3", "python"];
+    /// Words that hand over to whatever follows them.
+    const STARTERS: [&str; 14] = [
+        "bash", "sh", "zsh", "dash", "python3", "python", "node", "perl", "ruby", "env", "time",
+        "nohup", "nice", "timeout",
+    ];
+    /// Switches that mean "read or parse it, do not run it".
+    const NOT_RUN: [&str; 3] = ["-n", "-c", "-m"];
+    let lowered = collapsed(command).to_ascii_lowercase();
+    let needle = collapsed(literal).to_ascii_lowercase();
+    if needle.is_empty() || backgrounds_anything(&lowered) {
+        return false;
+    }
+    // The members that certainly ran: up to the first `;`, `||` or pipe, then every `&&` member of
+    // what is left. A later member of `a ; b` is not known, and `false || ./a.sh` proved nothing.
+    let certain = [";", "||", "|"]
+        .iter()
+        .filter_map(|separator| lowered.find(separator))
+        .min()
+        .unwrap_or(lowered.len());
+    lowered[..certain]
+        .split("&&")
+        .any(|member| member_runs(member, &needle, &STARTERS, &SHELLS, &NOT_RUN))
+}
+
+/// One command word without the quotes a shell would strip from it.
+fn unquote_word(word: &str) -> &str {
+    word.trim_matches(|c: char| c == '"' || c == '\'')
+}
+
+/// Does `member` run `needle` — as its own first word, or after nothing but starters and switches?
+fn member_runs(
+    member: &str,
+    needle: &str,
+    starters: &[&str],
+    shells: &[&str],
+    not_run: &[&str],
+) -> bool {
+    let mut words = member.split_whitespace().map(unquote_word);
+    let Some(first) = words.next() else {
+        return false;
+    };
+    if first == needle {
+        return true;
+    }
+    if !starters.contains(&first) {
+        return false;
+    }
+    let shell = shells.contains(&first);
+    for word in words {
+        // Another starter (`env time ./a.sh`), an assignment (`env A=b ./a.sh`) and a switch all
+        // sit between the starter and its target. `-n`/`-c`/`-m` behind a shell say it never ran.
+        if word.is_empty() || starters.contains(&word) {
+            continue;
+        }
+        if word.starts_with('-') {
+            if shell && not_run.contains(&word) {
+                return false;
+            }
+            continue;
+        }
+        if word.contains('=') || word.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        return word == needle;
+    }
+    false
+}
+
+/// Is anything here sent to the background — a lone `&`, and not `&&` nor a `2>&1` redirect?
+fn backgrounds_anything(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    bytes.iter().enumerate().any(|(at, byte)| {
+        *byte == b'&'
+            && bytes.get(at + 1) != Some(&b'&')
+            && bytes.get(at + 1) != Some(&b'>')
+            && at.checked_sub(1).and_then(|was| bytes.get(was)) != Some(&b'&')
+            && at.checked_sub(1).and_then(|was| bytes.get(was)) != Some(&b'>')
+    })
+}
+
 /// **#1039**: the readable part of a shell call's command when the argument JSON no longer parses,
 /// because [`ToolCall::with_input`] keeps only the first 400 characters of it. Reads the text after
 /// `"command":"` up to the cut and unescapes it, so a long `cat <<EOF` note is still recognised as a
@@ -6360,6 +6491,11 @@ fn cite_from_log(
     // A literal that names the COMMAND itself is proved by the call having run it; every other
     // literal ("462", "hello.html") must be in the OUTPUT. That is the operator's line: the input
     // may match only where the input is the demanded fact.
+    //
+    // #1132: a PATH is a command literal too. `./a.sh` is all alphanumerics, `.` and `_`, so
+    // `command_shaped` called it an output word — and then the helper's own brief ("run ./a.sh and
+    // report") proved it in prose whatever had run, which is a false green. A path is proved by a
+    // run or not at all, and by ONE rule whether the lead or a pool made the run.
     let command_like = command_shaped;
     let mut cited: Option<usize> = None;
     let mut missing: Option<String> = None;
@@ -6369,6 +6505,19 @@ fn cite_from_log(
             .rev()
             .filter(fresh)
             .find(|call| {
+                if path_shaped(literal) {
+                    // The lead's own run, or the one a pooled row made — those arrive as
+                    // `child_commands` (#1101) and the lead has no call of its own for a run the pool
+                    // made. `fresh` has already excluded a failed row. A path is answered by a RUN or
+                    // not at all: falling through would read the helper's brief, which names the
+                    // script whether or not anything executed it.
+                    let lead_ran = ran_command(call).is_some_and(|ran| runs_path(&ran, literal));
+                    return lead_ran
+                        || call
+                            .child_commands
+                            .iter()
+                            .any(|ran| runs_path(ran, literal));
+                }
                 if command_like(literal) {
                     if let Some(ran) = ran_command(call) {
                         if collapsed(&ran).to_ascii_lowercase().contains(literal) {
@@ -13395,6 +13544,270 @@ mod tests {
         ];
         let out = prove_goal(&[asserted("it prints 462", 0)], &calls);
         assert!(out.is_empty(), "the helper printed it: {out:?}");
+    }
+
+    // --- #1132: an unquoted './a.sh' in a goal, proved by the child that RAN it ---------------
+
+    /// The deriver's goal from the issue, verbatim: the path unquoted, a word of running beside it.
+    const RAN_A_SH: &str = "./a.sh was executed and its output captured";
+
+    /// An UNCITED criterion — the deriver found no call, so §1's own search runs.
+    ///
+    /// This matters: `asserted` above carries a citation, and a cited criterion is judged by the
+    /// plain citation rules, never reaching [`cite_from_log`] — which is exactly the code #1132
+    /// repairs. Written with the claim left unclassified on purpose: `prove_goal_inner` then judges
+    /// it by §1 alone, the pre-#609 shape.
+    fn uncited(text: &str) -> DerivedCriterion {
+        DerivedCriterion::citing(text, None)
+    }
+
+    /// A pooled row that ran the script and whose child printed the answer.
+    ///
+    /// The excerpt is the OUTPUT only, deliberately without the path: were './a.sh' in the row's own
+    /// text, the plain output rules would prove the literal and the child-command comparison under
+    /// test would never be the thing that decides.
+    fn helper_ran(command: &str, output: &str) -> ToolCall {
+        ToolCall::new("Agent", false, output)
+            .with_input("run the script")
+            .with_effect(0, false)
+            .with_child_commands(vec![command.to_string()])
+            .with_child_lines(vec![output.to_string()])
+    }
+
+    /// The same row, RED: the helper's own call failed.
+    fn helper_ran_and_failed(command: &str, output: &str) -> ToolCall {
+        ToolCall::new("Agent", true, output)
+            .with_input("run the script")
+            .with_effect(0, false)
+            .with_child_commands(vec![command.to_string()])
+            .with_child_lines(vec![output.to_string()])
+    }
+
+    /// **#1132, the deciding row.** The lead wrote './a.sh' into the goal unquoted, and a HELPER ran
+    /// it well; the end check refused "Not verified yet … Check it now" and the lead ran the script a
+    /// second time. Both gaps at once: the goal yielded no literal, and a child's command was read by
+    /// no proof at all.
+    ///
+    /// UNCITED, because that is the shape that reaches the repair: the deriver found no call of its
+    /// own (a pooled run has no call of the lead's), so §1's own search runs. Cited, the plain
+    /// citation rules settle the row and `cite_from_log` never executes.
+    #[test]
+    fn an_unquoted_script_goal_is_closed_by_the_helper_that_ran_it() {
+        let calls = vec![helper_ran("./a.sh", "5")];
+        let out = prove_goal(&[uncited(RAN_A_SH)], &calls);
+        assert!(out.is_empty(), "the helper ran it and it passed: {out:?}");
+    }
+
+    /// Control: the helper's run FAILED. `fresh` already excludes a failed row, so the carried
+    /// command must not settle anything — no false green.
+    #[test]
+    fn a_failed_helpers_run_of_the_script_is_sent_back() {
+        let calls = vec![helper_ran_and_failed("./a.sh", "boom")];
+        let out = prove_goal(&[uncited(RAN_A_SH)], &calls);
+        assert_eq!(out.len(), 1, "the row is red: {out:?}");
+    }
+
+    /// The same command, once as the lead's own call and once as a helper's child command. The rule
+    /// is ONE function, so every row below has to answer the same on both sides.
+    fn both_sides(command: &str) -> Vec<Vec<ToolCall>> {
+        vec![
+            vec![ci_call(0, command, "5")],
+            vec![helper_ran(command, "5")],
+        ]
+    }
+
+    /// **#1132 review, the closing half.** Each of these RUNS the script: alone, as the last member
+    /// of a `&&` chain (every `&&` member ran, the call ended well), behind a shell, behind `timeout`.
+    #[test]
+    fn a_run_of_the_script_is_proved_for_the_lead_and_for_a_helper() {
+        for run in [
+            "./a.sh",
+            "cd x && ./a.sh",
+            "ls -la && ./a.sh",
+            "bash ./a.sh",
+            "timeout 5 ./a.sh",
+        ] {
+            for calls in both_sides(run) {
+                let out = prove_goal(&[uncited(RAN_A_SH)], &calls);
+                assert!(out.is_empty(), "{run} really runs it: {out:?}");
+            }
+        }
+    }
+
+    /// **#1132 review, the refusing half.** Every one of these only MENTIONS the script: a reader, a
+    /// `chmod`, an in-place `sed`, a copy, a removal, a `git add`, a `cat`, a parse-only `bash -n`,
+    /// an `echo`, a near-miss filename, another directory, a `&&` whose first member only greps, and
+    /// a `||` whose second member is not known to have run.
+    #[test]
+    fn a_mention_of_the_script_is_sent_back_for_the_lead_and_for_a_helper() {
+        for mention in [
+            "cat ./a.sh",
+            "chmod +x ./a.sh",
+            "sed -i s/x/y/ ./a.sh",
+            "cp ./a.sh b.sh",
+            "rm ./a.sh",
+            "git add ./a.sh",
+            "bash -n ./a.sh",
+            "echo ./a.sh",
+            "./a.sh.bak",
+            "x/a.sh",
+            "grep x ./a.sh && true",
+            "false || ./a.sh",
+        ] {
+            for calls in both_sides(mention) {
+                let out = prove_goal(&[uncited(RAN_A_SH)], &calls);
+                assert_eq!(out.len(), 1, "{mention} does not run it: {out:?}");
+            }
+        }
+    }
+
+    /// A scratch directory nobody else shares — the artifact has to be REAL on disk for this
+    /// control, so the path has to differ per run and per process.
+    fn fresh_scratch_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("jack-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// A loopback port nothing holds right now, taken from the kernel and released at once.
+    fn free_loopback_port() -> u16 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe");
+        probe.local_addr().expect("addr").port()
+    }
+
+    /// Control for the border: `holds_whole_token` is back to main byte for byte, so `/` is NOT a
+    /// token character there — a printed value inside a path is still found, as it always was.
+    ///
+    /// Nothing here is fabricated. `out/hello.html` is written to a scratch directory, served over a
+    /// real `python3 -m http.server`, and fetched with `curl`; the command and the output handed to
+    /// the verdict are the ones that really ran. The DIRECTORY is fetched, not the file, so the word
+    /// reaches the log from the served listing alone — the command string never names it, which is
+    /// exactly the border under test.
+    ///
+    /// `tail` trims the page to its last 120 characters, and that is not cosmetic: measured here, the
+    /// listing puts the name at character 291 of 350, while an excerpt is cut at 300
+    /// ([`TOOL_EXCERPT_CHARS`]) — so the word is sliced in half and the proof is lost. A real run of
+    /// this goal has the same problem against a page of this size.
+    #[test]
+    fn a_printed_value_is_still_found_inside_a_path() {
+        let dir = fresh_scratch_dir("1132hello");
+        std::fs::create_dir_all(dir.join("out")).expect("out dir");
+        std::fs::write(
+            dir.join("out").join("hello.html"),
+            "<html><body>the page</body></html>\n",
+        )
+        .expect("write the artifact");
+
+        let port = free_loopback_port();
+        let mut server = std::process::Command::new("python3")
+            .args([
+                "-m",
+                "http.server",
+                &port.to_string(),
+                "--bind",
+                "127.0.0.1",
+            ])
+            .current_dir(&dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("python3 -m http.server");
+
+        let url = format!("http://127.0.0.1:{port}/out/");
+        let command = format!("curl -s {url} | tail -c 120");
+        let mut body = String::new();
+        for _ in 0..120 {
+            if let Ok(fetched) = std::process::Command::new("curl")
+                .args(["-sf", "--max-time", "2", &url])
+                .output()
+            {
+                if fetched.status.success() && !fetched.stdout.is_empty() {
+                    let page = String::from_utf8_lossy(&fetched.stdout).to_string();
+                    let tail: String = page
+                        .chars()
+                        .skip(page.chars().count().saturating_sub(120))
+                        .collect();
+                    body = tail;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = server.kill();
+        let _ = server.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            body.contains("hello.html"),
+            "the served listing really names the file: {body:?}"
+        );
+        assert!(
+            !command.contains("hello.html"),
+            "the word must come from the page, not the command: {command}"
+        );
+        assert!(
+            body.chars().count() <= TOOL_EXCERPT_CHARS,
+            "the output has to survive the excerpt cut for the proof to reach the verdict"
+        );
+        let calls = vec![ci_call(0, &command, &body)];
+        let out = prove_goal(&[uncited("the run prints `hello.html`")], &calls);
+        assert!(out.is_empty(), "out/hello.html holds the word: {out:?}");
+    }
+
+    /// Control: two scripts named, one of them ran. Every demanded literal must stand, so the one
+    /// nobody ran keeps the goal open.
+    #[test]
+    fn one_of_two_named_scripts_ran_is_sent_back() {
+        let calls = vec![helper_ran("./a.sh", "5")];
+        let out = prove_goal(&[uncited("./a.sh and ./b.sh were executed")], &calls);
+        assert_eq!(out.len(), 1, "./b.sh never ran: {out:?}");
+    }
+
+    /// Control: the goal also names a VALUE and the value is nowhere in the log. Running the script
+    /// is not enough — the value it was supposed to print has to stand. Two digits, because a
+    /// one-digit number yields no literal of its own (#997).
+    #[test]
+    fn the_script_ran_but_the_named_value_is_absent_is_sent_back() {
+        let calls = vec![helper_ran("./a.sh", "7")];
+        let out = prove_goal(&[uncited("./a.sh was executed and prints 42")], &calls);
+        assert_eq!(out.len(), 1, "42 was never printed: {out:?}");
+    }
+
+    /// Control: the LEAD ran the script itself, with no helper at all. This is the path #1101 left
+    /// under the fresh, successful row and it must keep working.
+    #[test]
+    fn the_lead_running_the_script_itself_closes_it() {
+        let calls = vec![ci_call(0, "./a.sh", "5")];
+        let out = prove_goal(&[uncited(RAN_A_SH)], &calls);
+        assert!(out.is_empty(), "the lead ran it: {out:?}");
+    }
+
+    /// Control for the border: './a.sh' must not be proved by a file that merely CONTAINS the name,
+    /// and a path of another directory does not stand in for the one asked about.
+    #[test]
+    fn a_similar_path_is_not_the_script() {
+        for look in ["./a.sh.bak", "x/a.sh"] {
+            let calls = vec![helper_ran(look, "5")];
+            let out = prove_goal(&[uncited(RAN_A_SH)], &calls);
+            assert_eq!(out.len(), 1, "{look} is another file: {out:?}");
+        }
+    }
+
+    /// Control: a bare path goal with NO word of running yields nothing new — the shape the brief
+    /// says must stay as it is.
+    #[test]
+    fn a_plain_path_goal_yields_no_literal() {
+        assert!(demanded_literals("src/main.rs is fixed").is_empty());
+        assert!(demanded_literals("/etc/x exists").is_empty());
+        // …and with the running word it does.
+        assert_eq!(
+            demanded_literals("it ran ./a.sh"),
+            vec!["./a.sh".to_string()]
+        );
     }
 
     #[test]

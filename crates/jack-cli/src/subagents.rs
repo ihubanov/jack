@@ -8628,6 +8628,18 @@ mod tests {
     ///
     /// `child` is the helper's script after its first round; `ending` is the lead's reply.
     async fn run_the_real_path(child: Vec<Event>, ending: &str) -> PathRun {
+        run_the_real_path_with(Arc::new(CommandDeriver), None, child, ending).await
+    }
+
+    /// The same run, with the deriver chosen by the caller and one executable seeded into the
+    /// scratch directory before the child works — #1132's row needs a script that really exists,
+    /// because the child's `Bash` call is executed for true.
+    async fn run_the_real_path_with(
+        deriver: Arc<dyn jack_core::verify::CriteriaDeriver>,
+        seed: Option<(&str, &str)>,
+        child: Vec<Event>,
+        ending: &str,
+    ) -> PathRun {
         let dir = std::env::temp_dir().join(format!(
             "jack-1069-cmd-{}-{:?}",
             std::process::id(),
@@ -8635,6 +8647,12 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch");
+        if let Some((name, body)) = seed {
+            let path = dir.join(name);
+            std::fs::write(&path, body).expect("seed the script");
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
 
         // The plan row says what to do and NOT which command — the command is the helper's own.
         let journal = jack_graph::Journal::new(dir.join("plan.graph.jsonl"));
@@ -8771,9 +8789,7 @@ mod tests {
         )
         .with_graph_journal(Some(journal.clone()))
         .with_graph_workers(pool_execute, dir.join("claims"))
-        .with_criteria_deriver(Some(
-            Arc::new(CommandDeriver) as Arc<dyn jack_core::verify::CriteriaDeriver>
-        ));
+        .with_criteria_deriver(Some(deriver));
 
         let run = agent
             .run_with(
@@ -9075,5 +9091,69 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&claimed.dir);
         restore_env(saved);
+    }
+
+    /// **#1132, through the real pool hand-over.** The whole shape of the issue: the goal names an
+    /// UNQUOTED `./a.sh`, no call of the lead's ever runs it, and only the child's command proves it —
+    /// which is the half `cite_from_log` never read. The script really exists in the scratch
+    /// directory and really runs, because the child's `Bash` call is executed for true; its output is
+    /// the observation the pool writes, which is what `child_commands_of` reads back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unquoted_script_goal_is_closed_across_the_real_handover() {
+        let _serial = graph_lock();
+        let saved = set_graph_env();
+
+        let run = run_the_real_path_with(
+            Arc::new(ScriptGoalDeriver) as Arc<dyn jack_core::verify::CriteriaDeriver>,
+            Some(("a.sh", "#!/bin/sh\necho 42\n")),
+            child_runs("./a.sh", "the script printed 42"),
+            "I ran it: ./a.sh was executed and its output captured, it printed 42.",
+        )
+        .await;
+
+        // The command reached the observation as the product writes it…
+        let graph = run.journal.replay().expect("the journal replays");
+        let commands = jack_core::done_rows::child_commands_of(&graph, "s0");
+        assert!(
+            commands.iter().any(|own| own.trim() == "./a.sh"),
+            "the observation carries the command the helper ran: {commands:?}"
+        );
+
+        // …and the verdict was not the refusal, so the lead was not sent round a second time.
+        assert!(
+            !run.asked.contains("no successful call ran it in this run")
+                && !run.asked.contains("Not verified yet"),
+            "the goal closes on the helper's run: {}",
+            run.asked
+        );
+        assert_eq!(run.outcome, jack_core::TurnOutcome::EndTurn);
+
+        let _ = std::fs::remove_dir_all(&run.dir);
+        restore_env(saved);
+    }
+
+    /// The issue's goal, verbatim, as the deriver's criterion — unquoted, so `demanded_literals` is
+    /// the code that has to find `./a.sh` and not a quotation supplied by the fixture.
+    struct ScriptGoalDeriver;
+
+    impl jack_core::verify::CriteriaDeriver for ScriptGoalDeriver {
+        fn derive(
+            &self,
+            _request: &str,
+            _task: &jack_core::verify::TaskStatement,
+            calls: &[jack_core::verify::ToolCall],
+        ) -> Option<Vec<jack_core::verify::DerivedCriterion>> {
+            let call = calls.iter().rev().find(|call| !call.excerpt.is_empty())?;
+            Some(vec![jack_core::verify::DerivedCriterion::claiming(
+                "./a.sh was executed and its output captured",
+                jack_core::verify::Evidence::Observation {
+                    what: "42".to_string(),
+                    id: call.id,
+                    confidence: jack_core::verify::EvidenceConfidence::Observed,
+                    source: jack_core::verify::EvidenceSource::ModelAssertion,
+                    measured: None,
+                },
+            )])
+        }
     }
 }
