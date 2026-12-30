@@ -74,6 +74,12 @@ reconstructed after the fact is fiction; this one is written at the moment of ch
     server(s)" alone does not say where to add it.
   (thanks @grudev, #504)
 
+- **`--bridge-fd <n>` lets the process that launched Jack drive a held session.** Pass one end of a
+  Unix socketpair to a `stream-json` session and answer its permission prompts and questions, or
+  interrupt a turn, on the other end. Jack keeps its end from every child process; keeping the other
+  end out of Jack is up to the launching process, because whoever holds it can answer. Once the
+  connection ends, every pending and later prompt is denied.
+
 ### Removed
 
 - **`JACK_DELIVERABLE_CHECK` and the pre-emptive deliverable re-entry are gone (#822).** The switch
