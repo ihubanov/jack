@@ -274,8 +274,9 @@ fn stale_filtered(graph: &Graph, ready: Vec<String>) -> Vec<String> {
 ///   naming `cargo test -p jack` is not held by `cargo test -p jack-perm`;
 /// * only a call at least two words long, never an echo and never a failed one — those bars are
 ///   [`crate::claims::LeadCommand::from_calls`]'s;
-/// * only a FRESH one — a write after the call may have invalidated what it showed, so the row is
-///   offered to a helper as before (#1039's look);
+/// * only a FRESH one — a write after the call may have invalidated what it showed (#1039's look).
+///   But the next job of the same plan is not that case, so a later write that holds another row
+///   here does not stale the call before it (#1132) — an Edit, or a Bash no row names, still does;
 /// * the row's own TEXT is read, never the call's output, so a `cat` of a script holding the line
 ///   settles nothing on its own.
 ///
@@ -308,9 +309,12 @@ fn held_rows(
     if commands.is_empty() {
         return Vec::new();
     }
+    // The plan's own row texts, so a later write that holds one of them reads as the next job of the
+    // plan and does not stale the call before it (#1132).
+    let plan: Vec<String> = ready.iter().map(|id| row_text(graph, id)).collect();
     ready
         .iter()
-        .filter(|id| crate::claims::held_by_lead(&row_text(graph, id), commands))
+        .filter(|id| crate::claims::held_by_lead(&row_text(graph, id), commands, &plan))
         .cloned()
         .collect()
 }
@@ -5089,6 +5093,373 @@ mod tests {
                 .contains(&"done".to_string()),
             "the end-of-turn open-row check still lists the held row"
         );
+    }
+
+    // #1132: the bar `from_calls` put on an admitted command — at least two words — was there for
+    // `ls`, but it also drops `./b.sh`. A script is exactly the thing with an effect (deploy, send,
+    // migrate), and the lead's own run of it was invisible to the hold rule, so the pool paid a
+    // helper to run the same script a second time: 6 of 7 runs on the installed build.
+    //
+    // The rig is the one above, through the real run round: the row is only held here if a helper
+    // was genuinely not started for it.
+
+    /// `(command, failed, wrote)` → the lead's commands, through the real `from_calls` reader.
+    fn lead_of(calls: &[(&str, bool, bool)]) -> Vec<crate::claims::LeadCommand> {
+        let built: Vec<ToolCall> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (command, failed, wrote))| {
+                ToolCall::new("Bash", *failed, "ok")
+                    .with_input(&format!(r#"{{"command":"{command}"}}"#))
+                    .with_effect(i, *wrote)
+            })
+            .collect();
+        crate::claims::LeadCommand::from_calls(&built)
+    }
+
+    /// `(command, output)` → the lead's commands. #1134: the bars that read the call's own output
+    /// need it here, where `lead_of` gives every call the same stub result.
+    fn lead_of_out(calls: &[(&str, &str)]) -> Vec<crate::claims::LeadCommand> {
+        let built: Vec<ToolCall> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (command, output))| {
+                ToolCall::new("Bash", false, output)
+                    .with_input(&json!({ "command": command }).to_string())
+                    .with_effect(i, false)
+            })
+            .collect();
+        crate::claims::LeadCommand::from_calls(&built)
+    }
+
+    /// One round over `(id, summary)` rows with `lead`, returning the ids a helper was offered.
+    fn round_with(
+        tag: &str,
+        rows: &[(&str, &str)],
+        lead: &[crate::claims::LeadCommand],
+    ) -> (Vec<String>, RunReport) {
+        let dir = scratch(tag);
+        let journal = Journal::new(dir.join("g.ndjson"));
+        for (id, text) in rows {
+            journal
+                .append(&GraphEvent::Node {
+                    id: (*id).into(),
+                    kind: NodeKind::Subtask,
+                    ts: 1,
+                    fields: json!({ "summary": text, "write_set": [] }),
+                })
+                .expect("append");
+        }
+        let seen: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let report = run_ready_with_cancel(
+            &journal,
+            dir.join("claims"),
+            |id| {
+                seen.lock().expect("lock").push(id.to_string());
+                Ok(Spent::default())
+            },
+            None,
+            None,
+            lead,
+        )
+        .expect("no store fault");
+        (seen.into_inner().expect("lock"), report)
+    }
+
+    /// **The RED row.** The lead ran both scripts, so neither row may reach a helper.
+    #[test]
+    fn two_script_rows_the_lead_ran_are_both_held() {
+        let lead = lead_of(&[("./a.sh", false, false), ("./b.sh", false, false)]);
+        let (seen, report) = round_with(
+            "1132-both",
+            &[
+                ("a", "Run ./a.sh and report output"),
+                ("b", "Run ./b.sh and report output"),
+            ],
+            &lead,
+        );
+        assert_eq!(
+            seen,
+            Vec::<String>::new(),
+            "the lead ran both scripts itself"
+        );
+        assert_eq!(report.claimed, 0, "so no helper is paid for either");
+    }
+
+    /// The control that stops the fix from being "hold everything": the script the lead never ran
+    /// still goes to a helper, and the one it did run stays held.
+    #[test]
+    fn the_script_the_lead_did_not_run_still_goes_to_a_helper() {
+        let lead = lead_of(&[("./a.sh", false, false)]);
+        let (seen, report) = round_with(
+            "1132-one",
+            &[
+                ("a", "Run ./a.sh and report output"),
+                ("b", "Run ./b.sh and report output"),
+            ],
+            &lead,
+        );
+        assert_eq!(
+            seen,
+            vec!["b".to_string()],
+            "only the script the lead did not run is offered"
+        );
+        assert_eq!(report.claimed, 1);
+    }
+
+    /// Every near miss #1132 names, each with the call that must not hold the row.
+    #[test]
+    fn the_script_row_is_not_held_by_a_near_miss() {
+        for (tag, row, call) in [
+            ("suffix", "Run ./b.sh.bak and report output", "./b.sh"),
+            ("prefix", "Run x/b.sh and report output", "./b.sh"),
+            ("read-cat", "Run ./b.sh and report output", "cat ./b.sh"),
+            ("read-ls", "Run ./b.sh and report output", "ls ./b.sh"),
+            (
+                "read-syntax",
+                "Run ./b.sh and report output",
+                "bash -n ./b.sh",
+            ),
+            ("echo", "Run ./b.sh and report output", "echo ./b.sh"),
+            ("bare-word", "Run ls and report output", "ls"),
+        ] {
+            let lead = lead_of(&[(call, false, false)]);
+            let (seen, _) = round_with(&format!("1132-{tag}"), &[("b", row)], &lead);
+            assert_eq!(
+                seen,
+                vec!["b".to_string()],
+                "{tag}: {row:?} must NOT be held by {call:?}"
+            );
+        }
+    }
+
+    /// In a call that ended well and whose members are joined by `&&` only, every member ran, so
+    /// each one counts by the same bars — `./a.sh` behind an `ls -la`, and behind a `cd`.
+    #[test]
+    fn a_member_of_an_and_and_chain_holds_its_row() {
+        for (tag, call) in [
+            ("plain", "ls -la && ./a.sh"),
+            ("after-cd", "cd /tmp/w && ./a.sh"),
+        ] {
+            let lead = lead_of(&[(call, false, false)]);
+            let (seen, _) = round_with(
+                &format!("1132-and-{tag}"),
+                &[("a", "Run ./a.sh and report output")],
+                &lead,
+            );
+            assert_eq!(seen, Vec::<String>::new(), "{tag}: {call:?}");
+        }
+    }
+
+    /// `;`, `||` and a pipe keep the whole command: their right-hand side may not have run, so the
+    /// member is not held on its own.
+    #[test]
+    fn a_semicolon_or_pipe_chain_keeps_the_whole_command() {
+        for (tag, call) in [
+            ("semicolon", "./a.sh; ./b.sh"),
+            ("or", "./a.sh || ./b.sh"),
+            ("pipe", "cat x | ./b.sh"),
+        ] {
+            let lead = lead_of(&[(call, false, false)]);
+            let (seen, _) = round_with(
+                &format!("1132-sep-{tag}"),
+                &[("b", "Run ./b.sh and report output")],
+                &lead,
+            );
+            assert_eq!(seen, vec!["b".to_string()], "{tag}: {call:?}");
+        }
+    }
+
+    /// The two bars that already existed still apply to each member: a call that failed, and a
+    /// write after it.
+    #[test]
+    fn a_failed_or_stale_script_call_holds_nothing() {
+        let rows = [("a", "Run ./a.sh and report output")];
+        let failed = lead_of(&[("./a.sh", true, false)]);
+        let (seen, _) = round_with("1132-failed", &rows, &failed);
+        assert_eq!(seen, vec!["a".to_string()], "a failed call holds nothing");
+
+        let stale = lead_of(&[("./a.sh", false, false), ("touch x", false, true)]);
+        let (seen, _) = round_with("1132-stale", &rows, &stale);
+        assert_eq!(
+            seen,
+            vec!["a".to_string()],
+            "a write after the call holds nothing"
+        );
+    }
+
+    /// `(tool, command, wrote)` → the lead's commands. #1132: a non-Bash call (an edit) has to be able
+    /// to sit between them, because the freshness bar tells a write that is the next job of the plan
+    /// from one that is an edit after a check.
+    fn lead_of_mixed(calls: &[(&str, &str, bool)]) -> Vec<crate::claims::LeadCommand> {
+        let built: Vec<ToolCall> = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, text, wrote))| {
+                let input = if *name == "Bash" {
+                    json!({ "command": text }).to_string()
+                } else {
+                    json!({ "file_path": text }).to_string()
+                };
+                ToolCall::new(*name, false, "ok")
+                    .with_input(&input)
+                    .with_effect(i, *wrote)
+            })
+            .collect();
+        crate::claims::LeadCommand::from_calls(&built)
+    }
+
+    /// **The third RED row (#1132).** The freshness look is for an EDIT after a check, not for the
+    /// next job of the same plan. `./b.sh` writing a file does not make `./a.sh` out of date, so the
+    /// lead still holds both rows and neither script is run a second time.
+    #[test]
+    fn the_next_job_of_the_plan_does_not_stale_the_one_before_it() {
+        let lead = lead_of(&[("./a.sh", false, false), ("./b.sh", false, true)]);
+        let (seen, _) = round_with(
+            "1132-next-job",
+            &[
+                ("a", "Run ./a.sh and report output"),
+                ("b", "Run ./b.sh and report output"),
+            ],
+            &lead,
+        );
+        assert!(seen.is_empty(), "both are jobs of one plan");
+    }
+
+    /// The case the freshness look was set for still bites: an edit after a `cargo test` may have
+    /// invalidated the green, so that row is not held.
+    #[test]
+    fn an_edit_after_the_command_still_stales_it() {
+        let lead = lead_of_mixed(&[
+            ("Bash", "cargo test -p x", false),
+            ("Edit", "src/x.rs", true),
+        ]);
+        let (seen, _) = round_with(
+            "1132-edit-after",
+            &[("a", "Run cargo test -p x and report")],
+            &lead,
+        );
+        assert_eq!(seen, vec!["a".to_string()], "an edit after it stales it");
+    }
+
+    /// Same for a write by a command no row names: it is not another job of the plan, so the row
+    /// before it is not held.
+    #[test]
+    fn a_write_no_row_names_still_stales_the_command_before_it() {
+        let lead = lead_of(&[
+            ("./a.sh", false, false),
+            ("sed -i s/x/y/ a.txt", false, true),
+        ]);
+        let (seen, _) = round_with(
+            "1132-write-unrowed",
+            &[("a", "Run ./a.sh and report output")],
+            &lead,
+        );
+        assert_eq!(seen, vec!["a".to_string()], "an unrowed sed stales it");
+    }
+
+    /// And when only the first script has a row, the second job is a plain write: neither is held.
+    #[test]
+    fn a_later_script_without_a_row_stales_the_one_before_it() {
+        let lead = lead_of(&[("./a.sh", false, false), ("./b.sh", false, true)]);
+        let (seen, _) = round_with(
+            "1132-later-unrowed",
+            &[("a", "Run ./a.sh and report output")],
+            &lead,
+        );
+        assert_eq!(seen, vec!["a".to_string()], "b has no row");
+    }
+
+    /// **The second RED row (#1132, run 14).** The lead's tail — `; echo "exit=$?"` — is what it
+    /// writes to see a status, and it is not a run of its own. The call printed `exit=0`, so the
+    /// script before it really ran and the row is held.
+    #[test]
+    fn a_status_echo_behind_a_good_run_holds_both_scripts() {
+        let lead = lead_of_out(&[
+            ("./a.sh; echo \"exit=$?\"", "one done\nexit=0"),
+            ("./b.sh; echo \"exit=$?\"", "two done\nexit=0"),
+        ]);
+        let (seen, report) = round_with(
+            "1132-tail-both",
+            &[
+                ("a", "Run ./a.sh and report output"),
+                ("b", "Run ./b.sh and report output"),
+            ],
+            &lead,
+        );
+        assert_eq!(seen, Vec::<String>::new(), "the lead ran both scripts");
+        assert_eq!(report.claimed, 0, "so no helper is paid for either");
+    }
+
+    /// The reason the strip is gated on the output at all: a printed `exit=1` means the script before
+    /// the tail may have stopped part-way, so the whole command stays one entry and holds nothing.
+    #[test]
+    fn a_non_zero_status_echo_does_not_hold_the_row() {
+        let lead = lead_of_out(&[("./a.sh; echo \"exit=$?\"", "one done\nexit=1")]);
+        let (seen, _) = round_with(
+            "1132-tail-one",
+            &[("a", "Run ./a.sh and report output")],
+            &lead,
+        );
+        assert_eq!(seen, vec!["a".to_string()], "exit=1 holds nothing");
+    }
+
+    /// A `10` ends in a `0` but is not the status 0, so the digit must stand alone.
+    #[test]
+    fn a_two_digit_status_does_not_hold_the_row() {
+        for (tag, output) in [("exit10", "one done\nexit=10"), ("rc10", "one done\nrc=10")] {
+            let lead = lead_of_out(&[("./a.sh; echo \"$?\"", output)]);
+            let (seen, _) = round_with(
+                &format!("1132-tail-{tag}"),
+                &[("a", "Run ./a.sh and report output")],
+                &lead,
+            );
+            assert_eq!(seen, vec!["a".to_string()], "{tag}: {output:?}");
+        }
+    }
+
+    /// The status line is what is read, so output cut before it — or empty — settles nothing.
+    #[test]
+    fn a_cut_or_empty_output_does_not_hold_the_row() {
+        for (tag, output) in [("cut", "one do"), ("empty", ""), ("blank", "\n\n")] {
+            let lead = lead_of_out(&[("./a.sh; echo \"exit=$?\"", output)]);
+            let (seen, _) = round_with(
+                &format!("1132-tail-{tag}"),
+                &[("a", "Run ./a.sh and report output")],
+                &lead,
+            );
+            assert_eq!(seen, vec!["a".to_string()], "{tag}: {output:?}");
+        }
+    }
+
+    /// `echo done` is not a status at all: without `$?` there is nothing to read, so no strip.
+    #[test]
+    fn a_final_echo_without_the_question_mark_does_not_hold() {
+        let lead = lead_of_out(&[("./a.sh; echo done", "one done")]);
+        let (seen, _) = round_with(
+            "1132-tail-plain",
+            &[("a", "Run ./a.sh and report output")],
+            &lead,
+        );
+        assert_eq!(seen, vec!["a".to_string()], "echo done is not a status");
+    }
+
+    /// With a second command before the tail, the `;` join is still ambiguous (the first may have
+    /// stopped the chain), so the whole command stays one entry and neither script is held on its own.
+    #[test]
+    fn a_second_command_before_the_status_echo_keeps_the_whole_command() {
+        let lead = lead_of_out(&[("./a.sh; ./b.sh; echo $?", "one done\ntwo done\n0")]);
+        let (seen, _) = round_with(
+            "1132-tail-two",
+            &[
+                ("a", "Run ./a.sh and report output"),
+                ("b", "Run ./b.sh and report output"),
+            ],
+            &lead,
+        );
+        let mut seen = seen;
+        seen.sort();
+        assert_eq!(seen, vec!["a".to_string(), "b".to_string()]);
     }
 
     /// **The barrier row**: a hold is NOT a finish, so a row the plan put AFTER the held one waits for
