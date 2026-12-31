@@ -230,6 +230,20 @@ struct RefusalContext<'a> {
     /// relative path is resolved against the shell's own cwd; any other tool keeps main's
     /// behaviour (the `named_in_workspace` arm alone).
     shell_tool: bool,
+    /// #1144 Proposal C: the trusted roots this line is judged against — the workspace, every
+    /// `--add-dir` root, every folder the operator named, and the session's own scratch directory.
+    trusted_roots: &'a [PathBuf],
+    /// #1144 Proposal C item 2: the whole line carries no address outside the trusted roots.
+    line_addresses_ok: bool,
+    /// #1144 Proposal C item 3: the shell's directory for this token lies in a trusted root.
+    base_in_trusted_root: bool,
+    /// #1144: the token is a URL/address or a command word that RUNS a file, not a path the shell
+    /// opens. Main refuses both on purpose (`python3 x.py` is not a read of `x.py`); the C arm
+    /// must not free them because a relative spelling resolves inside a trusted root.
+    address_or_script: bool,
+    /// #1144: the token is a word the raw line EXECUTES, found without the judge (see
+    /// [`executed_ranges_on_line`]). Gates the C arm only, so main's own answer stands.
+    executed_on_line: bool,
 }
 
 /// #915: WHOSE words a subtraction is running against, so the choice is made ONCE and carried
@@ -492,6 +506,46 @@ impl UntrustedText {
             granted: Vec::new(),
             granted_exact: Vec::new(),
         }
+    }
+
+    /// The operator-named folders this latch carries (#892 M3) — the trusted roots #1144
+    /// Proposal C item 2 asks about.
+    #[must_use]
+    pub fn granted_folders(&self) -> &[PathBuf] {
+        &self.granted
+    }
+
+    /// #1144 Proposal C item 1, with security's Proposal D ruling folded in so there is only ONE
+    /// rule: this named entry may vouch for `token` only when the text spelled the name RELATIVELY
+    /// (no `..` component, no `~`) or when its absolute / HOME spelling itself, symlinks followed,
+    /// lies in a trusted root. An absolute or HOME spelling that lies OUTSIDE a trusted root keeps
+    /// today's verdict, also for its last component: project memory naming `.ssh/config` does not
+    /// free `cat ~/.ssh/config`.
+    fn names_within_trusted_roots(
+        &self,
+        named: &NamedPath,
+        token: &str,
+        roots: &[PathBuf],
+    ) -> bool {
+        let last = token.rsplit('/').next().unwrap_or(token);
+        let raw = named.raw.as_str();
+        let same_last =
+            raw.rsplit('/').next() == Some(last) || named.basename.as_deref() == Some(last);
+        if !same_last || raw.split('/').any(|component| component == "..") {
+            return false;
+        }
+        let absolute_or_home = raw.starts_with('/')
+            || raw.starts_with('~')
+            || raw.starts_with("$HOME")
+            || raw.starts_with("${HOME}");
+        if !absolute_or_home {
+            return !raw.contains('~');
+        }
+        let spelled = named
+            .expanded
+            .clone()
+            .or_else(|| expand_home(raw, home_dir().as_deref()));
+        spelled.is_some_and(|path| in_any_root(&resolve_symlinks(&normalize(&path)), roots))
     }
 
     /// Whether a PEER named `candidate` in this text — on ANY spelling of it.
@@ -1124,6 +1178,21 @@ impl UntrustedText {
             // path, guarded against a withdrawn relative and a `*` directory. Reads only — the flag
             // is already false for a write, so writing to a handed-out file keeps today's answer.
             if !ctx.relative_exemption_withdrawn && !wildcard_dir && ctx.handed_out {
+                continue;
+            }
+            // #1144 Proposal C: a name the NARROW channels supplied is freed when the text named
+            // it relative (or absolutely inside a trusted root), the shell's directory lies in a
+            // trusted root, the line carries no foreign address and the resolved operand itself
+            // lies in a trusted root. The peer channel is untouched by this arm.
+            if recall
+                && !wildcard_dir
+                && !ctx.address_or_script
+                && !ctx.executed_on_line
+                && ctx.line_addresses_ok
+                && ctx.base_in_trusted_root
+                && in_any_root(candidate, ctx.trusted_roots)
+                && self.names_within_trusted_roots(named, token, ctx.trusted_roots)
+            {
                 continue;
             }
             if recall
@@ -2513,6 +2582,14 @@ pub fn untrusted_denies_in(
         executed: bool,
         url_shaped: bool,
         bases: Option<Vec<(PathBuf, bool)>>,
+        /// #1144: the shell's directory for this token lies in a trusted root.
+        base_in_trusted_root: bool,
+        /// #1144: this token is a word the line EXECUTES, judged on the raw line itself so it is
+        /// also known where the #934 judge is silent (`sh x.py` stands the judge down, because
+        /// `sh` is in the denied-words list). The C arm must not free an executed word; main's
+        /// own answer for the token is untouched, which is why this is a second flag and not
+        /// [`Self::executed`].
+        executed_on_line: bool,
     }
     let mut evaluated: Vec<EvaluatedToken> = Vec::with_capacity(tokens.len());
     // Whether EVERY operand any token of the line hands the shell/option parser resolves inside
@@ -2549,6 +2626,37 @@ pub fn untrusted_denies_in(
     } else {
         None
     };
+    // #1144 Proposal C: the trusted roots, resolved the way every candidate is.
+    let mut trusted_roots: Vec<PathBuf> = vec![resolve_symlinks(&normalize(workspace))];
+    for root in extra_roots {
+        trusted_roots.push(resolve_symlinks(&normalize(root)));
+    }
+    if let Some(text) = named.as_ref() {
+        let home_root = home.as_deref().map(|h| resolve_symlinks(&normalize(h)));
+        for folder in text.granted_folders() {
+            let resolved = resolve_symlinks(&normalize(folder));
+            // #1144 pin (3), security's row A17: an operator who says "look in /" or "look in ~"
+            // must not hand the whole filesystem or the whole home directory to the rule. A bare
+            // root or bare home as a trusted root frees EVERY path under it at once, and for `~`
+            // it would also free row 1 of the D widening (`~/.ssh/config`), which is written to
+            // stay refused. `without_paths_named_by` already keeps `/` and `~` out of its own
+            // grant list by `names_a_component`; this is the same exclusion where the roots are
+            // read, so the rule holds whatever put the folder there.
+            if resolved.as_path() == Path::new("/")
+                || home_root.as_deref() == Some(resolved.as_path())
+            {
+                continue;
+            }
+            trusted_roots.push(resolved);
+        }
+    }
+    if let Some(scratch) = session_scratch_root() {
+        trusted_roots.push(resolve_symlinks(&normalize(&scratch)));
+    }
+    // #1144: a tool that hands a string to a shell has a LINE to check; a non-shell tool (Read,
+    // Edit, Glob) has none, so condition 2 is vacuously met and keeps its pre-#1144 answers.
+    let line_addresses_ok =
+        !is_shell || line_holds_no_foreign_address(&raw, &trusted_roots, home.as_deref());
     for (source_index, (offset, token)) in tokens.iter().enumerate() {
         if remote_ranges.iter().any(|range| range.contains(offset)) {
             continue;
@@ -2577,6 +2685,12 @@ pub fn untrusted_denies_in(
                     && cd_base_survives(&raw[*prefix_end..])
             })
             .map(|(base, _)| base.as_path());
+        // No `cd` prefix means the shell stays where it started, and the workspace is always a
+        // trusted root; a prefix that lands outside every trusted root withdraws the exemption.
+        // #1144: the directory is followed STEP BY STEP, every step has to be absolute, literal
+        // and inside a trusted root, and a `||` makes the whole line unsure.
+        let base_in_trusted_root = line_base_is_trusted(&raw, &trusted_roots, workspace);
+
         for operand_text in token_resolution_operands(token) {
             let expanded = expand_home(operand_text, home.as_deref());
             let lexical = match &expanded {
@@ -2647,6 +2761,14 @@ pub fn untrusted_denies_in(
             Some(segments) => judge_token_flags(segments, *offset),
             None => (false, false),
         };
+        // #1144: the same question asked of the RAW line, so an executed word is known even where
+        // the #934 judge is silent (`sh x.py`, `bash run.sh`: `sh`/`bash` are denied words, the
+        // judge stands down and `executed` above is false). The C arm must not free an executed
+        // word, so this second flag gates it without touching main's own answer.
+        let executed_on_line = is_shell
+            && executed_ranges_on_line(&raw)
+                .iter()
+                .any(|range| range.contains(offset));
         // The candidate a rule is asked about is the first directory the shell can be in — for
         // `cd <folder> && sed -n 1p x.rs` that is the folder, which is where the file really is.
         let candidate = match &bases {
@@ -2729,6 +2851,8 @@ pub fn untrusted_denies_in(
             executed,
             url_shaped,
             bases,
+            base_in_trusted_root,
+            executed_on_line,
         });
     }
     // The ALLOWLIST rule on #543 (supervisor decision on the security re-review of PR #545): a
@@ -2854,6 +2978,11 @@ pub fn untrusted_denies_in(
             relative_exemption_withdrawn,
             no_in_workspace_fallback: workspace_cd_prefix && token.relative,
             shell_tool: is_shell,
+            trusted_roots: &trusted_roots,
+            line_addresses_ok,
+            base_in_trusted_root: token.base_in_trusted_root,
+            address_or_script,
+            executed_on_line: token.executed_on_line,
         };
         // #858: an `http(s)` URL is an address the fetched page used, not a filesystem path, so the
         // latch only refuses it for a reason that touches this machine — a private host, or session
@@ -3796,6 +3925,89 @@ fn executed_word_ranges(
         }
     }
     ranges
+}
+
+/// #1144: the words a RAW shell line EXECUTES, found without the #934 judge.
+///
+/// The judge stands down on `sh`/`bash` (both are denied words), so `judge_token_flags` answers
+/// `executed = false` for the very script such a line runs and the C arm would free it. This asks
+/// the same question directly of the raw line. Conservative on purpose: a wider range only stops
+/// the C arm from freeing a token, it never frees one.
+fn executed_ranges_on_line(raw: &str) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut previous: Vec<(usize, String)> = Vec::new();
+    let mut start = 0usize;
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    for (index, c) in raw.char_indices() {
+        if matches!(c, '&' | ';' | '|' | '\n') {
+            segments.push((start, index));
+            start = index + c.len_utf8();
+        }
+    }
+    segments.push((start, raw.len()));
+    for (segment_start, segment_end) in segments {
+        let words = raw_words_with_offsets(
+            raw.get(segment_start..segment_end).unwrap_or_default(),
+            segment_start,
+        );
+        let pairs: Vec<(usize, String)> = words
+            .iter()
+            .map(|(word_start, text, _)| (*word_start, text.clone()))
+            .collect();
+        for range in executed_word_ranges(&pairs, &previous) {
+            // Widen to the raw span of the word: a quoted word's text is shorter than what the
+            // line spells, and the token offset comes from the raw line.
+            let end = words
+                .iter()
+                .find(|(word_start, _, _)| *word_start == range.start)
+                .map(|(_, _, raw_end)| *raw_end)
+                .unwrap_or(range.end);
+            ranges.push(range.start..end.max(range.end));
+        }
+        previous = pairs;
+    }
+    ranges
+}
+
+/// Words of one raw segment as `(raw start, unquoted text, raw end)`.
+fn raw_words_with_offsets(text: &str, base: usize) -> Vec<(usize, String, usize)> {
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut end = base;
+    let mut quote: Option<char> = None;
+    let mut word = String::new();
+    for (index, c) in text.char_indices() {
+        if let Some(open) = quote {
+            end = base + index + c.len_utf8();
+            if c == open {
+                quote = None;
+            } else {
+                word.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                start.get_or_insert(base + index);
+                end = base + index + c.len_utf8();
+                quote = Some(c);
+            }
+            c if c.is_whitespace() => {
+                if let Some(s) = start.take() {
+                    words.push((s, std::mem::take(&mut word), end));
+                }
+            }
+            _ => {
+                start.get_or_insert(base + index);
+                end = base + index + c.len_utf8();
+                word.push(c);
+            }
+        }
+    }
+    if let Some(s) = start {
+        words.push((s, word, end));
+    }
+    words
 }
 
 /// The options each reader may carry without running a program or writing a file (#934).
@@ -5439,6 +5651,276 @@ fn resolve_symlinks(path: &Path) -> PathBuf {
             _ => return path.to_path_buf(),
         }
     }
+}
+
+/// #1144: whether `candidate` lies inside any trusted root.
+fn in_any_root(candidate: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path_within(candidate, root))
+}
+
+/// #1144 Proposal C item 2: TRUE only when every address on the whole line — every absolute path,
+/// `~`, `..`, `$HOME`, `$OLDPWD`, `$PWD`, also inside quotes, assignments, options, redirects and
+/// glued forms (`-C/path`, `--x=/path`, `host:/path`) — lies in a trusted root, the shell's
+/// directory can be read off the line, and nothing on the line can make a new link.
+///
+/// Unsure means FALSE: this only ever GRANTS an exemption, so a line the check cannot read keeps
+/// today's refusal. `/dev/null` and the standard streams are harmless.
+fn line_holds_no_foreign_address(raw: &str, roots: &[PathBuf], home: Option<&Path>) -> bool {
+    if raw.contains("$(") || raw.contains('`') {
+        return false;
+    }
+    if raw
+        .split_whitespace()
+        .any(|word| word.rsplit('/').next() == Some("ln"))
+    {
+        return false;
+    }
+    if !cd_words_are_readable(raw) {
+        return false;
+    }
+    if !every_dollar_is_readable(raw) {
+        return false;
+    }
+    if !scan_tokens(raw)
+        .iter()
+        .all(|token| address_lies_in_roots(token, roots, home))
+    {
+        return false;
+    }
+    absolute_addresses(raw)
+        .into_iter()
+        .all(|address| address_lies_in_roots(&address, roots, home))
+}
+
+/// #1144 pin (1): every `/` on the line that is NOT the separator of a RELATIVE path starts an
+/// ABSOLUTE address — inside braces, after `=`, after `:`, after an option letter, inside a quoted
+/// program. `dir/file.py` is a relative name (the `/` follows a component of the same word);
+/// `{/outside/canary.txt,x}` and `-I/ws:/outside` are not, and each address is vouched for on its
+/// own rather than only from the start of the token.
+fn absolute_addresses(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in scan_tokens(raw) {
+        // An option word (`-C/path`, `-I/ws`) glues its operand on, so a `/` inside it starts an
+        // address even though a letter stands before it.
+        let option_word = token.starts_with('-');
+        for (at, _) in token.match_indices('/') {
+            let relative_separator = at > 0
+                && !option_word
+                && token[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '~'));
+            if relative_separator {
+                continue;
+            }
+            out.push(token[at..].to_string());
+        }
+    }
+    out
+}
+
+/// #1144 pin (2): a `$` anywhere on the line is a variable whose value the shell decides, so it
+/// must be assigned literally on the same line — or be one of the three the shell itself provides
+/// (`HOME`, which the address check then resolves, and `PWD`/`OLDPWD`, which the token check
+/// refuses as unreadable). Everything else is unsure, and unsure is FALSE. Quote-unaware on
+/// purpose: a `$` inside single quotes is refused too.
+fn every_dollar_is_readable(raw: &str) -> bool {
+    let assigned: Vec<&str> = raw
+        .split_whitespace()
+        .filter_map(|word| word.split_once('=').map(|(key, _)| key))
+        .filter(|key| !key.is_empty() && key.chars().all(|c| c.is_alphanumeric() || c == '_'))
+        .collect();
+    let mut rest = raw;
+    while let Some(at) = rest.find('$') {
+        let after = &rest[at + 1..];
+        let (name, tail) = if let Some(inner) = after.strip_prefix('{') {
+            match inner.split_once('}') {
+                Some((name, tail)) => (name, tail),
+                None => return false,
+            }
+        } else {
+            let end = after
+                .char_indices()
+                .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
+                .map_or(after.len(), |(index, _)| index);
+            (&after[..end], &after[end..])
+        };
+        if name.is_empty() {
+            return false;
+        }
+        let shell_owned = matches!(name, "HOME" | "PWD" | "OLDPWD");
+        if !shell_owned && !assigned.contains(&name) {
+            return false;
+        }
+        rest = tail;
+    }
+    true
+}
+
+/// Whether one token of a shell line names only addresses inside the trusted roots.
+fn address_lies_in_roots(token: &str, roots: &[PathBuf], home: Option<&Path>) -> bool {
+    let trimmed = token.trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
+    for part in address_parts(trimmed) {
+        if part.is_empty() {
+            continue;
+        }
+        // A `..` cannot be resolved without the shell's directory, so it is not vouched for.
+        if part.split('/').any(|component| component == "..") {
+            return false;
+        }
+        if matches!(
+            part,
+            "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
+        ) || part.starts_with("/dev/fd/")
+        {
+            continue;
+        }
+        let absolute = part.starts_with('/')
+            || part.starts_with('~')
+            || part.starts_with("$HOME")
+            || part.starts_with("${HOME}");
+        if !absolute {
+            // `$PWD`, `$OLDPWD`, `$D` — a variable the line does not let us read.
+            if part.starts_with('$') {
+                return false;
+            }
+            continue;
+        }
+        let Some(path) = expand_home(part, home) else {
+            return false;
+        };
+        if !in_any_root(&resolve_symlinks(&normalize(&path)), roots) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The address fragments one token can carry: the token itself, whatever follows an `=` or a
+/// `host:`, and the glued form after a short option (`-C/path`).
+fn address_parts(token: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut value = token;
+    if let Some((_, after)) = token.split_once('=') {
+        parts.push(token);
+        value = after;
+    }
+    value = value.trim_start_matches('@');
+    if let Some((_, after)) = value.split_once(':') {
+        parts.push(value);
+        value = after;
+    }
+    if value.starts_with('-') {
+        if let Some(at) = value.find('/') {
+            parts.push(&value[at..]);
+        }
+    }
+    parts.push(value);
+    parts
+}
+
+/// Whether every `cd`/`pushd` operand on the line can be read off the line itself: no bare `cd`,
+/// no `cd -`, no `popd`, no `cd` to a variable with no literal assignment on the same line, and no
+/// substitution inside an operand.
+fn cd_words_are_readable(raw: &str) -> bool {
+    for segment in raw.split(['&', ';', '|', '\n']) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        // A `cd`/`pushd` that is NOT the first word of its segment sits behind something this
+        // reader does not model (`then cd x`, `do cd x`, `{ cd x`, `( cd x`, `! cd x`, `time cd
+        // x`, `builtin cd x`, `command cd x`), so where its effect lands is unsure. Unsure is
+        // FALSE: the whole line loses the exemption, which is the safe direction.
+        for (position, word) in words.iter().enumerate() {
+            match word.rsplit('/').next().unwrap_or(word) {
+                "cd" | "pushd" => {
+                    if position != 0 {
+                        return false;
+                    }
+                    let Some(operand) = words.get(1) else {
+                        return false;
+                    };
+                    if operand.starts_with('-') {
+                        return false;
+                    }
+                    if operand.starts_with('$') {
+                        let name = operand
+                            .trim_start_matches("${")
+                            .split(['}', '/'])
+                            .next()
+                            .unwrap_or("");
+                        let assigned = raw.split_whitespace().any(|word| {
+                            word.strip_prefix(name)
+                                .is_some_and(|rest| rest.starts_with('='))
+                        });
+                        if !assigned {
+                            return false;
+                        }
+                    }
+                }
+                "popd" => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// #1144 Proposal C item 3: the directory the shell stands in for the line's LAST command,
+/// followed STEP BY STEP from the workspace. Every step has to be absolute, literal, on disk and
+/// inside a trusted root; a step that is relative, a variable, a second `cd`, or a `||` that makes
+/// the step uncertain answers FALSE.
+///
+/// Unsure means false — the answer only ever GRANTS the exemption. A line with no `cd` at all
+/// never left the workspace, which is always a trusted root.
+fn line_base_is_trusted(raw: &str, roots: &[PathBuf], workspace: &Path) -> bool {
+    // `||` makes every earlier step uncertain: the right side may run in the directory the line
+    // started in. Nothing on this line can then say where the shell is.
+    if raw.contains("||") {
+        return false;
+    }
+    let mut current = workspace.to_path_buf();
+    for segment in raw.split(['&', ';', '|', '\n']) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let Some(&first) = words.first() else {
+            continue;
+        };
+        if !matches!(first.rsplit('/').next().unwrap_or(first), "cd" | "pushd") {
+            continue;
+        }
+        let Some(operand) = words.get(1) else {
+            return false;
+        };
+        if !operand.starts_with('/') || operand.contains('$') || operand.contains('~') {
+            return false;
+        }
+        if operand.split('/').any(|component| component == "..") {
+            return false;
+        }
+        let base = resolve_symlinks(&normalize(Path::new(operand)));
+        if !base.is_dir() || !in_any_root(&base, roots) {
+            return false;
+        }
+        current = base;
+    }
+    in_any_root(&current, roots)
+}
+
+/// #1144 Proposal C: the session's scratch directory, published by the CLI at session start.
+static SESSION_SCRATCH: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+fn scratch_cell() -> &'static std::sync::Mutex<Option<PathBuf>> {
+    SESSION_SCRATCH.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Publish this session's scratch directory — the trusted root #1144 names for it.
+pub fn note_session_scratch_root(path: &Path) {
+    if let Ok(mut cell) = scratch_cell().lock() {
+        *cell = Some(path.to_path_buf());
+    }
+}
+
+fn session_scratch_root() -> Option<PathBuf> {
+    scratch_cell().lock().ok().and_then(|cell| cell.clone())
 }
 
 fn path_within(candidate: &Path, root: &Path) -> bool {
@@ -12064,7 +12546,13 @@ mod tests {
         // proved nothing.
         {
             let _scope = enter(TurnOrigin::UntrustedRecall, text.clone());
-            let jq = "--jq '.labels[].name'";
+            // #1144 review (supervisor, 03:xxZ): the quoted jq argument used to be here only to
+            // withdraw the relative-token exemption, and under Proposal C quotes withdraw nothing
+            // any more — so it no longer isolates the slug rule. The trailing redirect to an
+            // address OUTSIDE the trusted roots is what withdraws the new arm (`line_addresses_ok`
+            // is false), leaving the #508 slug rule alone to judge the row. The rows and the
+            // expectation are unchanged; only the fixture is.
+            let jq = "--jq '.labels[].name' 2>/outside/log";
             let rows = [
                 // 1. `-R` is not `gh`'s — and `rm` is not a reader, so the judge is silent.
                 format!("rm -R acme/widget {jq}"),
@@ -12133,11 +12621,17 @@ mod tests {
 
             // Only the `-R`/`--repo` OPERAND is exempt: every other argument of the same `gh`
             // command stays a path.
+            //
+            // #1144 review: the quoted jq argument no longer withdraws the relative-token
+            // exemption (Proposal C frees a relative name inside a trusted root), so this line
+            // carries the trailing redirect to an address OUTSIDE the trusted roots to withdraw
+            // the new arm (`line_addresses_ok` is false), leaving the #508 slug rule alone to
+            // judge it. The row and the expectation are unchanged; only the fixture is.
             assert!(
                 refusal(
                     &request(
                         "Bash",
-                        json!({ "command": "gh pr view 508 acme/widget --jq '.labels'" })
+                        json!({ "command": "gh pr view 508 acme/widget --jq '.labels' 2>/outside/log" })
                     ),
                     &scope_ctx,
                 )
@@ -12147,7 +12641,9 @@ mod tests {
         }
 
         // (6) Existence beats the exemption: a real `workspace/acme/widget` directory forfeits
-        //     it and the refusal stands.
+        //     it and the refusal stands. Same fixture as the negative rows above: the trailing
+        //     redirect to an address outside the trusted roots withdraws the #1144 arm so the
+        //     #508 slug rule alone is judged.
         {
             std::fs::create_dir_all(workspace.join("acme/widget")).unwrap();
             let _scope = enter(TurnOrigin::UntrustedRecall, text.clone());
@@ -12155,7 +12651,7 @@ mod tests {
                 refusal(
                     &request(
                         "Bash",
-                        json!({ "command": "gh pr view 508 -R acme/widget --jq '.labels'" })
+                        json!({ "command": "gh pr view 508 -R acme/widget --jq '.labels' 2>/outside/log" })
                     ),
                     &scope_ctx,
                 )

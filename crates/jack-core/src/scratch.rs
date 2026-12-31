@@ -1304,6 +1304,12 @@ pub fn start_session_from_process(project_cwd: &Path, session: &str) -> io::Resu
     } else {
         None
     });
+    // #1144: the peer-origin guard reads the session's own scratch directory as a trusted root.
+    // Published HERE, where the directory is created, so the root exists in a real session and not
+    // only in a test that calls the setter itself.
+    if setting.is_on() {
+        jack_perm::peer_origin::note_session_scratch_root(scratch.path());
+    }
     Ok(scratch)
 }
 
