@@ -21561,7 +21561,30 @@ impl Agent {
         // to the judge — which can pass on confidence — and end `success` without ever reaching the
         // end-state the task named. That is precisely the #600 failure.
         if derived.is_none() {
-            if let Some(verdict) = crate::verify::unexercised_end_state(&task, used) {
+            // **#1152**: the end-state check reads THIS RUN's calls, and `used` is rebuilt empty at
+            // the top of every run. So a task whose report was written and read back in the first
+            // turn was demanded again on the autonomous turn that followed, and again, until the
+            // refusal budget ended the job. The proof a task has already given is carried on the
+            // ledger instead; a file whose own stamp has moved drops out of it and is demanded
+            // again, and a new task clears it (see `VerifyLedger::begin_task`).
+            let cwd = self
+                .claims_cwd
+                .lock_ok()
+                .clone()
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            // Record what THIS run's own log settled, so it is not asked for again next turn.
+            {
+                let mut ledger = self.verify_ledger.lock_ok();
+                crate::verify::record_artifact_proofs(&task, used, &mut ledger, &cwd);
+            }
+            // Then judge the criteria that are still open: what this task has NOT proved, or whose
+            // file has changed since it did.
+            let open = {
+                let ledger = self.verify_ledger.lock_ok();
+                crate::verify::without_proved_artifacts(&task, &ledger, used)
+            };
+            if let Some(verdict) = crate::verify::unexercised_end_state(&open, used) {
                 // #956 (e): the same refusal for the same file, at most ONCE per run. A settings file
                 // the run may never satisfy was refused ten times. After the first, the criterion is
                 // let go — with a line in the debug log, so the letting-go is visible and countable,
@@ -47201,6 +47224,369 @@ mod tests {
             is_meta: false,
             origin: Origin::Legacy,
         }]
+    }
+
+    // ---- #1152: a proof given for a task must not be asked for again on the next turn ----------
+
+    /// The reply both runs end with. No backticks, so the #820 claim arm has nothing to read; the
+    /// digits keep it out of the `#800` conversational skip.
+    const REPORT_DONE: &str = "lane1152.md is written and read back; the task is done.";
+
+    /// The ask these rows use: it names a Markdown report as the output to produce.
+    fn report_ask() -> Vec<Message> {
+        vec![user_msg(
+            "Write the summary to lane1152.md and then read it back.",
+        )]
+    }
+
+    /// The two tools the report rows script.
+    fn report_tools() -> Vec<ToolDefinition> {
+        vec![
+            ToolDefinition {
+                name: "Write".into(),
+                description: "Write a file".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            },
+            ToolDefinition {
+                name: "Read".into(),
+                description: "Read a file".into(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            },
+        ]
+    }
+
+    /// One tool round: a single call to `name` with `args`.
+    fn report_call(id: &str, name: &str, args: &str) -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: id.into(),
+                name: Some(name.into()),
+                arguments_json: args.into(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    /// The agent these rows run. The gate is ON and the derived done-check is OFF, so the #600
+    /// end-state check is the arm that judges the report; the judge passes every axis, so a block
+    /// can only be that deterministic check.
+    fn report_agent(provider: SharedStub) -> Agent {
+        no_ladder(
+            Agent::new(
+                Box::new(provider),
+                AgentConfig {
+                    model: "stub-model".into(),
+                    max_turns: Some(12),
+                    verify: crate::verify::VerificationSettings {
+                        gate: true,
+                        done_check: false,
+                        max_refusals: 1,
+                        ..crate::verify::VerificationSettings::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .with_tools(report_tools(), Box::new(StubToolRunner::returning("ok")))
+            .with_verify_judge(Some(Arc::new(FixedJudge(1.0)))),
+        )
+    }
+
+    /// **#1152 (RED)**: the task names a Markdown report. The first run writes it and reads it
+    /// back; an autonomous turn — the same transcript, no new operator text — then ends claiming
+    /// done. The end check must not demand that proof again: it was given for THIS task and
+    /// nothing has changed the file since.
+    #[tokio::test]
+    async fn a_proof_given_for_a_task_stays_given_on_the_next_autonomous_turn() {
+        let mut stub = StubProvider::new(Quirks::VANILLA)
+            .with_script(report_call(
+                "w1",
+                "Write",
+                r##"{"file_path":"lane1152.md","content":"# summary"}"##,
+            ))
+            .with_script(report_call("r1", "Read", r#"{"file_path":"lane1152.md"}"#));
+        // Spare write-up turns: a wrong refusal buys correction rounds, and a dry script would
+        // answer with a transport failure instead of the count this row is about.
+        for _ in 0..16 {
+            stub = stub.with_script(end_turn_script(REPORT_DONE));
+        }
+        let agent = report_agent(SharedStub::new(stub));
+
+        let first = agent
+            .run(report_ask())
+            .await
+            .expect("the first turn completes");
+        assert!(
+            matches!(first.outcome, TurnOutcome::EndTurn),
+            "the first turn IS the work and must end clean: {:?}",
+            first.outcome
+        );
+        assert_eq!(
+            agent.stop_gate_tally().refusals(),
+            0,
+            "the run that wrote and read the report back is not refused"
+        );
+
+        let second = agent
+            .run(first.messages)
+            .await
+            .expect("the autonomous turn completes");
+        let tally = agent.stop_gate_tally();
+        assert_eq!(
+            tally.refusals(),
+            0,
+            "the proof was given for this task and nothing changed the file, so the end check \
+             must not refuse it again; verdicts: {:?} (outcome {:?})",
+            tally.verdicts(),
+            second.outcome
+        );
+        assert!(
+            matches!(second.outcome, TurnOutcome::EndTurn),
+            "the autonomous turn ends on its own work, not on a budget: {:?}",
+            second.outcome
+        );
+    }
+
+    /// The scratch tree the subfolder rows use: real files, with the process cwd pointed at the
+    /// tree's ROOT for as long as the guard lives.
+    ///
+    /// The cwd is process-wide, so the rows that move it are serialised against each other, and it
+    /// is put back and the tree removed on drop. The lock is held for the whole test body so two
+    /// rows can never see each other's tree.
+    struct ReportCwd {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        was: std::path::PathBuf,
+        root: std::path::PathBuf,
+    }
+
+    impl Drop for ReportCwd {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.was);
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn report_tree(tag: &str) -> ReportCwd {
+        static SERIAL: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let guard = SERIAL
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was = std::env::current_dir().expect("a process cwd");
+        let root =
+            std::env::temp_dir().join(format!("jack-1152-tree-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("notes")).expect("scratch tree");
+        std::env::set_current_dir(&root).expect("enter the scratch tree");
+        ReportCwd {
+            _guard: guard,
+            was,
+            root,
+        }
+    }
+
+    /// The report in `folder`, seeded as the run's write leaves it. The StubToolRunner does not
+    /// touch the disk, so the rows put the real file there and let the scripted call NAME it —
+    /// which is the call the stamp must be taken from.
+    fn seed_report(root: &std::path::Path, folder: &str) -> std::path::PathBuf {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(&dir).expect("folder");
+        let path = dir.join("lane1152.md");
+        std::fs::write(&path, "# summary").expect("seed the report");
+        path
+    }
+
+    /// The agent for the subfolder rows: it writes and reads back `call_path`, then ends. The ask
+    /// still names the report by its bare file name.
+    fn subfolder_agent(call_path: &str) -> Agent {
+        let mut stub = StubProvider::new(Quirks::VANILLA).with_script(report_call(
+            "w1",
+            "Write",
+            &format!(r##"{{"file_path":"{call_path}","content":"# summary"}}"##),
+        ));
+        stub = stub.with_script(report_call(
+            "r1",
+            "Read",
+            &format!(r#"{{"file_path":"{call_path}"}}"#),
+        ));
+        for _ in 0..16 {
+            stub = stub.with_script(end_turn_script(REPORT_DONE));
+        }
+        report_agent(SharedStub::new(stub))
+    }
+
+    /// The work turn: writes the report and reads it back, and must end clean.
+    async fn do_the_work(agent: &Agent) -> Vec<Message> {
+        let first = agent
+            .run(report_ask())
+            .await
+            .expect("the first turn completes");
+        assert!(
+            matches!(first.outcome, TurnOutcome::EndTurn),
+            "the first turn IS the work and must end clean: {:?}",
+            first.outcome
+        );
+        assert_eq!(
+            agent.stop_gate_tally().refusals(),
+            0,
+            "the run that wrote and read the report back is not refused"
+        );
+        first.messages
+    }
+
+    /// **#1152 (RED)**: the task names the report by its bare file name and the run puts it in a
+    /// subfolder. The stamp must be taken from the path the CALL named — `notes/lane1152.md` —
+    /// not from `cwd/lane1152.md`, which is not a file. Otherwise the stamp is `None` at proof
+    /// time and `None` again later, and the proof outlives a file that was rewritten.
+    #[tokio::test]
+    async fn a_proof_on_a_subfolder_report_is_dropped_when_the_file_changes() {
+        let tree = report_tree("subfolder-changed");
+        let path = seed_report(&tree.root, "notes");
+        let agent = subfolder_agent("notes/lane1152.md");
+
+        let history = do_the_work(&agent).await;
+
+        // Something outside the run rewrites the file: a different length, so the stamp differs on
+        // a coarse-mtime filesystem too.
+        std::fs::write(&path, "# summary, rewritten outside the run and longer").expect("rewrite");
+
+        let second = agent
+            .run(history)
+            .await
+            .expect("the autonomous turn completes");
+        let tally = agent.stop_gate_tally();
+        assert!(
+            tally.refusals() > 0,
+            "the proven file changed after the proof, so the end check must demand it again; \
+             verdicts: {:?} (outcome {:?})",
+            tally.verdicts(),
+            second.outcome
+        );
+    }
+
+    /// **#1152**: the control for the row above — nothing touched the file, so the proof stands and
+    /// the autonomous turn is not sent back.
+    #[tokio::test]
+    async fn a_proof_on_a_subfolder_report_stands_when_nothing_touched_it() {
+        let tree = report_tree("subfolder-kept");
+        let _path = seed_report(&tree.root, "notes");
+        let agent = subfolder_agent("notes/lane1152.md");
+
+        let history = do_the_work(&agent).await;
+
+        let second = agent
+            .run(history)
+            .await
+            .expect("the autonomous turn completes");
+        let tally = agent.stop_gate_tally();
+        assert_eq!(
+            tally.refusals(),
+            0,
+            "nothing changed the proven file, so the proof still stands; verdicts: {:?} \
+             (outcome {:?})",
+            tally.verdicts(),
+            second.outcome
+        );
+        assert!(
+            matches!(second.outcome, TurnOutcome::EndTurn),
+            "the autonomous turn ends on its own work, not on a budget: {:?}",
+            second.outcome
+        );
+    }
+
+    /// **#1152 (RED)**: the same ask with the report named by an ABSOLUTE path in the call. The
+    /// stamp has to follow the call's own path, not a bare name joined to the cwd.
+    #[tokio::test]
+    async fn an_absolute_call_path_is_stamped_against_the_absolute_file() {
+        let tree = report_tree("absolute");
+        let path = seed_report(&tree.root, "notes");
+        let agent = subfolder_agent(path.to_str().expect("a utf-8 scratch path"));
+
+        let history = do_the_work(&agent).await;
+
+        std::fs::write(&path, "# summary, rewritten outside the run and longer").expect("rewrite");
+
+        let second = agent
+            .run(history)
+            .await
+            .expect("the autonomous turn completes");
+        let tally = agent.stop_gate_tally();
+        assert!(
+            tally.refusals() > 0,
+            "the absolutely-named proven file changed, so the end check must demand it again; \
+             verdicts: {:?} (outcome {:?})",
+            tally.verdicts(),
+            second.outcome
+        );
+    }
+
+    /// **#1152 (RED)**: two files of the same name in two folders. Only the PROVEN one changed, so
+    /// the proof no longer stands and the autonomous turn is sent back.
+    #[tokio::test]
+    async fn only_the_proven_file_changing_drops_the_proof() {
+        let tree = report_tree("twins-proven");
+        let proven = seed_report(&tree.root, "notes");
+        let _other = seed_report(&tree.root, "other");
+        let agent = subfolder_agent("notes/lane1152.md");
+
+        let history = do_the_work(&agent).await;
+
+        std::fs::write(
+            &proven,
+            "# summary, the proven file was rewritten and is longer",
+        )
+        .expect("rewrite");
+
+        let second = agent
+            .run(history)
+            .await
+            .expect("the autonomous turn completes");
+        let tally = agent.stop_gate_tally();
+        assert!(
+            tally.refusals() > 0,
+            "the proven file changed, so the end check must demand it again; verdicts: {:?} \
+             (outcome {:?})",
+            tally.verdicts(),
+            second.outcome
+        );
+    }
+
+    /// **#1152 (RED)**: the other file of the same name changed and the proven one did not, so the
+    /// proof still stands. A stamp taken by bare name would drop it, or never have taken one.
+    #[tokio::test]
+    async fn a_change_to_the_other_file_of_the_same_name_keeps_the_proof() {
+        let tree = report_tree("twins-other");
+        let _proven = seed_report(&tree.root, "notes");
+        let other = seed_report(&tree.root, "other");
+        let agent = subfolder_agent("notes/lane1152.md");
+
+        let history = do_the_work(&agent).await;
+
+        std::fs::write(
+            &other,
+            "# summary, a different file of the same name and longer",
+        )
+        .expect("rewrite");
+
+        let second = agent
+            .run(history)
+            .await
+            .expect("the autonomous turn completes");
+        let tally = agent.stop_gate_tally();
+        assert_eq!(
+            tally.refusals(),
+            0,
+            "the proven file is untouched, so the proof still stands; verdicts: {:?} \
+             (outcome {:?})",
+            tally.verdicts(),
+            second.outcome
+        );
+        assert!(
+            matches!(second.outcome, TurnOutcome::EndTurn),
+            "the autonomous turn ends on its own work, not on a budget: {:?}",
+            second.outcome
+        );
     }
 
     /// A judge transport that never answers — the fail-open path.
