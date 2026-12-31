@@ -22593,7 +22593,22 @@ impl Agent {
                     // same turn. `without_paths_named_by` drops only what the brief itself names.
                     | jack_perm::peer_origin::TurnOrigin::Operator
             ) {
+                // #1149: one line for the step's own cost. The generated shape in that issue put
+                // 92.7 % of the subtraction (73 411 ms of 79 224 ms) in the operator folder pass,
+                // so this rides the `--debug` sink to tell a real turn apart from the fixture.
+                let started = std::time::Instant::now();
+                let before_named = text.named_count();
+                let before_granted = text.granted_folders().len();
                 *text = text.without_paths_named_by(operator_brief);
+                jack_provider::debug::log(&format!(
+                    "operator-words-subtract: ms={} brief_chars={} named_in={} named_out={} granted_in={} granted_out={}",
+                    started.elapsed().as_millis(),
+                    operator_brief.len(),
+                    before_named,
+                    text.named_count(),
+                    before_granted,
+                    text.granted_folders().len(),
+                ));
             }
         }
     }

@@ -663,6 +663,21 @@ impl UntrustedText {
         // A token naming a FILE is harmless in this list: containment of a file covers only the
         // file, which the `same_path` arm already did. A bare `/`/`~` is excluded by the component
         // guard above, so the folder pass cannot reopen the hole it just closed.
+        // #1149: the duplicate test is a SET of the two spellings `same_path` compares on, not a
+        // `same_path` call per pair. `same_path(a, b)` is exactly
+        // `normalize(a) == normalize(b) || resolve_symlinks(a) == resolve_symlinks(b)` — the same
+        // two arms, the same short-circuit — so precomputing both spellings of every already
+        // granted path answers the same question by hash lookup instead of recomputing it for
+        // every pair. On the operator-token shape counted in #1149 (3,229 distinct absolute
+        // spellings) the pairwise form is 3,229² / 2 ≈ 5.2 M `same_path` calls, each normalising
+        // both sides and calling `canonicalize` twice when the first arm misses; for a path that
+        // does not exist that is a walk up to the nearest existing ancestor, and that was 73 s of
+        // the 79 s the call spent. Both sets hold exactly the list the pairwise form walked —
+        // `granted` as it stands on entry, grown as this loop records new grants.
+        let mut granted_norm: std::collections::HashSet<PathBuf> =
+            granted.iter().map(|have| normalize(have)).collect();
+        let mut granted_resolved: std::collections::HashSet<PathBuf> =
+            granted.iter().map(|have| resolve_symlinks(have)).collect();
         for own in &operator.named {
             if !path_shaped(&own.raw) || !names_a_component(&own.raw) {
                 continue;
@@ -676,10 +691,14 @@ impl UntrustedText {
                 None if own.raw.starts_with('/') => normalize(Path::new(&own.raw)),
                 None => continue,
             };
-            if granted.iter().any(|have| same_path(have, &grant)) {
+            let grant_norm = normalize(&grant);
+            let grant_resolved = resolve_symlinks(&grant);
+            if granted_norm.contains(&grant_norm) || granted_resolved.contains(&grant_resolved) {
                 continue;
             }
             note_authorised_path(&grant);
+            granted_norm.insert(grant_norm);
+            granted_resolved.insert(grant_resolved);
             granted.push(grant);
         }
         Self {
@@ -13352,3 +13371,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod equiv1149;
