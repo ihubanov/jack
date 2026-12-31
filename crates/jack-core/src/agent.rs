@@ -17336,6 +17336,8 @@ impl Agent {
         // result — `request final_user chars=0`, no live instruction, the lane answers the previous
         // task (the 05:31Z J1 measurement).
         self.reseat_live_ask(messages, thread.session_id(), folded, &mut out);
+        // #1145: the report ledger stands above the operator's newest order, never below it.
+        seat_report_above_ask(&mut out);
         // #615: the reply language rides at the ABSOLUTE tail. This is the last write of the
         // assembly, and deliberately so: the `#515` anchor is the last **system** byte, but the
         // system block is read before the conversation begins, and the final user message carries
@@ -25354,8 +25356,11 @@ fn append_turn_ledgers(transcript: &[Message], sess: &str, out: &mut Vec<Message
     // fold puts the message it arrived in into `older`. The report ledger rebuilds the terminal
     // reports from the live transcript, so the state a subagent reported is still in hand after the
     // fold that evicted the report itself.
-    if let Some(reports) = crate::report_ledger::report_message(transcript) {
-        let text = message_text(&reports);
+    // #1145: the record is split at the operator's newest order — the record of the reports that
+    // arrived before it is seated above the order by `seat_report_above_ask`, the one for the
+    // reports that arrived after it stays here at the request's end.
+    let reports = crate::report_ledger::records(transcript);
+    for text in [reports.older, reports.tail].into_iter().flatten() {
         let count = text
             .lines()
             .filter(|line| line.starts_with("- report "))
@@ -25364,8 +25369,46 @@ fn append_turn_ledgers(transcript: &[Message], sess: &str, out: &mut Vec<Message
             "jack-fold: report-ledger sid={sess} reports={count} chars={}",
             text.len()
         ));
-        out.push(reports);
+        out.push(crate::report_ledger::report_message(text));
     }
+}
+
+/// #1145: the report ledger stands **above** the operator's newest order, never below it.
+///
+/// The recorded failure: a request ended with the `<reports>` block, saying a job was unfinished,
+/// while the operator's later instruction stood far above it — and the lead spent 35 minutes
+/// re-reading, because the newest thing it read was a report about older work. The assembly
+/// appends the ledger at the tail; this moves it so it sits above the live ask, which is the last
+/// user text the model reads.
+///
+/// No-op when there is no report record, or when no live ask can be found in the request (nothing
+/// to sit above).
+fn seat_report_above_ask(out: &mut Vec<Message>) {
+    // #1145: only the record of the reports that arrived BEFORE the order is moved. The record of
+    // the reports that arrived AFTER it stays at the request's end — those are the newest state and
+    // the lead must read them last; moving them above the order would invert the two.
+    let Some(report_at) = out
+        .iter()
+        .position(crate::report_ledger::is_older_report_record)
+    else {
+        return;
+    };
+    let Some(ask_at) = jack_dynmem::live_ask_index(out) else {
+        return;
+    };
+    if report_at < ask_at {
+        return;
+    }
+    // #470: the "already delivered" frame says "the message directly below". A report sat between
+    // the frame and the ask would break that, so the record goes above the frame too.
+    let mut at = ask_at;
+    if at > 0 && out[at - 1].is_meta && message_text(&out[at - 1]) == RESEAT_ALREADY_DELIVERED_FRAME
+    {
+        at -= 1;
+    }
+    let record = out.remove(report_at);
+    // `report_at > ask_at >= at`, so removing the report leaves `at` unchanged.
+    out.insert(at, record);
 }
 
 /// Render a non-empty recall list as the fold's **stable prefix** — a synthetic user-role
@@ -66679,5 +66722,335 @@ mod fence_streak_960_tests {
     #[test]
     fn an_empty_reply_does_not_move_the_streak() {
         assert_eq!(fence_streak_step(2, 0, false), 2);
+    }
+}
+
+/// #1145: the report ledger stands above the operator's newest order, never below it.
+///
+/// The rows judge the **finished request** (`request_messages`), not the helper: the ledger is
+/// appended by [`append_turn_ledgers`], which runs only on a folded request, so every row drives a
+/// history long enough to fold and then reads where the records and the order landed in the request
+/// the model actually receives.
+#[cfg(test)]
+mod report_above_order_1145_tests {
+    use super::*;
+    use crate::testing::{SharedStub, StubProvider};
+    use jack_dynmem::HistoryItem;
+    use jack_provider::Quirks;
+
+    /// A recall source that always returns one transcript hit, enough to make the fold engage.
+    struct OneHitRecall;
+
+    impl jack_dynmem::RecallDeps for OneHitRecall {
+        fn embed_one(&self, _text: &str) -> Option<Vec<f32>> {
+            None
+        }
+        fn search_transcript(
+            &self,
+            _query_vec: Option<&[f32]>,
+            _query_text: &str,
+            _k: usize,
+        ) -> Vec<jack_dynmem::RecalledItem> {
+            vec![jack_dynmem::RecalledItem {
+                id: "recall:1".into(),
+                text: "an older recalled note".into(),
+                source: jack_dynmem::RecallSource::Transcript,
+                is_prompt: false,
+                provenance: jack_dynmem::RecallProvenance::default(),
+                links: Vec::new(),
+            }]
+        }
+        fn recall_decisions(&self, _cues: &str, _k: usize) -> Vec<jack_dynmem::RecalledItem> {
+            Vec::new()
+        }
+    }
+
+    /// A background subagent report as the fold writes it: the rendered text **and** the typed
+    /// `Reported` record (#328) the harness attaches beside it — a text block alone is never a
+    /// report.
+    fn report(id: &str, body: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![
+                ContentBlock::Text {
+                    text: format!(
+                        "[background subagent {id} (\"step 6 corpus\") completed]\n{body}"
+                    ),
+                },
+                ContentBlock::Event(TranscriptEvent::Reported {
+                    id: id.to_string(),
+                    block_index: Some(0),
+                }),
+            ],
+            is_meta: true,
+            origin: Origin::Legacy,
+        }
+    }
+
+    fn order(text: &str) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+            }],
+            is_meta: false,
+            origin: Origin::Operator,
+        }
+    }
+
+    /// The text of one tool round's read — long enough that a run of rounds clears the fold budget,
+    /// so the request folds and the report ledger is appended at all.
+    fn big_read() -> String {
+        "a made-up corpus line about nothing in particular\n".repeat(120)
+    }
+
+    /// `n` tool rounds after the ask: an assistant call and its result, the shape a real turn
+    /// carries between the operator's order and the request under test.
+    fn tool_rounds(n: usize) -> Vec<Message> {
+        let read = big_read();
+        let mut out = Vec::new();
+        for i in 0..n {
+            let id = format!("read-{i}");
+            out.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({ "file_path": "notes.md" }),
+                }],
+                is_meta: false,
+                origin: Origin::Legacy,
+            });
+            out.push(Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: id,
+                    content: Value::String(read.clone()),
+                    tool_use_result: None,
+                    is_error: false,
+                }],
+                is_meta: false,
+                origin: Origin::ToolRound,
+            });
+        }
+        out
+    }
+
+    fn folded_agent() -> Agent {
+        let mut agent = Agent::new(
+            Box::new(SharedStub::new(StubProvider::new(Quirks::VANILLA))),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-1145-report-order".into()),
+                context_window: Some(16_000),
+                ..Default::default()
+            },
+        );
+        agent.recall = Some(Arc::new(OneHitRecall));
+        agent
+    }
+
+    /// Premise: the request folded. Below the budget no ledger is appended at all, so a row that
+    /// did not fold would assert nothing.
+    fn assert_folded(out: &[Message]) {
+        let recalled = out.iter().any(|m| {
+            m.content.iter().any(
+                |b| matches!(b, ContentBlock::Text { text } if text.contains("<recalled-memory>")),
+            )
+        });
+        assert!(
+            recalled,
+            "premise: the request must be folded, else no report ledger is appended"
+        );
+    }
+
+    /// The finished request's report records, in the order the model reads them.
+    fn ledger_positions(out: &[Message]) -> Vec<usize> {
+        out.iter()
+            .enumerate()
+            .filter(|(_, m)| crate::report_ledger::is_report_record(m))
+            .map(|(at, _)| at)
+            .collect()
+    }
+
+    fn record_text(out: &[Message], at: usize) -> String {
+        out[at].user_text().to_string()
+    }
+
+    /// A record block built by the real renderer, for the direct seating rows below.
+    fn older_record() -> Message {
+        let messages = vec![
+            report("spawn-old", "OLDER-JOB-STATE"),
+            order("do the next job"),
+        ];
+        let text = crate::report_ledger::records(&messages)
+            .older
+            .expect("an older report has its own record");
+        crate::report_ledger::report_message(text)
+    }
+
+    /// Only reports that arrived BEFORE the order: one record, marked as the older half, standing
+    /// above the order in the finished request.
+    #[test]
+    fn an_old_report_alone_stands_above_the_order() {
+        let mut history = vec![
+            report("spawn-old", "ABANDONED-JOB-STATE"),
+            order("do the other job"),
+        ];
+        history.extend(tool_rounds(20));
+        let out = folded_agent().request_messages(&history);
+        assert_folded(&out);
+        let at = ledger_positions(&out);
+        assert_eq!(at.len(), 1, "one record for one side: {at:?}");
+        let text = record_text(&out, at[0]);
+        assert!(
+            text.contains(crate::report_ledger::OLDER_REPORTS_LEAD),
+            "the record of the older reports says so in its lead: {text}"
+        );
+        assert!(text.contains("ABANDONED-JOB-STATE"), "{text}");
+        let ask_at = jack_dynmem::live_ask_index(&out).expect("the order is the live ask");
+        assert!(
+            at[0] < ask_at,
+            "the old report stands above the order: report {} order {ask_at}",
+            at[0]
+        );
+        assert_eq!(
+            out[ask_at].user_text().trim(),
+            "do the other job",
+            "the operator's order is still the live ask verbatim"
+        );
+    }
+
+    /// Only reports that arrived AFTER the order: one record, the bare tail one, carrying the newer
+    /// work state.
+    #[test]
+    fn a_new_report_alone_keeps_the_tail_record() {
+        let mut history = vec![
+            order("do this job"),
+            report("spawn-new", "FINISHED-FOR-THIS-ORDER"),
+        ];
+        history.extend(tool_rounds(20));
+        let out = folded_agent().request_messages(&history);
+        assert_folded(&out);
+        let at = ledger_positions(&out);
+        assert_eq!(at.len(), 1, "one record for one side: {at:?}");
+        let text = record_text(&out, at[0]);
+        assert!(text.contains("FINISHED-FOR-THIS-ORDER"), "{text}");
+        assert!(
+            !text.contains(crate::report_ledger::OLDER_REPORTS_LEAD),
+            "a report that arrived after the order is not the older half: {text}"
+        );
+        assert!(
+            !crate::report_ledger::is_older_report_record(&out[at[0]]),
+            "the record stays the tail one, so the seat above the order never moves it"
+        );
+    }
+
+    /// Reports on both sides: two records, each carrying only its own side, and the older one
+    /// standing above the order.
+    #[test]
+    fn reports_on_both_sides_make_two_records_in_the_request() {
+        let mut history = vec![
+            report("spawn-old", "ABANDONED-JOB-STATE"),
+            order("do the other job"),
+            report("spawn-new", "FINISHED-FOR-THIS-ORDER"),
+        ];
+        history.extend(tool_rounds(20));
+        let out = folded_agent().request_messages(&history);
+        assert_folded(&out);
+        let at = ledger_positions(&out);
+        assert_eq!(at.len(), 2, "one record per side: {at:?}");
+        let older_at = at
+            .iter()
+            .copied()
+            .find(|&i| crate::report_ledger::is_older_report_record(&out[i]))
+            .expect("the older record exists");
+        let tail_at = at
+            .iter()
+            .copied()
+            .find(|&i| !crate::report_ledger::is_older_report_record(&out[i]))
+            .expect("the tail record exists");
+        let older = record_text(&out, older_at);
+        assert!(older.contains("ABANDONED-JOB-STATE"), "{older}");
+        assert!(!older.contains("FINISHED-FOR-THIS-ORDER"), "{older}");
+        let tail = record_text(&out, tail_at);
+        assert!(tail.contains("FINISHED-FOR-THIS-ORDER"), "{tail}");
+        assert!(!tail.contains("ABANDONED-JOB-STATE"), "{tail}");
+        let ask_at = jack_dynmem::live_ask_index(&out).expect("the order is the live ask");
+        assert!(
+            older_at < ask_at,
+            "the older record stands above the order: older {older_at} order {ask_at}"
+        );
+        assert_eq!(
+            out[ask_at].user_text().trim(),
+            "do the other job",
+            "the operator's order is still the live ask verbatim"
+        );
+    }
+
+    /// The measured shape: an old report and an order, then many tool rounds. The record is rebuilt
+    /// from the live transcript however far the fold pushes the tail, and it still stands above the
+    /// order at the end of the request.
+    #[test]
+    fn an_old_report_stays_above_the_order_after_many_tool_rounds() {
+        let mut history = vec![
+            report("spawn-old", "ABANDONED-JOB-STATE"),
+            order("do the other job"),
+        ];
+        history.extend(tool_rounds(40));
+        let out = folded_agent().request_messages(&history);
+        assert_folded(&out);
+        let at = ledger_positions(&out);
+        assert_eq!(at.len(), 1, "one record: {at:?}");
+        let older_at = at
+            .iter()
+            .copied()
+            .find(|&i| crate::report_ledger::is_older_report_record(&out[i]))
+            .expect("the record is the older half");
+        assert!(record_text(&out, older_at).contains("ABANDONED-JOB-STATE"));
+        let ask_at = jack_dynmem::live_ask_index(&out).expect("the order is the live ask");
+        assert!(
+            older_at < ask_at,
+            "forty tool rounds later the record still stands above the order: \
+             report {older_at} order {ask_at}"
+        );
+        assert_eq!(out[ask_at].user_text().trim(), "do the other job");
+    }
+
+    /// The recorded failure, at the seam: the older record ends the request and the operator's
+    /// later order is far above it — after seating, the order is what the model reads last.
+    #[test]
+    fn the_older_report_record_is_moved_above_the_newest_order() {
+        let mut out = vec![order("now do the other job"), older_record()];
+        seat_report_above_ask(&mut out);
+        let report_at = out
+            .iter()
+            .position(crate::report_ledger::is_report_record)
+            .expect("the report record is still carried");
+        let ask_at = jack_dynmem::live_ask_index(&out).expect("the order is the live ask");
+        assert!(
+            report_at < ask_at,
+            "the report ledger must stand above the order: report {report_at}, order {ask_at}"
+        );
+        assert_eq!(
+            out[ask_at].user_text().trim(),
+            "now do the other job",
+            "the operator's order is still the live ask verbatim"
+        );
+        assert_eq!(
+            out.len(),
+            2,
+            "seating moves the record, it neither copies nor drops it"
+        );
+    }
+
+    /// A record that already stands above the order is left where it is.
+    #[test]
+    fn a_report_ledger_already_above_the_order_is_left_alone() {
+        let mut out = vec![older_record(), order("do this job")];
+        let before: Vec<String> = out.iter().map(|m| m.user_text().to_string()).collect();
+        seat_report_above_ask(&mut out);
+        let after: Vec<String> = out.iter().map(|m| m.user_text().to_string()).collect();
+        assert_eq!(before, after, "an already-seated record is not moved");
     }
 }
