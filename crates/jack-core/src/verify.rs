@@ -78,6 +78,7 @@
 //! live judge blocks on its own runtime (the same reason [`crate::Agent::record_tier`] forks).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use futures_util::Stream;
@@ -5720,6 +5721,43 @@ pub struct VerifyLedger {
     /// once instead of taking another correction round. Cleared whenever the evidence really moves,
     /// so a re-run that changes state still refuses normally.
     last_ci_signature: Option<String>,
+    /// **#1152**: the output artifacts this task has already proved, and the stamp the file carried
+    /// when the proof was given.
+    ///
+    /// The end-state check reads the RUN's call log (`used`), which is rebuilt empty at the top of
+    /// every run. An autonomous turn with empty input therefore saw no proof for a task whose proof
+    /// had already been given, and demanded it again — round after round, until the refusal budget
+    /// ended the run. These entries are that proof carried across a run boundary.
+    ///
+    /// The stamp is what keeps the carrying honest: a file rewritten after its proof is a file the
+    /// proof no longer covers, so the entry stops settling and the criterion is demanded again.
+    /// Cleared by [`Self::begin_task`], so a new order starts from zero.
+    ///
+    /// **#1152 (the false green)**: the stamp has to be taken from the path the settling CALL
+    /// named, not from the criterion's own name joined to the session directory. The task may name
+    /// only the file — `lane1152.md` — while the run wrote `notes/lane1152.md`; a stamp read from
+    /// `cwd/lane1152.md` is `None` at proof time and `None` again later, `None == None`, and the
+    /// proof stands for ever, also after someone rewrites the file. So each entry keeps the path it
+    /// was pinned to, and a `None` stamp is only "the disk could not answer", which has its own
+    /// weaker defence in [`Self::artifact_proof_stands`].
+    proved_artifacts: Vec<ArtifactProof>,
+}
+
+/// One output artifact a task's run has settled, and what pins it to the file on disk.
+#[derive(Debug, Clone)]
+struct ArtifactProof {
+    /// The criterion's name, lowercased — the task's own spelling of the file.
+    name: String,
+    /// The file the settling call named, resolved against the session directory. `None` when no
+    /// path could be read off the call at all (a pooled row, or a command whose destination the
+    /// text does not name).
+    path: Option<std::path::PathBuf>,
+    /// `mtime` and length read when the proof was given. `None` when the path was unknown or the
+    /// file could not be read — the case [`VerifyLedger::artifact_proof_stands`] falls back on.
+    stamp: Option<(std::time::SystemTime, u64)>,
+    /// The run the proof was taken in. A call in a LATER run is what the fallback arm looks for,
+    /// so the settling calls of the proving run itself cannot drop their own proof.
+    run: u64,
 }
 
 impl VerifyLedger {
@@ -5738,6 +5776,9 @@ impl VerifyLedger {
         self.derivations = 0;
         self.refusals = 0;
         self.unverified = None;
+        // #1152: a new order starts from zero. Proof carried for the previous task says nothing
+        // about a file this one asks for.
+        self.proved_artifacts.clear();
         true
     }
 
@@ -5935,6 +5976,220 @@ impl VerifyLedger {
             .map(|criteria| criteria.iter().map(|c| c.text.clone()).collect())
             .unwrap_or_default()
     }
+
+    /// **#1152**: record that this task's output artifact was exercised, stamped with the file the
+    /// SETTLING CALL named, as it stands NOW.
+    ///
+    /// Called from the end-state check once a run's own calls settled the criterion, so the proof
+    /// is the run's and the stamp is the file's. Replaces any earlier entry for the same name: the
+    /// later proof is the one that covers the file.
+    ///
+    /// **#1152 (the false green)**: the stamp used to be taken from the criterion's own name joined
+    /// to the session directory. The task may name only the file — `lane1152.md` — while the run
+    /// wrote `notes/lane1152.md`; a stamp read from `cwd/lane1152.md` is `None` at proof time and
+    /// `None` again later, `None == None`, and the proof stood for ever, also after the file was
+    /// rewritten. So the path comes from the call that settled the criterion, and it is kept WITH
+    /// the proof ([`settled_path`]).
+    pub fn prove_artifact(&mut self, name: &str, cwd: &Path, settled_by: &ToolCall) {
+        let needle = name.to_ascii_lowercase();
+        let path = settled_path(name, settled_by, cwd);
+        let stamp = path.as_deref().and_then(file_stamp);
+        self.proved_artifacts.retain(|proof| proof.name != needle);
+        self.proved_artifacts.push(ArtifactProof {
+            name: needle,
+            path,
+            stamp,
+            run: self.run_seq,
+        });
+    }
+
+    /// **#1152**: whether a proof this task was already given still stands for `name`.
+    ///
+    /// Standing is not a matter of opinion, and it has two arms, in this order:
+    ///
+    /// 1. **The stamped path.** The entry is dropped as soon as the file it was pinned to has
+    ///    changed (mtime or length), so a file rewritten after its proof is a file whose criterion
+    ///    is demanded again. Two files of the same name in two folders are two paths, so a change
+    ///    to the other one cannot drop the proof, and a change to the proven one cannot be missed.
+    ///
+    /// 2. **The fallback, for a proof with no readable stamp.** No path could be read off the
+    ///    settling call (a pooled row, a wildcard criterion, a command whose path the text does not
+    ///    spell), or the file could not be read when the proof was given. Such a proof does not
+    ///    outlive a LATER RUN's call that writes to a file of the same name; in the run that gave
+    ///    it nothing has happened since, so it stands there.
+    ///
+    /// What remains: arm 1 cannot see a change made outside the run and never re-touched, because
+    /// it compares a stamp taken at proof time — which is the right answer for a file that moved
+    /// between two turns of the same task, since the stamp is re-read at the check. Arm 2 cannot
+    /// see a later call that writes the file without naming it (an interpreter script whose body
+    /// opens it), because the file's own NAME is all the fallback has to match on. Neither can make
+    /// a proof stand over the run's own named write, which is the case the false green was.
+    #[must_use]
+    pub fn artifact_proof_stands(&self, name: &str, tools: &[ToolCall]) -> bool {
+        let needle = name.to_ascii_lowercase();
+        let Some(proof) = self.proved_artifacts.iter().find(|p| p.name == needle) else {
+            return false;
+        };
+        // Arm 1: the file the settling call named, stamped when the proof was given.
+        if let (Some(path), Some(stored)) = (proof.path.as_deref(), proof.stamp) {
+            return file_stamp(path) == Some(stored);
+        }
+        // Arm 2: no readable stamp. Nothing in the proving run has happened since, so the proof
+        // stands; a later run's write to a file of that name drops it.
+        if self.run_seq <= proof.run {
+            return true;
+        }
+        !tools
+            .iter()
+            .any(|call| !call.failed && call_writes_a_file_of_that_name(name, call))
+    }
+
+    /// **#1152**: how many artifact proofs this task is carrying, for tests and trace lines.
+    #[must_use]
+    pub fn proved_artifact_count(&self) -> usize {
+        self.proved_artifacts.len()
+    }
+}
+
+/// The stamp of a file on disk, or `None` when it cannot be read.
+///
+/// Deliberately the same two fields the freshness arm of [`crate::claims`] uses — mtime and length —
+/// and deliberately not a content hash: the question is only "has this file changed since", and a
+/// read of every artifact at every turn end would be a cost the check does not need.
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// **#1152**: the file the settling call named, resolved against the session directory.
+///
+/// `None` when the call named no file this criterion is about — a pooled row (its own input is
+/// empty), a wildcard criterion, or a command whose path the text does not spell. That is the case
+/// [`VerifyLedger::artifact_proof_stands`]'s fallback arm exists for.
+fn settled_path(name: &str, call: &ToolCall, cwd: &Path) -> Option<std::path::PathBuf> {
+    if crate::read_budget::is_shell_tool(&call.name) {
+        // A shell call, read or write: the path is wherever its own text spells one that ends in
+        // this file's name. Nothing is guessed from the tool's intent.
+        let command = crate::claims::command_of(call);
+        let token = command
+            .split(|c: char| c.is_whitespace() || "`'\"()[],;:&|><".contains(c))
+            .find(|token| file_name_is(token, name))?;
+        return Some(resolve_against(token, cwd));
+    }
+    let input = serde_json::from_str::<Value>(&call.input_full).ok()?;
+    ["file_path", "path", "notebook_path"]
+        .iter()
+        .find_map(|key| {
+            let path = input.get(*key).and_then(Value::as_str)?;
+            file_name_is(path, name).then(|| resolve_against(path, cwd))
+        })
+}
+
+/// Whether `path`'s own file name is `name`'s.
+///
+/// A wildcard criterion has no one file name, so it never matches — which is why such a proof
+/// carries no path and rests on the fallback arm.
+fn file_name_is(path: &str, name: &str) -> bool {
+    let needle = bare_file_name(name);
+    !needle.contains('*') && bare_file_name(path) == needle
+}
+
+/// The last component of a path, lowercased, with shell quoting trimmed.
+fn bare_file_name(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .trim_matches(['"', '\''])
+        .to_ascii_lowercase()
+}
+
+/// Resolve a path the call named against the session directory. An absolute path is already
+/// resolved.
+fn resolve_against(path: &str, cwd: &Path) -> std::path::PathBuf {
+    let path = path.strip_prefix("./").unwrap_or(path);
+    if Path::new(path).is_absolute() {
+        std::path::PathBuf::from(path)
+    } else {
+        cwd.join(path)
+    }
+}
+
+/// **#1152**: does this call write to a file of `name`'s own file name?
+///
+/// The fallback arm's question, and deliberately about the NAME only: when no path could be pinned
+/// there is nothing finer to ask, and a write to a same-named file is the evidence that the proof's
+/// file may have moved.
+fn call_writes_a_file_of_that_name(name: &str, call: &ToolCall) -> bool {
+    if crate::read_budget::is_shell_tool(&call.name) {
+        let command = crate::claims::command_of(call);
+        let input = json!({ "command": command });
+        return crate::read_budget::shell_write_destinations(&call.name, &input)
+            .is_some_and(|paths| paths.iter().any(|path| file_name_is(path, name)));
+    }
+    if !crate::read_budget::WRITE_TOOLS.contains(&call.name.as_str()) {
+        return false;
+    }
+    serde_json::from_str::<Value>(&call.input_full).is_ok_and(|input| {
+        ["file_path", "path", "notebook_path"].iter().any(|key| {
+            input
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|path| file_name_is(path, name))
+        })
+    })
+}
+
+/// **#1152**: record the artifact proofs THIS run's calls gave, so the next run of the same task
+/// does not have to give them again.
+///
+/// Only a criterion this run's own log shows `Exercised` is recorded — the same judgement
+/// [`unexercised_end_state`] makes, read the other way. A file the run never touched records
+/// nothing, so it is still demanded. The path pinned to the proof is the one the settling call
+/// named, which is what makes the stamp mean something when the task wrote only a bare file name.
+pub fn record_artifact_proofs(
+    task: &TaskStatement,
+    tools: &[ToolCall],
+    ledger: &mut VerifyLedger,
+    cwd: &Path,
+) {
+    for (criterion, exercise) in exercise(task, tools) {
+        if exercise != Exercise::Exercised {
+            continue;
+        }
+        let Criterion::Artifact { name } = &criterion else {
+            continue;
+        };
+        // The call that settled it: the first successful one that targets it — the same call
+        // `exercise` counted.
+        let Some(settled_by) = tools
+            .iter()
+            .find(|call| !call.failed && targets(&criterion, call))
+        else {
+            continue;
+        };
+        ledger.prove_artifact(name, cwd, settled_by);
+    }
+}
+
+/// **#1152**: the task with the artifact criteria this task has ALREADY proved removed.
+///
+/// The end-state check reads the run's call log, which is rebuilt empty at the top of every run. A
+/// proof that already stands is carried on the ledger instead, so an autonomous turn over the same
+/// task is not sent back for it. A file whose stamp has moved is dropped from the ledger first, so
+/// it comes back into the criteria and is demanded again — and a proof with no readable stamp is
+/// dropped by this run's own write to a same-named file (the fallback arm).
+#[must_use]
+pub fn without_proved_artifacts(
+    task: &TaskStatement,
+    ledger: &VerifyLedger,
+    tools: &[ToolCall],
+) -> TaskStatement {
+    let mut kept = task.clone();
+    kept.criteria.retain(|criterion| match criterion {
+        Criterion::Artifact { name } => !ledger.artifact_proof_stands(name, tools),
+        Criterion::Endpoint { .. } => true,
+    });
+    kept
 }
 
 // --- #600: the four code-counted EXECUTION-EVIDENCE checks ------------------------------------
@@ -13870,5 +14125,139 @@ mod tests {
             "absent evidence is never a repeat"
         );
         assert_eq!(ledger.ci_signature(), None);
+    }
+
+    // ---- #1152: proof for a task stays given, and a false green is still sent back ------------
+
+    /// A scratch directory for one row's real files.
+    fn proof_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "jack-1152-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    /// The ask these rows use: it names a Markdown report as the output to produce.
+    fn report_task() -> TaskStatement {
+        TaskStatement::from_text("Write the summary to lane1152.md and then read it back.")
+    }
+
+    /// The write that settles the report.
+    fn wrote_report() -> ToolCall {
+        ToolCall::new("Write", false, "ok").with_input(r#"{"file_path":"lane1152.md"}"#)
+    }
+
+    /// **#1152**: the repair must not turn a file nobody touched into a proved one. A proof is
+    /// recorded only from THIS run's calls, so a file the run never wrote and never read is still
+    /// demanded — and a copy sitting on disk from earlier does not stand in for the call.
+    #[test]
+    fn a_file_no_call_touched_is_still_sent_back() {
+        let dir = proof_dir("untouched");
+        std::fs::write(dir.join("lane1152.md"), "# a copy left on disk").expect("seed");
+        let task = report_task();
+        let mut ledger = VerifyLedger::default();
+
+        record_artifact_proofs(&task, &[], &mut ledger, &dir);
+        assert_eq!(
+            ledger.proved_artifact_count(),
+            0,
+            "no call in this run touched the file, so nothing is proved"
+        );
+        assert!(
+            unexercised_end_state(&task, &[]).is_some(),
+            "the untouched report is still refused"
+        );
+        assert!(
+            !ledger.artifact_proof_stands("lane1152.md", &[]),
+            "the file existing is not the run having touched it"
+        );
+    }
+
+    /// **#1152**: a run that only LISTED the report never opened it, so it proves nothing and the
+    /// criterion is still refused. Same exclusion the `#956` check makes.
+    #[test]
+    fn a_file_only_listed_records_no_proof() {
+        let dir = proof_dir("listed");
+        let task = report_task();
+        let listed = ToolCall::new("Glob", false, "lane1152.md").with_input("**/lane1152.md");
+        let mut ledger = VerifyLedger::default();
+
+        record_artifact_proofs(&task, &[listed], &mut ledger, &dir);
+        assert_eq!(ledger.proved_artifact_count(), 0, "a Glob is not a proof");
+    }
+
+    /// **#1152**: a proof covers the file it was given for. Rewrite the file and the proof no
+    /// longer stands, so the criterion comes back and the end check demands it again.
+    #[test]
+    fn a_proof_stops_standing_when_the_file_changes() {
+        let dir = proof_dir("changed");
+        let path = dir.join("lane1152.md");
+        std::fs::write(&path, "# summary").expect("seed the report");
+        let task = report_task();
+        let mut ledger = VerifyLedger::default();
+
+        record_artifact_proofs(&task, &[wrote_report()], &mut ledger, &dir);
+        assert!(
+            ledger.artifact_proof_stands("lane1152.md", &[]),
+            "the run wrote it and nothing has moved since"
+        );
+        assert!(
+            without_proved_artifacts(&task, &ledger, &[])
+                .criteria
+                .is_empty(),
+            "a standing proof takes the criterion off the open list"
+        );
+
+        // A different length, so the stamp differs on a coarse-mtime filesystem too.
+        std::fs::write(&path, "# summary, rewritten and made longer").expect("rewrite");
+        assert!(
+            !ledger.artifact_proof_stands("lane1152.md", &[]),
+            "the file changed after the proof, so the proof no longer stands"
+        );
+        let open = without_proved_artifacts(&task, &ledger, &[]);
+        assert_eq!(open.criteria.len(), 1, "the criterion is demanded again");
+        assert!(
+            unexercised_end_state(&open, &[]).is_some(),
+            "and with no call in this run it is refused, not green"
+        );
+    }
+
+    /// **#1152**: a new order starts from zero. The proof belongs to the task that gave it.
+    #[test]
+    fn a_new_order_starts_from_zero() {
+        let dir = proof_dir("newtask");
+        std::fs::write(dir.join("lane1152.md"), "# summary").expect("seed");
+        let task = report_task();
+        let mut ledger = VerifyLedger::default();
+        ledger.begin_run();
+        ledger.begin_task(task_key(
+            "Write the summary to lane1152.md and read it back",
+        ));
+        record_artifact_proofs(&task, &[wrote_report()], &mut ledger, &dir);
+        assert_eq!(ledger.proved_artifact_count(), 1, "the proof is carried");
+
+        // The same ask again is not a new task, so the proof survives.
+        ledger.begin_run();
+        assert!(!ledger.begin_task(task_key(
+            "Write the summary to lane1152.md and read it back"
+        )));
+        assert_eq!(
+            ledger.proved_artifact_count(),
+            1,
+            "a wake over the same task keeps its proof"
+        );
+
+        // A different order clears it.
+        ledger.begin_run();
+        ledger.begin_task(task_key("Rewrite the summary in lane1152.md from scratch"));
+        assert_eq!(
+            ledger.proved_artifact_count(),
+            0,
+            "a new order starts from zero"
+        );
+        assert!(!ledger.artifact_proof_stands("lane1152.md", &[]));
     }
 }
