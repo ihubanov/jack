@@ -79,7 +79,7 @@ struct Finding {
 
 /// Render the findings text. Public-in-crate for the request assembler's tests.
 pub(crate) fn summary(messages: &[Message]) -> Option<String> {
-    let start = jack_dynmem::live_ask_index(messages)?;
+    let start = crate::agent::current_job_start(messages)?;
     let turn = &messages[start..];
 
     let mut findings: Vec<Finding> = Vec::new();
