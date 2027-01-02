@@ -188,3 +188,156 @@ fn equiv_1149_corpus() {
     }
     println!("EQUIV corpus rows={rows} named_total={named_total} granted_total={granted_total}");
 }
+
+/// The pre-#1149 `merge`: a `same_path` call per incoming grant against every owned one.
+fn pairwise_merge(own: &UntrustedText, other: &UntrustedText) -> UntrustedText {
+    let mut out = own.clone();
+    for granted in &other.granted {
+        if !out.granted.iter().any(|have| same_path(have, granted)) {
+            out.granted.push(granted.clone());
+        }
+    }
+    for granted in &other.granted_exact {
+        if !out
+            .granted_exact
+            .iter()
+            .any(|have| same_path(have, granted))
+        {
+            out.granted_exact.push(granted.clone());
+        }
+    }
+    out
+}
+
+/// #1149: the set form of `merge` answers exactly as the pairwise form, on generated mixed input:
+/// a symlink pair, duplicates inside each side, empty and relative spellings, a path that is only
+/// equal after resolving, and one row of 2 000 by 2 000 that must finish in under 2 seconds in a
+/// debug build.
+#[test]
+fn merge_1149_set_form_answers_as_pairwise_and_is_fast() {
+    let root = std::env::temp_dir().join(format!("jack-1149-merge-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::create_dir_all(root.join("grp0"));
+    let _ = std::fs::write(root.join("grp0/f0.dat"), b"x");
+    let link = root.join("link");
+    let _ = std::os::unix::fs::symlink(root.join("grp0"), &link);
+
+    let resolved_only = link.join("f0.dat").display().to_string();
+    let literal = root.join("grp0/f0.dat").display().to_string();
+
+    let make = |granted: &[&str], exact: &[&str]| {
+        let mut text = UntrustedText::default();
+        for g in granted {
+            text.granted.push(PathBuf::from(g));
+        }
+        for e in exact {
+            text.granted_exact.push(PathBuf::from(e));
+        }
+        text
+    };
+
+    // Duplicates inside each side, an empty spelling, relative ones, the symlink pair in both
+    // directions, and a path that is equal only after resolving.
+    let own = make(
+        &[
+            "/srv/m/a.txt",
+            "/srv/m/./a.txt",
+            "",
+            "relative/one.txt",
+            &literal,
+            "/srv/m/a.txt",
+            &literal,
+        ],
+        &["/srv/m/e1", "/srv/m/e1", "", "/"],
+    );
+    let other = make(
+        &[
+            "/srv/m/a.txt",
+            "/srv/m/b.txt",
+            "",
+            "relative/one.txt",
+            &resolved_only,
+            "/srv/m/./b.txt",
+            &resolved_only,
+        ],
+        &["/srv/m/e1", "/srv/m/e2", "", "b/test.txt"],
+    );
+
+    let old = pairwise_merge(&own, &other);
+    let mut new = own.clone();
+    new.merge(other);
+    assert_eq!(old.named, new.named, "named differs");
+    assert_eq!(old.granted, new.granted, "granted differs");
+    assert_eq!(
+        old.granted_exact, new.granted_exact,
+        "granted_exact differs"
+    );
+    // The row must not be vacuous: the symlink pair collapses to the one owned grant, the new
+    // spellings are kept.
+    assert!(
+        new.granted.len() > own.granted.len(),
+        "the merge must keep the incoming spellings that are new"
+    );
+
+    // The 2 000 by 2 000 row: identical to the pairwise form and under 2 s in a debug build.
+    let spelling = |tag: &str, i: usize| format!("/srv/mixed/{tag}/grp{}/blk{i}.dat", i % 37);
+    let own_paths: Vec<PathBuf> = (0..2000)
+        .map(|i| PathBuf::from(spelling("own", i)))
+        .collect();
+    let incoming_paths: Vec<PathBuf> = (0..2000)
+        .map(|i| PathBuf::from(spelling("incoming", i)))
+        .collect();
+    let own_big = UntrustedText {
+        named: Vec::new(),
+        granted: own_paths.clone(),
+        granted_exact: own_paths,
+    };
+    let incoming_big = UntrustedText {
+        named: Vec::new(),
+        granted: incoming_paths.clone(),
+        granted_exact: incoming_paths,
+    };
+
+    let started = std::time::Instant::now();
+    let mut new_big = own_big.clone();
+    new_big.merge(incoming_big.clone());
+    let elapsed = started.elapsed();
+    assert_eq!(
+        new_big.granted.len(),
+        4000,
+        "every incoming spelling must be kept when none matches"
+    );
+    assert_eq!(new_big.granted_exact.len(), 4000);
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "the 2 000 by 2 000 merge took {elapsed:?}, over 2 s in a debug build"
+    );
+    println!(
+        "merge-1149: 2000x2000 ms={} granted={} exact={}",
+        elapsed.as_millis(),
+        new_big.granted.len(),
+        new_big.granted_exact.len()
+    );
+
+    // Same answer as the pairwise form at scale as well, on a row the pairwise form can afford in
+    // a debug build: 400 by 400 is 160 000 `same_path` calls against the 4 M of the timed row.
+    let small =
+        |tag: &str| -> Vec<PathBuf> { (0..400).map(|i| PathBuf::from(spelling(tag, i))).collect() };
+    let own_small = UntrustedText {
+        named: Vec::new(),
+        granted: small("own"),
+        granted_exact: small("own"),
+    };
+    let incoming_small = UntrustedText {
+        named: Vec::new(),
+        granted: small("incoming"),
+        granted_exact: small("incoming"),
+    };
+    let old_small = pairwise_merge(&own_small, &incoming_small);
+    let mut new_small = own_small.clone();
+    new_small.merge(incoming_small);
+    assert_eq!(old_small.granted, new_small.granted, "the 400 row differs");
+    assert_eq!(old_small.granted_exact, new_small.granted_exact);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
