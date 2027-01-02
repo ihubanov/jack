@@ -1856,8 +1856,8 @@ fn check_transcript_vectors_with(config_home: Option<&Path>, env: &EnvConfig) ->
         return Check::skip(expectation, "no config home could be resolved");
     };
     let store = home.join("dynmem").join("chunks.jsonl");
-    let contents = match std::fs::read_to_string(&store) {
-        Ok(contents) => contents,
+    let (chunks, with_vectors) = match count_chunks_in(&store) {
+        Ok(counts) => counts,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             // A fresh install has no store yet. That is not evidence of the regression, but it is
             // also not a pass — there is nothing to have vectors.
@@ -1873,7 +1873,6 @@ fn check_transcript_vectors_with(config_home: Option<&Path>, env: &EnvConfig) ->
             )
         }
     };
-    let (chunks, with_vectors) = count_chunks(&contents);
     if chunks == 0 {
         return Check::skip(
             expectation,
@@ -2089,8 +2088,10 @@ fn index_fresh(on_sqlite: bool, config_home: Option<&Path>) -> Check {
         );
     }
     // The flat store is the source of truth; an index with fewer rows than it is behind it.
-    let (chunks, with_vectors) =
-        count_chunks(&std::fs::read_to_string(dir.join("chunks.jsonl")).unwrap_or_default());
+    // A store that cannot be read (absent, or one non-UTF-8 line) counts as empty here, exactly as
+    // the whole-file read did: this arm's question is about the index, and `transcript-vectors`
+    // is the row that reports an unreadable store.
+    let (chunks, with_vectors) = count_chunks_in(&dir.join("chunks.jsonl")).unwrap_or_default();
     let last = db.last_reindex().ok().flatten();
     if rows < chunks {
         // Missing ROWS: `ensure_indexed` fills `vec0` entries for rows that already exist, so a row
@@ -2306,8 +2307,9 @@ fn no_index_yet(dir: &Path, index: &Path) -> Check {
             ),
         );
     }
-    // The count is what the row names, so it is read once here and passed down.
-    let chunks = count_chunks(&std::fs::read_to_string(&store).unwrap_or_default()).0;
+    // The count is what the row names, so it is read once here and passed down. An unreadable store
+    // counts as empty, as the whole-file read it replaces did.
+    let chunks = count_chunks_in(&store).unwrap_or_default().0;
     // The bytes, `None` for an absent file: the row is a pure read of whatever is there, so a marker
     // that cannot be parsed is the row's own arm instead of a distinguishing test up front.
     let marker = jack_dynmem::migration::state_path(dir);
@@ -5337,12 +5339,35 @@ fn session_config(config_home: Option<&Path>) -> Option<(bool, Option<jack_dynme
 }
 
 /// The vector width already present in the transcript store, if any chunk carries a vector.
+///
+/// One line at a time through a [`std::io::BufReader`], and it stops at the first non-empty
+/// vector. The store is shared by every session and has been seen at 1.1 GB, so reading it whole
+/// here held a second copy of the file for the whole check; the first vector is now enough to
+/// answer, and nothing past that line is read.
 fn store_width(config_home: &Path) -> Option<usize> {
-    let text = std::fs::read_to_string(config_home.join("dynmem").join("chunks.jsonl")).ok()?;
-    text.lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
-        .filter_map(|chunk| chunk.get("vec").and_then(Value::as_array).map(Vec::len))
-        .find(|width| *width > 0)
+    let file = std::fs::File::open(config_home.join("dynmem").join("chunks.jsonl")).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match std::io::BufRead::read_line(&mut reader, &mut line) {
+            Ok(0) => return None,
+            Ok(_) => {}
+            // A line that is not valid UTF-8 ends the scan, as it ends the loader's own pass.
+            Err(_) => return None,
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let width = chunk
+            .get("vec")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .filter(|width| *width > 0);
+        if width.is_some() {
+            return width;
+        }
+    }
 }
 
 /// Count the store's rows as the **loader** sees them: `(chunks, chunks carrying a vector)`.
@@ -5355,8 +5380,58 @@ fn store_width(config_home: &Path) -> Option<usize> {
 /// what recall actually does.
 ///
 /// A line with no readable `id` cannot be deduped against anything, so it counts as its own row.
-fn count_chunks(contents: &str) -> (usize, usize) {
+///
+/// The store is read **one line at a time** through a [`std::io::BufReader`], never in one string:
+/// it is shared by every session and has been seen at 1.1 GB, and `read_to_string` held a second
+/// copy of the whole file in memory for the length of the start-up check. Only the per-row id
+/// bookkeeping stays resident; each line's bytes are dropped before the next is read.
+///
+/// An error (including a line that is not valid UTF-8) is the caller's to classify: the whole-file
+/// read this replaces failed the same way and for the same reason.
+fn count_chunks_in(path: &Path) -> std::io::Result<(usize, usize)> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
     // id -> does it carry a vector. Insertion order is irrelevant to the counts, so a map is enough.
+    let mut rows: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
+    let mut anonymous = 0usize;
+    let mut anonymous_with_vectors = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if std::io::BufRead::read_line(&mut reader, &mut line)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let carries = chunk
+            .get("vec")
+            .and_then(Value::as_array)
+            .is_some_and(|vec| !vec.is_empty());
+        match chunk.get("id").and_then(Value::as_str) {
+            Some(id) => {
+                rows.insert(id.to_string(), carries);
+            }
+            None => {
+                anonymous += 1;
+                if carries {
+                    anonymous_with_vectors += 1;
+                }
+            }
+        }
+    }
+    let with_vectors = rows.values().filter(|carries| **carries).count() + anonymous_with_vectors;
+    Ok((rows.len() + anonymous, with_vectors))
+}
+
+/// The pre-fix, whole-file form of [`count_chunks_in`], kept as the side-by-side reference the
+/// tests hold the streaming counter against. Test-only: production reads the file line by line.
+#[cfg(test)]
+fn count_chunks(contents: &str) -> (usize, usize) {
     let mut rows: std::collections::BTreeMap<String, bool> = std::collections::BTreeMap::new();
     let mut anonymous: Vec<bool> = Vec::new();
     for line in contents.lines() {
@@ -6740,6 +6815,301 @@ mod tests {
             "\n"
         );
         assert_eq!(count_chunks(anonymous), (2, 1));
+    }
+
+    /// The streaming counter answers what the whole-file read answered, on every shape of store the
+    /// pre-fix code was given: duplicate ids (last-wins both ways), rows with no id, broken lines,
+    /// empty vectors, blank and whitespace-only lines, a last line with no trailing newline, an
+    /// empty file, and a missing file. The `count_chunks` arm is the old body, so a difference here
+    /// is a difference the operator would have seen.
+    #[test]
+    fn the_streaming_counter_answers_as_the_whole_file_read_did() {
+        let home = temp_home("vitals-parity");
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chunks.jsonl");
+        let cases: Vec<(&str, &[u8])> = vec![
+            (
+                "duplicate ids, last-wins both ways",
+                concat!(
+                    r#"{"id":"a","text":"one","vec":[]}"#,
+                    "\n",
+                    r#"{"id":"a","text":"one","vec":[0.1,0.2]}"#,
+                    "\n",
+                    r#"{"id":"b","text":"two","vec":[0.3]}"#,
+                    "\n",
+                    r#"{"id":"b","text":"two","vec":[]}"#,
+                    "\n",
+                )
+                .as_bytes(),
+            ),
+            (
+                "rows with no id stay their own rows",
+                concat!(
+                    r#"{"id":"a","text":"one","vec":[0.1]}"#,
+                    "\n",
+                    r#"{"text":"no id","vec":[0.4]}"#,
+                    "\n",
+                    r#"{"text":"no id either","vec":[]}"#,
+                    "\n",
+                )
+                .as_bytes(),
+            ),
+            (
+                "broken lines are skipped, not counted",
+                concat!(
+                    "corrupt line\n",
+                    r#"{"id":"a","text":"one","vec":[0.1]}"#,
+                    "\n",
+                    "{}\n",
+                    "{\"id\":\n",
+                )
+                .as_bytes(),
+            ),
+            (
+                "blank and whitespace-only lines",
+                concat!(
+                    "\n",
+                    "   \n",
+                    r#"{"id":"a","text":"one","vec":[]}"#,
+                    "\n",
+                    "\t\n",
+                )
+                .as_bytes(),
+            ),
+            (
+                "a last line with no trailing newline",
+                concat!(
+                    r#"{"id":"a","text":"one","vec":[]}"#,
+                    "\n",
+                    r#"{"id":"b","text":"two","vec":[0.5]}"#,
+                )
+                .as_bytes(),
+            ),
+            ("an empty store", b""),
+        ];
+        for (name, bytes) in cases {
+            std::fs::write(&path, bytes).unwrap();
+            let whole = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(
+                count_chunks_in(&path).unwrap(),
+                count_chunks(&whole),
+                "{name}"
+            );
+        }
+        // A missing store is an error from both, and the same kind: `transcript-vectors` skips on
+        // `NotFound` and fails on anything else, so the kind IS the answer.
+        let missing = dir.join("absent.jsonl");
+        assert_eq!(
+            count_chunks_in(&missing).unwrap_err().kind(),
+            std::fs::read_to_string(&missing).unwrap_err().kind(),
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A line that is not valid UTF-8. The whole-file read this replaces failed with `InvalidData`
+    /// on such a file and produced no text at all, so the rows that did parse were never counted:
+    /// `index_fresh` and `no_index_yet` call `unwrap_or_default()` and answered "0 chunks", and
+    /// `transcript-vectors` matched the error itself and answered "transcript store unreadable".
+    /// The streaming counter keeps both answers by propagating the same error rather than skipping
+    /// the line — a damaged store must not read as an empty one, and a non-UTF-8 byte is not a
+    /// row the loader could have parsed either (its own `read_line` stops on it).
+    #[test]
+    fn a_non_utf8_line_answers_as_the_whole_file_read_did() {
+        let home = temp_home("vitals-utf8");
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chunks.jsonl");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(br#"{"id":"a","text":"one","vec":[0.1]}"#);
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"{\"id\":\"b\",\"text\":\"\xff\xfe\",\"vec\":[]}\n");
+        bytes.extend_from_slice(br#"{"id":"c","text":"three","vec":[0.2]}"#);
+        bytes.push(b'\n');
+        std::fs::write(&path, &bytes).unwrap();
+
+        let whole = std::fs::read_to_string(&path).unwrap_err();
+        assert_eq!(whole.kind(), std::io::ErrorKind::InvalidData, "{whole}");
+        let streamed = count_chunks_in(&path).unwrap_err();
+        assert_eq!(
+            streamed.kind(),
+            std::io::ErrorKind::InvalidData,
+            "{streamed}"
+        );
+
+        // The index rows' answer today: the whole-file read yields no text, so zero chunks.
+        assert_eq!(std::fs::read_to_string(&path).unwrap_or_default(), "");
+        assert_eq!(
+            count_chunks(&std::fs::read_to_string(&path).unwrap_or_default()),
+            (0, 0)
+        );
+        assert_eq!(count_chunks_in(&path).unwrap_or_default(), (0, 0));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// This process's peak resident set size (`VmHWM`) in KiB, from `/proc/self/status`.
+    #[cfg(target_os = "linux")]
+    fn peak_rss_kb() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status
+            .lines()
+            .find(|line| line.starts_with("VmHWM:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+
+    /// This process's current resident set size (`VmRSS`) in KiB.
+    #[cfg(target_os = "linux")]
+    fn current_rss_kb() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        status
+            .lines()
+            .find(|line| line.starts_with("VmRSS:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    }
+
+    /// Write a generated store of `rows` rows whose text is `text_bytes` long, so the file's size
+    /// comes from long rows rather than many ids and the counting's own id map stays small — the
+    /// shape the real transcript store has.
+    #[cfg(target_os = "linux")]
+    fn generated_store(path: &Path, rows: usize, text_bytes: usize) {
+        use std::io::Write as _;
+        let file = std::fs::File::create(path).expect("create the generated store");
+        let mut out = std::io::BufWriter::new(file);
+        let filler = "x".repeat(text_bytes);
+        for row in 0..rows {
+            writeln!(
+                out,
+                "{{\"id\":\"c{row}\",\"text\":\"{filler}\",\"vec\":[0.1,0.2,0.3]}}"
+            )
+            .expect("write a generated row");
+        }
+        out.flush().expect("flush the generated store");
+    }
+
+    /// The child [`a_200mb_store_costs_the_counting_under_30mb_and_the_whole_file_read_costs_the_file`]
+    /// re-enters to measure ONE counter's peak growth in a fresh process (the harness's own
+    /// allocation is the baseline, and the delta is what the counter added). Inert unless the
+    /// parent set the env.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn store_peak_probe_helper() {
+        let Ok(store) = std::env::var("VITALS_PEAK_STORE") else {
+            return;
+        };
+        let mode = std::env::var("VITALS_PEAK_MODE").unwrap_or_default();
+        let path = std::path::PathBuf::from(store);
+        let before_peak = peak_rss_kb().unwrap_or(0);
+        let before_rss = current_rss_kb().unwrap_or(0);
+        let counts = if mode == "whole" {
+            count_chunks(&std::fs::read_to_string(&path).unwrap_or_default())
+        } else {
+            count_chunks_in(&path).unwrap_or_default()
+        };
+        let after_peak = peak_rss_kb().unwrap_or(0);
+        let after_rss = current_rss_kb().unwrap_or(0);
+        println!(
+            "VITALS_PEAK peak_delta_kb={} rss_delta_kb={} chunks={} with_vectors={}",
+            after_peak.saturating_sub(before_peak),
+            after_rss.saturating_sub(before_rss),
+            counts.0,
+            counts.1
+        );
+    }
+
+    /// The issue's own measurement: a store of about 200 MB must cost the counting at most 30 MB
+    /// of peak growth, and the whole-file read it replaces must cost the file's own size (that is
+    /// the RED the new code answers). Both modes run in a fresh child so the peak is the counter's
+    /// and not the harness's, and the two must report the same counts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_200mb_store_costs_the_counting_under_30mb_and_the_whole_file_read_costs_the_file() {
+        let home = temp_home("vitals-peak");
+        let dir = home.join("dynmem");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chunks.jsonl");
+        generated_store(&path, 2_000, 100_000);
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            (190_000_000..220_000_000).contains(&size),
+            "the generated store must be about 200 MB, got {size} bytes"
+        );
+
+        let exe = std::env::current_exe().expect("the test binary path");
+        let probe = |mode: &str| -> (u64, u64, usize, usize) {
+            let out = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "vitals::tests::store_peak_probe_helper",
+                    "--nocapture",
+                ])
+                .env("VITALS_PEAK_STORE", &path)
+                .env("VITALS_PEAK_MODE", mode)
+                .output()
+                .expect("spawn the peak probe");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "probe {mode} failed: {stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let line = stdout
+                .lines()
+                .find(|line| line.contains("VITALS_PEAK"))
+                .unwrap_or_else(|| panic!("no measurement line from probe {mode}: {stdout}"));
+            let field = |key: &str| -> u64 {
+                line.split_whitespace()
+                    .find_map(|part| part.strip_prefix(key))
+                    .unwrap_or_else(|| panic!("{key} missing from {line}"))
+                    .parse()
+                    .unwrap_or_else(|_| panic!("{key} not a number in {line}"))
+            };
+            (
+                field("peak_delta_kb="),
+                field("rss_delta_kb="),
+                field("chunks=") as usize,
+                field("with_vectors=") as usize,
+            )
+        };
+
+        let (stream_peak, stream_rss, stream_chunks, stream_vectors) = probe("stream");
+        let (whole_peak, _whole_rss, whole_chunks, whole_vectors) = probe("whole");
+
+        assert_eq!(
+            (stream_chunks, stream_vectors),
+            (whole_chunks, whole_vectors),
+            "the two counters must answer the same on the same store"
+        );
+        assert_eq!(stream_chunks, 2_000, "every generated row counted");
+        assert_eq!(
+            stream_vectors, 2_000,
+            "every generated row carries a vector"
+        );
+        assert!(
+            stream_peak < 30 * 1024,
+            "the streaming counter grew the peak by {stream_peak} KiB on a {size}-byte store \
+             (limit 30 MiB)"
+        );
+        assert!(
+            stream_rss < 30 * 1024,
+            "nothing of the file stays resident after the counting: rss grew {stream_rss} KiB"
+        );
+        assert!(
+            whole_peak > 30 * 1024,
+            "the whole-file read must be the RED this test would see: it grew the peak by only \
+             {whole_peak} KiB on a {size}-byte store"
+        );
+        println!(
+            "VITALS_PEAK_RESULT store_bytes={size} stream_peak_kb={stream_peak} \
+             stream_rss_kb={stream_rss} whole_peak_kb={whole_peak}"
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
