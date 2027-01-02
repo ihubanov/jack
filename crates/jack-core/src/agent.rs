@@ -3979,6 +3979,34 @@ fn peer_job_words(message: &Message) -> String {
     }
 }
 
+/// #1158: the one fixed sentence a refusal row carries when a peer delivery opened this turn.
+///
+/// Measured on 0.2.6475: the goals of the end check named the peer's job, and the run still read
+/// the refusal "(A) verification (#600): only 1 real command(s) … Run the task's own checks" as
+/// being about the operator's earlier, finished order — it went and recreated a file that order had
+/// made, though the peer's message asked for no file at all. Nothing in the refusal said WHICH job
+/// it was about, and "the task" reads as the order the lead already knows.
+///
+/// Never quotes the peer's words: the row is Jack's own, and repeating a peer's text back as a
+/// demand gives it a stronger voice than the message itself (the supervisor's point on the first
+/// repair of #1159).
+const PEER_JOB_REFUSAL_NOTE: &str = "This is about the message from another session that opened \
+                                     this turn, not about an earlier order; do not redo or repair \
+                                     earlier work for it.";
+
+/// The paragraph a refusal row appends when the job of this turn is a peer's, or `""` when it is
+/// not — the operator's turn is left byte for byte as it is.
+///
+/// The leading paragraph break is part of the answer so no caller can glue the sentence onto the
+/// end of another one, and so a caller that says "append this" appends nothing at all in an
+/// operator's turn.
+fn peer_job_refusal_note(messages: &[Message]) -> String {
+    match current_job_start(messages) {
+        Some(at) if is_peer_delivery(&messages[at]) => format!("\n\n{PEER_JOB_REFUSAL_NOTE}"),
+        _ => String::new(),
+    }
+}
+
 /// The folded peer-inbox opener (`fold_peer_inbox`). A peer delivery, but never one of
 /// [`MACHINE_DELIVERIES`]: the fold replaces the wire frame with a rendered SECTION, so the frame
 /// test cannot see it and the block would otherwise read as an unknown frame.
@@ -13642,8 +13670,9 @@ impl Agent {
                         content: vec![ContentBlock::Text {
                             text: format!(
                                 "{}\n\nThe turn continues: address this, then end the turn with \
-                                 the check satisfied.",
-                                decision.reason
+                                 the check satisfied.{}",
+                                decision.reason,
+                                peer_job_refusal_note(&messages)
                             ),
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
@@ -13757,7 +13786,11 @@ impl Agent {
                     messages.push(Message {
                         role: Role::User,
                         content: vec![ContentBlock::Text {
-                            text: format!("{}\n\n{tail}", decision.reason),
+                            text: format!(
+                                "{}\n\n{tail}{}",
+                                decision.reason,
+                                peer_job_refusal_note(&messages)
+                            ),
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
                         is_meta: true,
@@ -14005,7 +14038,8 @@ impl Agent {
                             text: format!(
                                 "{reason}\n\nThe turn continues: the run still has budget. Do not \
                                  end it on the claim that the task is done — carry out the check \
-                                 the task names, or state plainly what is not done."
+                                 the task names, or state plainly what is not done.{}",
+                                peer_job_refusal_note(&messages)
                             ),
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
@@ -14282,8 +14316,9 @@ impl Agent {
                                 "{}\n\nThe turn continues: the verification budget was spent, but a \
                                  spent budget does not end the job. Work it to a real end and prove \
                                  it — and where something genuinely cannot be verified, state \
-                                 plainly what it is.",
-                                decision.reason
+                                 plainly what it is.{}",
+                                decision.reason,
+                                peer_job_refusal_note(&messages)
                             ),
                         }],
                         // Harness feedback, not the user's words: never a cue or a pin (#228).
@@ -14348,8 +14383,9 @@ impl Agent {
                                     "{}\n\nThe turn continues: no judge could answer and the \
                                      verification allowance is spent, but a missing judge does not \
                                      end the job. Keep working and finish, and state plainly what \
-                                     could not be verified.",
-                                    decision.reason
+                                     could not be verified.{}",
+                                    decision.reason,
+                                    peer_job_refusal_note(&messages)
                                 ),
                             }],
                             // Harness feedback, not the user's words: never a cue or a pin (#228).
@@ -68701,5 +68737,197 @@ mod peer_job_own_task_1158_tests {
                 "{id}: and not the operator's older order: {seen}"
             );
         }
+    }
+
+    // ---- #1158: the refusal handed back in a peer-opened turn names that job ----------------
+
+    /// A scripted model turn that calls one shell command.
+    fn bash_call_script(id: &str, command: &str) -> Vec<Event> {
+        vec![
+            Event::ToolCallDelta {
+                id: id.into(),
+                name: Some("Bash".into()),
+                arguments_json: serde_json::json!({ "command": command }).to_string(),
+            },
+            Event::MessageStop {
+                stop_reason: StopReason::ToolUse,
+            },
+        ]
+    }
+
+    /// A scripted model turn that ends on a plain reply.
+    fn reply_script(text: &str) -> Vec<Event> {
+        vec![
+            Event::TextDelta { text: text.into() },
+            Event::MessageStop {
+                stop_reason: StopReason::EndTurn,
+            },
+        ]
+    }
+
+    fn no_sleep(_: u64) {}
+
+    /// The real loop the refusal rows are read off: gate and done-check armed, a scripted model,
+    /// one shell command that really runs, and no judge, so the code counters are what speaks.
+    fn refusal_loop_agent(scripts: Vec<Vec<Event>>) -> (Agent, SharedStub) {
+        let mut stub = StubProvider::new(Quirks::VANILLA);
+        for script in scripts {
+            stub = stub.with_script(script);
+        }
+        let handle = SharedStub::new(stub);
+        let agent = Agent::new(
+            Box::new(handle.clone()),
+            AgentConfig {
+                model: "stub-model".into(),
+                session_id: Some("sess-1158-refusal".into()),
+                verify: crate::verify::VerificationSettings {
+                    gate: true,
+                    done_check: true,
+                    ..crate::verify::VerificationSettings::default()
+                },
+                // The run is bounded by turns so a refusal that never clears cannot spin; the row
+                // under test is handed back on the first model round, well inside this.
+                max_turns: Some(8),
+                ..Default::default()
+            },
+        )
+        .with_tools(
+            vec![ToolDefinition {
+                name: "Bash".into(),
+                description: String::new(),
+                input_schema: serde_json::json!({ "type": "object" }),
+            }],
+            Box::new(crate::testing::StubToolRunner::returning("ok")),
+        )
+        .with_retry_sleep(no_sleep);
+        (agent, handle)
+    }
+
+    /// The scripts for one command round and then plain replies: the first reply is refused for
+    /// "only 1 real command(s)", and the rest keep the run bounded.
+    fn one_command_scripts(command: &str) -> Vec<Vec<Event>> {
+        let mut scripts = vec![bash_call_script("b-1", command)];
+        for _ in 0..8 {
+            scripts.push(reply_script("MADEUP-ANSWER-B the check ran."));
+        }
+        scripts
+    }
+
+    /// The execution-evidence refusal row the run handed back, if it handed one back.
+    fn evidence_refusal_row(messages: &[Message]) -> Option<&Message> {
+        messages.iter().find(|message| {
+            matches!(message.origin, Origin::HarnessContinuation)
+                && message.user_text().contains("(A) verification (#600)")
+        })
+    }
+
+    /// The RED row, through the real turn loop: the operator's order A is finished, a peer message
+    /// opens an autonomous turn, one command runs, a reply follows, and the end check hands back a
+    /// refusal. That row must say the refusal is about the peer's message — and must not repeat the
+    /// peer's own words.
+    #[tokio::test]
+    async fn a_refusal_in_a_peer_opened_turn_says_it_is_about_that_message() {
+        let mut history = vec![order(ORDER_A)];
+        history.extend(bash_round("a-1", "make MADEUP-STEP-A", "step A done"));
+        history.push(answer("MADEUP-ANSWER-A"));
+        history.push(peer_open(PEER_JOB_B));
+
+        let (agent, _stub) = refusal_loop_agent(one_command_scripts("make MADEUP-STEP-B"));
+        let run = agent.run(history).await.expect("the run completes");
+
+        let row = evidence_refusal_row(&run.messages)
+            .expect("the end check handed an execution-evidence refusal back");
+        let text = row.user_text();
+        assert!(
+            text.contains(PEER_JOB_REFUSAL_NOTE),
+            "the refusal names which job it is about: {text}"
+        );
+        assert!(
+            !text.contains("MADEUP-PEER-JOB-B") && !text.contains("count the buckets"),
+            "and it does not quote the peer's text: {text}"
+        );
+        // The row is still one of Jack's ORDERS, so the steer recognition and the refusal counters
+        // read it exactly as before: the sentence is appended after the order paragraph.
+        assert!(
+            crate::claims::is_order(row),
+            "the refusal row is still recognised as an order: {text}"
+        );
+    }
+
+    /// Counter row: an operator turn is unchanged to the byte — no sentence, and the row ends
+    /// exactly where it ended before.
+    #[tokio::test]
+    async fn an_operator_turns_refusal_row_is_unchanged_to_the_byte() {
+        let mut history = vec![order(ORDER_A)];
+        history.extend(bash_round("a-1", "make MADEUP-STEP-A", "step A done"));
+        history.push(answer("MADEUP-ANSWER-A"));
+
+        let (agent, _stub) = refusal_loop_agent(one_command_scripts("make MADEUP-STEP-A"));
+        let run = agent.run(history).await.expect("the run completes");
+
+        let row = evidence_refusal_row(&run.messages)
+            .expect("the end check handed an execution-evidence refusal back");
+        let text = row.user_text();
+        assert!(
+            !text.contains(PEER_JOB_REFUSAL_NOTE),
+            "an operator turn carries no peer sentence: {text}"
+        );
+        assert!(
+            text.ends_with("the check satisfied."),
+            "and the row ends where it always did: {text}"
+        );
+    }
+
+    /// Counter row: a peer message folded into a running operator turn is not an opening, so the
+    /// row is the operator's and carries no sentence.
+    #[tokio::test]
+    async fn a_peer_message_folded_into_an_operator_turn_leaves_the_row_unchanged() {
+        let mut history = vec![order(ORDER_A)];
+        history.extend(bash_round("a-1", "make MADEUP-STEP-A", "step A done"));
+        // No answer before the peer delivery: the tool result is the last row, so the lead was NOT
+        // at rest and this peer message folds into the turn already running.
+        history.push(peer_open(PEER_JOB_B));
+
+        let (agent, _stub) = refusal_loop_agent(one_command_scripts("make MADEUP-STEP-A"));
+        let run = agent.run(history).await.expect("the run completes");
+
+        let row = evidence_refusal_row(&run.messages)
+            .expect("the end check handed an execution-evidence refusal back");
+        let text = row.user_text();
+        assert!(
+            !text.contains(PEER_JOB_REFUSAL_NOTE),
+            "a folded peer message leaves the operator's row alone: {text}"
+        );
+        assert!(
+            text.ends_with("the check satisfied."),
+            "and the row ends where it always did: {text}"
+        );
+    }
+
+    /// Counter row: a wake that belongs to order A — its helper was started BEFORE the peer message
+    /// — keeps the job on order A, so the refusal carries no sentence.
+    #[tokio::test]
+    async fn a_wake_that_belongs_to_the_earlier_order_leaves_the_row_unchanged() {
+        let mut history = vec![order(ORDER_A)];
+        history.extend(spawn_round("spawn-a", "tally helper"));
+        history.extend(bash_round("a-1", "make MADEUP-STEP-A", "step A done"));
+        history.push(answer("MADEUP-ANSWER-A"));
+        history.push(peer_open(PEER_JOB_B));
+        history.push(report("spawn-a", REPORT_A_WAKE));
+
+        let (agent, _stub) = refusal_loop_agent(one_command_scripts("make MADEUP-STEP-A"));
+        let run = agent.run(history).await.expect("the run completes");
+
+        let row = evidence_refusal_row(&run.messages)
+            .expect("the end check handed an execution-evidence refusal back");
+        let text = row.user_text();
+        assert!(
+            !text.contains(PEER_JOB_REFUSAL_NOTE),
+            "the helper was started in order A's span, so the job is A's: {text}"
+        );
+        assert!(
+            text.ends_with("the check satisfied."),
+            "and the row ends where it always did: {text}"
+        );
     }
 }
