@@ -415,19 +415,63 @@ impl UntrustedText {
     pub fn merge(&mut self, other: Self) {
         // Grants merge with the text (#892 M3, rescoped): a later block folded into the same latch
         // keeps the parent's grants alive, exactly as it keeps the remaining named paths.
+        //
+        // #1149: the duplicate test is a SET of the two spellings `same_path` compares on, not a
+        // `same_path` call per pair, the same repair #1154 made in `without_paths_named_by`.
+        // `same_path(a, b)` is exactly `normalize(a) == normalize(b) || resolve_symlinks(a) ==
+        // resolve_symlinks(b)`, so precomputing both spellings of every owned grant answers the
+        // same question by hash lookup. On the shape counted in #1149 (about 2,000 grants on both
+        // sides) the pairwise form is 4 M `same_path` calls, each calling `canonicalize` on both
+        // sides when the normalised spellings miss, and measured 52 s release. The sets hold
+        // exactly the list the pairwise form walked — the owned grants as they stand on entry,
+        // grown as this loop pushes new ones.
+        let started = jack_provider::debug::enabled().then(std::time::Instant::now);
+        let before_granted = self.granted.len();
+        let before_exact = self.granted_exact.len();
+        let mut granted_norm: std::collections::HashSet<PathBuf> =
+            self.granted.iter().map(|own| normalize(own)).collect();
+        let mut granted_resolved: std::collections::HashSet<PathBuf> = self
+            .granted
+            .iter()
+            .map(|own| resolve_symlinks(own))
+            .collect();
         for granted in other.granted {
-            if !self.granted.iter().any(|own| same_path(own, &granted)) {
+            let norm = normalize(&granted);
+            let resolved = resolve_symlinks(&granted);
+            if !granted_norm.contains(&norm) && !granted_resolved.contains(&resolved) {
+                granted_norm.insert(norm);
+                granted_resolved.insert(resolved);
                 self.granted.push(granted);
             }
         }
+        let mut exact_norm: std::collections::HashSet<PathBuf> = self
+            .granted_exact
+            .iter()
+            .map(|own| normalize(own))
+            .collect();
+        let mut exact_resolved: std::collections::HashSet<PathBuf> = self
+            .granted_exact
+            .iter()
+            .map(|own| resolve_symlinks(own))
+            .collect();
         for granted in other.granted_exact {
-            if !self
-                .granted_exact
-                .iter()
-                .any(|own| same_path(own, &granted))
-            {
+            let norm = normalize(&granted);
+            let resolved = resolve_symlinks(&granted);
+            if !exact_norm.contains(&norm) && !exact_resolved.contains(&resolved) {
+                exact_norm.insert(norm);
+                exact_resolved.insert(resolved);
                 self.granted_exact.push(granted);
             }
+        }
+        if let Some(started) = started {
+            jack_provider::debug::log(&format!(
+                "untrusted-merge: ms={} granted_in={} granted_out={} exact_in={} exact_out={}",
+                started.elapsed().as_millis(),
+                before_granted,
+                self.granted.len(),
+                before_exact,
+                self.granted_exact.len(),
+            ));
         }
         for path in other.named {
             if let Some(existing) = self
