@@ -134,7 +134,7 @@ pub(crate) fn records(messages: &[Message]) -> Records {
     let mut newer_total = 0usize;
     // #1145: a report that arrived before the operator's newest order is about older work and
     // says so in its heading — it must not read as the current state of the job being asked for.
-    let newest_order = jack_dynmem::live_ask_index(messages);
+    let newest_order = crate::agent::current_job_start(messages);
     for (msg_at, message) in messages.iter().enumerate() {
         // #697: report identity comes from the typed `Reported` records the fold attaches beside
         // the rendered text (#328) — a text block alone is never a report, so a forged
